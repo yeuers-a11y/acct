@@ -123,6 +123,8 @@ def amount_text(value) -> str:
     # **不四舍五入**：悄悄改一分钱比报错糟得多。
     if canonical != amount:
         raise ValueError("金额最多两位小数，例如 1200.00（服务端不替你四舍五入）")
+    if canonical.is_zero():
+        canonical = canonical.copy_abs()
     return format(canonical, "f")
 
 
