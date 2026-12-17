@@ -386,7 +386,7 @@ def get_fund_line_issues(request: Request, book: Book = Depends(get_my_book),
 
 
 @router.get("/fund-line.xlsx")
-def export_fund_line(request: Request, account_subject_id: int = Query(...),
+def export_fund_line(request: Request, account_subject_id: DbId,
                      from_date: Optional[str] = None,
                      to_date: Optional[str] = None,
                      book: Book = Depends(get_my_book),

@@ -227,6 +227,15 @@ def test_未识别银行账号和银行名时用科目名导出(book, client, au
     assert filename == f"{book.name}-基本户-20260701-20260701.xlsx"
 
 
+def test_资金线导出的越界科目编号返回422(client, auth, book):
+    r = client.get(
+        f"/api/books/{book.id}/bank-statements/fund-line.xlsx",
+        headers=auth,
+        params={"account_subject_id": 2_147_483_648},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_导出无流水返回422(book, client, auth, db):
     account = _account(db, book)
     response = client.get(
