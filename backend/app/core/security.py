@@ -295,12 +295,20 @@ def decode_access_token(token: str) -> dict:
     ``sys_token_revocation``）、账号级撤销（``tv`` 对不上）、
     密钥轮换（签名对不上）。
 
+    **``jti`` 必须存在、非空且不超过 32 个字符。** 它是单枚令牌吊销的唯一
+    抓手：缺失时登出无法让令牌失效，超过存储宽度时登出又会在写库时失败。
+    这两种载荷都不是本服务签发的合法令牌，必须在公共入口直接拒绝。
+
     **``aud`` 故意不加**（暂时也不校验）：本服务只有一个受众 —— 它自己的 API，
     令牌从来不会发给第三方。加一个永远等于同一个值的字段只会多一处要同步的
     口径。**将来真的有了第二个受众（网关、第三方集成）再加，那时必须
     同时改签发与校验两侧**：PyJWT 的默认行为是「载荷里有 ``aud`` 而解码时
     没给 ``audience`` ⇒ 直接判非法」，只改签发侧会把自己刚签的令牌也拒掉。
     """
-    return jwt.decode(token, settings.jwt_secret,
-                      algorithms=[settings.jwt_algorithm],
-                      issuer=settings.jwt_issuer)
+    payload = jwt.decode(token, settings.jwt_secret,
+                         algorithms=[settings.jwt_algorithm],
+                         issuer=settings.jwt_issuer)
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not 1 <= len(jti) <= 32:
+        raise jwt.InvalidTokenError("访问令牌缺少可吊销的 jti")
+    return payload

@@ -250,6 +250,18 @@ def test_两枚令牌的jti不同():
     assert pa["jti"] != pb["jti"]
 
 
+@pytest.mark.parametrize("jti", [None, "x" * 33])
+def test_令牌jti不可吊销时直接拒绝(jti):
+    payload = {"sub": "1", "iss": settings.jwt_issuer,
+               "iat": int(time.time())}
+    if jti is not None:
+        payload["jti"] = jti
+    token = jwt.encode(payload, settings.jwt_secret,
+                       algorithm=settings.jwt_algorithm)
+    with pytest.raises(Exception):
+        decode_access_token(token)
+
+
 def test_iss不匹配的令牌被拒():
     """跨系统复用同一把 ``JWT_SECRET`` 时，别处签的令牌不许在本服务生效。"""
     bad = jwt.encode({"sub": "1", "iss": "another-service"},
