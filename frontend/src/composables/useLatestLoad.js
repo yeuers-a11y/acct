@@ -17,6 +17,7 @@ export const STALE = Symbol('stale-response')
  *   · views/voucher/VoucherList.vue    'voucher/list'
  *   · views/voucher/VoucherOrganize.vue 'voucher/organize-check / preview'
  *   · views/voucher/InvoiceImport.vue  'invoice/page'
+ *   · views/print/PrintTemplate.vue    'print/template-list / template-detail / preview-data'
  *   · views/system/AuditLog.vue        'system/audit'
  *   · views/subject/SubjectTree.vue    'subject/tree'
  *   · views/dashboard/DashboardView.vue 'dashboard/overview'

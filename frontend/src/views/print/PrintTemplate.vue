@@ -245,6 +245,7 @@ import VoucherCanvasLayer from '@/components/print/VoucherCanvasLayer.vue'
 import PaperGuides from '@/components/print/PaperGuides.vue'
 import TemplateInspector from '@/components/print/TemplateInspector.vue'
 import PrintDialog from '@/components/PrintDialog.vue'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import * as printApi from '@/api/print'
 import * as reportApi from '@/api/report'
@@ -307,6 +308,21 @@ const inspectorTab = ref('page')
 const subjects = ref([])
 const reports = ref([])
 const saving = ref(false)
+const {
+  run: runTemplateList,
+  isStale: isTemplateListStale,
+  invalidate: invalidateTemplateList,
+} = useLatestLoad('print/template-list')
+const {
+  run: runTemplateDetail,
+  isStale: isTemplateDetailStale,
+  invalidate: invalidateTemplateDetail,
+} = useLatestLoad('print/template-detail')
+const {
+  run: runPreviewData,
+  isStale: isPreviewDataStale,
+  invalidate: invalidatePreviewData,
+} = useLatestLoad('print/preview-data')
 
 const previewSubjectId = ref(null)
 const previewFromSubjectId = ref(null)
@@ -510,7 +526,16 @@ watch(
 
 // ------------------------------------------------------------------ 数据
 async function loadTemplates() {
-  list.value = await printApi.templates(store.bookId)
+  const bookId = store.bookId
+  if (!bookId) {
+    invalidateTemplateList()
+    list.value = []
+    return false
+  }
+  const loaded = await runTemplateList(() => printApi.templates(bookId))
+  if (isTemplateListStale(loaded) || store.bookId !== bookId) return false
+  list.value = loaded
+  return true
 }
 
 async function onScopeChange() {
@@ -527,9 +552,26 @@ async function onScopeChange() {
 
 async function loadTemplate(id) {
   clearTimeout(previewTimer)
-  const base = id
-    ? (await printApi.templateDetail(store.bookId, id)).content
-    : clone(meta.value.defaults[scope.value] || EMPTY_TPL)
+  const bookId = store.bookId
+  const requestedScope = scope.value
+  if (!bookId) {
+    invalidateTemplateDetail()
+    return false
+  }
+  let base
+  if (id) {
+    const loaded = await runTemplateDetail(() =>
+      printApi.templateDetail(bookId, id))
+    if (isTemplateDetailStale(loaded)
+      || store.bookId !== bookId
+      || scope.value !== requestedScope
+      || templateId.value !== id) return false
+    base = loaded.content
+  } else {
+    // 内置版式没有网络请求，但也要先作废还在路上的旧模板详情。
+    invalidateTemplateDetail()
+    base = clone(meta.value.defaults[requestedScope] || EMPTY_TPL)
+  }
   tpl.value = clone({ ...clone(EMPTY_TPL), ...base })
   ensureLedgerBook()
   selectedId.value = null
@@ -538,6 +580,7 @@ async function loadTemplate(id) {
   migrateVoucherVisibility()
   // 等列宽归一化完再取快照，否则「刚打开就显示未保存」是假警报
   savedSnapshot.value = JSON.stringify(tpl.value)
+  return true
 }
 
 /**
@@ -595,9 +638,28 @@ function schedulePreview(delay = 250) {
 }
 
 async function loadPreviewData() {
+  const bookId = store.bookId
+  const year = store.currentYear
+  if (!bookId) {
+    invalidatePreviewData()
+    subjects.value = []
+    reports.value = []
+    return false
+  }
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
-  const tree = await subjectApi.subjectTree(
-    store.bookId, { include_inactive: true, year: store.currentYear })
+  const loaded = await runPreviewData(async () => {
+    const tree = await subjectApi.subjectTree(
+      bookId, { include_inactive: true, year })
+    // 必须带 book_id：/api/reports/templates 挂着 get_my_book，而它把 book_id
+    // 声明成必填的 query 参数（端点签名上那个 Optional[int] 是骗人的，依赖照样
+    // 强制要求）。漏掉它就是 422 Field required，整个预览面板跟着挂。
+    const reportList = await reportApi.templates(bookId)
+    return { tree, reportList }
+  })
+  if (isPreviewDataStale(loaded)
+    || store.bookId !== bookId
+    || store.currentYear !== year) return false
+  const { tree, reportList } = loaded
   const flatten = (nodes, parentId = null) => nodes.flatMap((node) => {
     const item = { ...node, parent_id: parentId }
     return [item, ...flatten(node.children || [], node.id)]
@@ -610,11 +672,12 @@ async function loadPreviewData() {
     previewSubjectId.value = subjects.value.find((s) => s.is_leaf && s.active)?.id || subjects.value[0]?.id || null
   }
   resetPreviewSubjectRange()
-  // 必须带 book_id：/api/reports/templates 挂着 get_my_book，而它把 book_id
-  // 声明成必填的 query 参数（端点签名上那个 Optional[int] 是骗人的，依赖照样
-  // 强制要求）。漏掉它就是 422 Field required，整个预览面板跟着挂。
-  reports.value = await reportApi.templates(store.bookId)
-  if (!previewReportId.value && reports.value.length) previewReportId.value = reports.value[0].id
+  reports.value = reportList
+  if (!previewReportId.value
+      || !reports.value.some((report) => report.id === previewReportId.value)) {
+    previewReportId.value = reports.value[0]?.id || null
+  }
+  return true
 }
 
 function subjectLabel(s) {
@@ -921,6 +984,9 @@ function toggleRail() {
 onMounted(() => { syncRail(); window.addEventListener('resize', syncRail) })
 onBeforeUnmount(() => {
   clearTimeout(previewTimer)
+  invalidateTemplateList()
+  invalidateTemplateDetail()
+  invalidatePreviewData()
   window.removeEventListener('resize', syncRail)
 })
 </script>
