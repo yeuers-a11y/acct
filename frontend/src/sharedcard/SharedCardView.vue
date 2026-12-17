@@ -416,6 +416,9 @@ const api = sharedcardClient()
 const view = ref('cards') // 'cards' | 'detail'
 const activeTab = ref('work') // 'work' | 'links' | 'members' | 'statements'
 const busy = ref(false)
+let cardOpenSeq = 0
+let workspaceLoadSeq = 0
+let statementsLoadSeq = 0
 
 const catalog = ref({ books: [] })
 const cards = ref([])
@@ -523,6 +526,10 @@ const voucherRelatedGroups = computed(() => {
   )
 })
 
+function cardStillOpen(cardId) {
+  return Boolean(card.value && Number(card.value.id) === Number(cardId))
+}
+
 async function loadCatalog() {
   try {
     catalog.value = await api.get('/catalog')
@@ -544,40 +551,57 @@ async function loadCards() {
 }
 
 async function loadStatements(cardId) {
+  const seq = ++statementsLoadSeq
   statementsState.value = 'loading'
   try {
     const res = await api.get(`/cards/${cardId}/statements`)
+    if (seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
     statements.value = res.statements || []
     statementsState.value = 'ready'
   } catch (err) {
+    if (seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
     statementsState.value = 'error'
     ElMessage.error(extractApiError(err, '对账单列表读取失败'))
   }
 }
 
 async function loadWorkspace(cardId) {
+  const seq = ++workspaceLoadSeq
   workspaceLoading.value = true
   workspaceError.value = ''
   try {
-    workspace.value = await api.get(`/cards/${cardId}/workspace`)
+    const result = await api.get(`/cards/${cardId}/workspace`)
+    if (seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
+    workspace.value = result
   } catch (err) {
+    if (seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
     workspaceError.value = extractApiError(err, '工作台数据读取失败')
   } finally {
-    workspaceLoading.value = false
+    if (seq === workspaceLoadSeq && cardStillOpen(cardId)) workspaceLoading.value = false
   }
 }
 
 async function openCard(id, keepTab = false) {
+  const seq = ++cardOpenSeq
+  workspaceLoadSeq++
+  statementsLoadSeq++
   view.value = 'detail'
   if (!keepTab) {
     activeTab.value = 'work'
     workPreset.value = null
     linksInitialMonth.value = ''
   }
+  workspaceLoading.value = false
+  workspaceError.value = ''
   workspace.value = null
+  statements.value = []
+  statementsState.value = 'loading'
   try {
-    card.value = await api.get(`/cards/${id}`)
+    const loaded = await api.get(`/cards/${id}`)
+    if (seq !== cardOpenSeq || view.value !== 'detail') return
+    card.value = loaded
   } catch (err) {
+    if (seq !== cardOpenSeq || view.value !== 'detail') return
     ElMessage.error(extractApiError(err, '共享卡读取失败'))
     view.value = 'cards'
     return
@@ -591,6 +615,7 @@ async function reloadCurrentCard() {
 }
 
 async function backToCards() {
+  cardOpenSeq++
   view.value = 'cards'
   card.value = null
   workspace.value = null
@@ -598,7 +623,7 @@ async function backToCards() {
 }
 
 async function submitCreateCard() {
-  if (!newCard.name.trim()) return
+  if (busy.value || !newCard.name.trim()) return
   busy.value = true
   try {
     await api.post('/cards', {
@@ -620,6 +645,7 @@ async function submitCreateCard() {
 }
 
 async function removeCard(id) {
+  if (busy.value) return
   busy.value = true
   try {
     await api.delete(`/cards/${id}`)
@@ -633,13 +659,16 @@ async function removeCard(id) {
 }
 
 async function onAddMember({ book_id, subject_code, onDone }) {
-  if (!card.value) return
+  if (busy.value || !card.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    await api.post(`/cards/${card.value.id}/members`, { book_id, subject_code })
+    await api.post(`/cards/${cardId}/members`, { book_id, subject_code })
     ElMessage.success('成员账套已添加')
-    onDone?.()
-    await reloadCurrentCard()
+    if (cardStillOpen(cardId)) {
+      onDone?.()
+      await reloadCurrentCard()
+    }
   } catch (err) {
     ElMessage.error(extractApiError(err))
   } finally {
@@ -648,12 +677,13 @@ async function onAddMember({ book_id, subject_code, onDone }) {
 }
 
 async function onRemoveMember(memberId) {
-  if (!card.value) return
+  if (busy.value || !card.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    await api.delete(`/cards/${card.value.id}/members/${memberId}`)
+    await api.delete(`/cards/${cardId}/members/${memberId}`)
     ElMessage.success('成员账套已移除')
-    await reloadCurrentCard()
+    if (cardStillOpen(cardId)) await reloadCurrentCard()
   } catch (err) {
     ElMessage.error(extractApiError(err))
   } finally {
@@ -662,13 +692,14 @@ async function onRemoveMember(memberId) {
 }
 
 async function onToggleVisible(visible) {
-  if (!card.value || !isOwner.value) return
+  if (busy.value || !card.value || !isOwner.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    const res = await api.patch(`/cards/${card.value.id}`, { visible_to_all: visible })
-    card.value = { ...card.value, ...(res.card || {}) }
+    const res = await api.patch(`/cards/${cardId}`, { visible_to_all: visible })
+    if (cardStillOpen(cardId)) card.value = { ...card.value, ...(res.card || {}) }
     cards.value = cards.value.map(item =>
-      Number(item.id) === Number(card.value.id)
+      Number(item.id) === Number(cardId)
         ? { ...item, visible_to_all: visible }
         : item,
     )
@@ -681,10 +712,11 @@ async function onToggleVisible(visible) {
 }
 
 async function onUploadStatement(file) {
-  if (!card.value || !file) return
+  if (busy.value || !card.value || !file) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    const res = await api.upload(`/cards/${card.value.id}/statements`, file)
+    const res = await api.upload(`/cards/${cardId}/statements`, file)
     if ((res.diagnosis || []).length) {
       ElMessage.warning(`原件已接收，请在「对账单原件」查看解析诊断：${res.diagnosis.join('；')}`)
     } else if (res.duplicate) {
@@ -694,7 +726,7 @@ async function onUploadStatement(file) {
     } else {
       ElMessage.success('对账单已导入并更新连续资金线')
     }
-    await reloadCurrentCard()
+    if (cardStillOpen(cardId)) await reloadCurrentCard()
   } catch (err) {
     ElMessage.error(extractApiError(err))
   } finally {
@@ -707,10 +739,12 @@ function onTopUpload(uploadFile) {
 }
 
 async function onConfirmReconciliation({ payload, message, onDone }) {
-  if (!card.value) return
+  if (busy.value || !card.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    const result = await api.post(`/cards/${card.value.id}/reconciliations`, payload)
+    const result = await api.post(`/cards/${cardId}/reconciliations`, payload)
+    if (!cardStillOpen(cardId)) return
     const group = result && result.group
     if (group && workspace.value) {
       const replaced = new Set((result.replaced_group_ids || []).map(Number))
@@ -733,13 +767,13 @@ async function onConfirmReconciliation({ payload, message, onDone }) {
         history: nextHistory,
       }
     } else {
-      await loadWorkspace(card.value.id)
+      await loadWorkspace(cardId)
     }
     onDone?.()
     ElMessage.success(message || '核对关系已保存')
   } catch (err) {
     ElMessage.error(extractApiError(err))
-    await loadWorkspace(card.value.id)
+    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
   } finally {
     busy.value = false
   }
@@ -766,13 +800,15 @@ async function onMergeGroups({ merge_group_ids, note, verdict, onDone }) {
 }
 
 async function onUpdateGroupNote({ groupId, note, onDone }) {
-  if (!card.value || !isOwner.value) return
+  if (busy.value || !card.value || !isOwner.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
     const cleaned = String(note ?? '').trim()
-    const result = await api.patch(`/cards/${card.value.id}/reconciliations/${groupId}`, {
+    const result = await api.patch(`/cards/${cardId}/reconciliations/${groupId}`, {
       note: cleaned,
     })
+    if (!cardStillOpen(cardId)) return
     const savedNote = typeof result?.group?.note === 'string'
       ? result.group.note
       : cleaned
@@ -789,23 +825,25 @@ async function onUpdateGroupNote({ groupId, note, onDone }) {
         history: nextHistory,
       }
     } else {
-      await loadWorkspace(card.value.id)
+      await loadWorkspace(cardId)
     }
     onDone?.()
     ElMessage.success(savedNote ? '说明已保存' : '说明已删除')
   } catch (err) {
     ElMessage.error(extractApiError(err))
-    await loadWorkspace(card.value.id)
+    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
   } finally {
     busy.value = false
   }
 }
 
 async function onRevokeGroup(groupId) {
-  if (!card.value) return
+  if (busy.value || !card.value) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    const result = await api.delete(`/cards/${card.value.id}/reconciliations/${groupId}`)
+    const result = await api.delete(`/cards/${cardId}/reconciliations/${groupId}`)
+    if (!cardStillOpen(cardId)) return
     const revokedGroup = result && result.group
     if (workspace.value) {
       const nextGroups = (workspace.value.groups || []).filter(g => Number(g.id) !== Number(groupId))
@@ -818,12 +856,12 @@ async function onRevokeGroup(groupId) {
         history: nextHistory,
       }
     } else {
-      await loadWorkspace(card.value.id)
+      await loadWorkspace(cardId)
     }
     ElMessage.success('已撤销关联，两侧恢复待核对')
   } catch (err) {
     ElMessage.error(extractApiError(err))
-    await loadWorkspace(card.value.id)
+    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
   } finally {
     busy.value = false
   }
@@ -888,16 +926,17 @@ function openExport(kind) {
 }
 
 async function onConfirmExport(monthsList) {
-  if (!card.value || !monthsList?.length) return
+  if (exportDialog.loading || !card.value || !monthsList?.length) return
+  const cardId = card.value.id
   exportDialog.loading = true
   try {
     const isFlow = exportDialog.kind === 'flow'
-    const endpoint = isFlow ? `/cards/${card.value.id}/flow-export` : `/cards/${card.value.id}/ledger-export`
+    const endpoint = isFlow ? `/cards/${cardId}/flow-export` : `/cards/${cardId}/ledger-export`
     const fallback = isFlow ? '共享卡流水明细.xlsx' : '共享卡账面明细账.xlsx'
     const label = isFlow ? '银行流水明细' : '账面明细账'
     const body = await api.get(endpoint, { months: monthsList.join(',') })
     const notes = downloadXlsxResponse(body, fallback)
-    exportDialog.open = false
+    if (cardStillOpen(cardId)) exportDialog.open = false
     if (notes.length) ElMessage.warning(notes.join('；'))
     else ElMessage.success(`已导出${label}`)
   } catch (err) {
@@ -908,10 +947,11 @@ async function onConfirmExport(monthsList) {
 }
 
 async function onExportView({ kind, ids, label }) {
-  if (!card.value || !ids?.length) return
+  if (busy.value || !card.value || !ids?.length) return
+  const cardId = card.value.id
   busy.value = true
   try {
-    const body = await api.post(`/cards/${card.value.id}/export-view`, { kind, ids })
+    const body = await api.post(`/cards/${cardId}/export-view`, { kind, ids })
     downloadXlsxResponse(body, '共享卡筛选导出.xlsx')
     ElMessage.success(`已导出 ${label} ${ids.length} 笔`)
   } catch (err) {

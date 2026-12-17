@@ -24,7 +24,7 @@ test('没有对账单的卡：保留成员账套引导、账面明细账导出�
 
   // 没有对账单时，导出期间仍可从 card.ledger_months 读取并调 /ledger-export
   assert.match(viewSource, /card\.value\?\.ledger_months/)
-  assert.match(viewSource, /\/cards\/\$\{card\.value\.id\}\/ledger-export/)
+  assert.match(viewSource, /\/cards\/\$\{cardId\}\/ledger-export/)
   assert.match(viewSource, /months:\s*monthsList\.join\(','\)/)
 
   // 成员账套页直接挂出「导出账面明细账」，不依赖银行流水是否存在

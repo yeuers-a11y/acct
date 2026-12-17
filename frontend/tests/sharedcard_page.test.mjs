@@ -805,7 +805,7 @@ test('核对组说明管理：权限校验与关联对照/凭证抽屉/流水抽
   const voucherDrawerSrc = readSrc('components/VoucherPreviewDrawer.vue')
   const txDrawerSrc = readSrc('components/TxDetailDrawer.vue')
 
-  assert.match(viewSrc, /api\.patch\(`\/cards\/\$\{card\.value\.id\}\/reconciliations\/\$\{groupId\}`/)
+  assert.match(viewSrc, /api\.patch\(`\/cards\/\$\{cardId\}\/reconciliations\/\$\{groupId\}`/)
   assert.match(viewSrc, /@update-group-note="onUpdateGroupNote"/)
   for (const [name, src] of [
     ['LinksCompareTab', linksSrc],
