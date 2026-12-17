@@ -7,7 +7,7 @@
       </div>
       <div class="actions">
         <el-button text :loading="loadingTokens" @click="loadTokens">刷新</el-button>
-        <el-button type="primary" @click="openCreate">生成密钥</el-button>
+        <el-button type="primary" :disabled="creating || deletingId !== null" @click="openCreate">生成密钥</el-button>
       </div>
     </div>
 
@@ -30,7 +30,9 @@
         </el-table-column>
         <el-table-column label="操作" width="64" align="right">
           <template #default="{ row }">
-            <el-button link type="danger" @click="deleteOne(row)">删除</el-button>
+            <el-button link type="danger" :loading="deletingId === row.id"
+                       :disabled="deletingId !== null || creating"
+                       @click="deleteOne(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -44,6 +46,7 @@
           <el-input
             v-model="mcpForm.name"
             maxlength="64"
+            :disabled="creating"
           />
         </el-form-item>
         <el-form-item label="当前密码">
@@ -52,12 +55,13 @@
             type="password"
             show-password
             autocomplete="current-password"
+            :disabled="creating"
           />
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="createVisible = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="createToken">生成</el-button>
+        <el-button :disabled="creating" @click="createVisible = false">取消</el-button>
+        <el-button type="primary" :loading="creating" :disabled="creating" @click="createToken">生成</el-button>
       </template>
     </el-dialog>
 
@@ -110,22 +114,28 @@ const loadingTokens = ref(false)
 const loadError = ref('')
 const createVisible = ref(false)
 const creating = ref(false)
+const deletingId = ref(null)
 const plainVisible = ref(false)
 const plainToken = ref('')
 const agentPrompt = ref('')
 const mcpForm = reactive({ name: '', current_password: '' })
 
+let tokenLoadSeq = 0
 async function loadTokens() {
+  const seq = ++tokenLoadSeq
   loadingTokens.value = true
   try {
-    mcpTokens.value = await mcpApi.listMyTokens()
+    const data = await mcpApi.listMyTokens()
+    if (seq !== tokenLoadSeq) return
+    mcpTokens.value = data
     loadError.value = ''
   } catch (e) {
+    if (seq !== tokenLoadSeq) return
     // 拦截器已经弹过红字；这里保留旧列表并留下可长久阅读的失败态，
     // **不清空** mcpTokens —— 清空就等于告诉用户「你一把密钥都没有」。
     loadError.value = e?.response?.data?.detail || e?.message || '加载失败'
   } finally {
-    loadingTokens.value = false
+    if (seq === tokenLoadSeq) loadingTokens.value = false
   }
 }
 
@@ -136,12 +146,14 @@ async function loadTokens() {
 const tokenList = computed(() => normalizeTokenList(mcpTokens.value))
 const tokenRows = computed(() => tokenList.value.items)
 function openCreate() {
+  if (creating.value || deletingId.value !== null) return
   mcpForm.name = ''
   mcpForm.current_password = ''
   createVisible.value = true
 }
 
 async function createToken() {
+  if (creating.value) return
   const name = (mcpForm.name || '').trim()
   if (!name) {
     ElMessage.error('请填写密钥用途')
@@ -188,21 +200,28 @@ function configurePrompt(token) {
 }
 
 async function deleteOne(row) {
+  if (deletingId.value !== null || creating.value) return
+  const tokenId = row.id
+  deletingId.value = tokenId
   try {
-    await ElMessageBox.confirm(
-      `删除「${row.name}」之后，用它的 agent 立刻就连不上了，这一条记录也找不回来。确定删除吗？`,
-      '删除 MCP 密钥',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    )
-  } catch (e) {
-    return
-  }
-  try {
-    await mcpApi.deleteMyToken(row.id)
-    ElMessage.success('已删除')
-    await loadTokens()
-  } catch (e) {
-    // 文案由拦截器统一发。
+    try {
+      await ElMessageBox.confirm(
+        `删除「${row.name}」之后，用它的 agent 立刻就连不上了，这一条记录也找不回来。确定删除吗？`,
+        '删除 MCP 密钥',
+        { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+      )
+    } catch (e) {
+      return
+    }
+    try {
+      await mcpApi.deleteMyToken(tokenId)
+      ElMessage.success('已删除')
+      await loadTokens()
+    } catch (e) {
+      // 文案由拦截器统一发。
+    }
+  } finally {
+    if (deletingId.value === tokenId) deletingId.value = null
   }
 }
 

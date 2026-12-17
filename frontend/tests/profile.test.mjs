@@ -280,7 +280,8 @@ test('明文必须显示出来 —— 只弹一句「生成成功」等于白生
 test('删除一枚走 DELETE /mcp-tokens/{id}，页面不再提供全部删除', () => {
   assert.match(MCP_API, /http\.delete\(`\/mcp-tokens\/\$\{id\}`\)/,
     '删除一枚走的接口不对')
-  assert.match(EXT_VIEW, /mcpApi\.deleteMyToken\(row\.id\)/,
+  assert.match(EXT_VIEW, /const tokenId = row\.id/)
+  assert.match(EXT_VIEW, /mcpApi\.deleteMyToken\(tokenId\)/,
     '页面没有按 id 删除')
   assert.doesNotMatch(EXT_VIEW, /全部删除/,
     '外部拓展页还留着「全部删除」入口')

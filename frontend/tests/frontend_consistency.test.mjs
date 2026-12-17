@@ -268,6 +268,7 @@ function tokenHarness(api) {
   }
   const fn = new Function('deps', `
     const { mcpTokens, loadingTokens, loadError, mcpApi } = deps
+    let tokenLoadSeq = 0
     ${grabFn('loadTokens', VIEW)}
     return loadTokens`)(deps)
   return { ...deps, loadTokens: fn }
