@@ -119,6 +119,21 @@ def test_加列时超大列宽被夹取而不是500(client, auth, db, book, tpl)
     assert col.width == 600
 
 
+def test_加行时超大缩进按既有范围夹取(client, auth, db, book, tpl):
+    r = client.post(
+        f"/api/reports/templates/{tpl}/rows?book_id={book.id}",
+        headers=auth,
+        json={"row_no": 2, "label": "缩进边界", "indent": 2147483648},
+    )
+    assert r.status_code == 200, f"返回 {r.status_code}：{r.text}"
+
+    db.expire_all()
+    row = db.scalar(select(ReportRow).where(ReportRow.template_id == tpl,
+                                              ReportRow.row_no == 2))
+    assert row is not None
+    assert row.indent == 6
+
+
 def test_加行加列的字段名与语义没有变(client, auth, db, book, tpl):
     """前端 ``ReportView.vue`` 只发 ``{row_no, label}`` / ``{col_no, label}``。
 

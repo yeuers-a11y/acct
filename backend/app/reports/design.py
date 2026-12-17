@@ -740,11 +740,12 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
     at = (rows[-1].row_no + 1 if rows else 1) if row_no is None else row_no
     if at <= 0:
         raise ReportDesignError("row_no 必须为正整数", status=400)
+    row_indent = max(0, min(6, indent))
 
     with _shift_rows(ctx.db, tpl.id, at, direction=+1):
         ctx.db.add(ReportRow(template_id=tpl.id, row_no=at,
                              label=label,
-                             indent=indent,
+                             indent=row_indent,
                              bold=bold,
                              hidden=hidden,
                              style=style or {}))
@@ -755,7 +756,7 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
         entity_id=tpl.id, user=ctx.user, book_id=ctx.book.id,
         detail=_detail(ctx, f"在报表 {tpl.id} 第 {at} 行插入项目「{label}」"),
         before=None,
-        after={"row_no": at, "label": label, "indent": indent,
+        after={"row_no": at, "label": label, "indent": row_indent,
                "bold": bold, "hidden": hidden, "style": style or {},
                "formulas_shifted": shifted})
     return {"ok": True, "row_no": at, "formulas_shifted": shifted}
