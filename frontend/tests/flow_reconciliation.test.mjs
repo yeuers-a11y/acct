@@ -369,7 +369,9 @@ t('「忽略」之后「恢复」必须还能点', () => {
   assert.equal(canToggleIgnore({ status: 'POSTED' }), false)
   assert.equal(canToggleIgnore(null), false)
   // 模板里用的就是这个判据，别在 .vue 里另写一份
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canToggleIgnore\(row\)"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canToggleIgnore\(row\) \|\| rowDecisionBusy\.has\(row\.id\)"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite \|\| rowDecisionBusy\.has\(row\.id\)"[\s\S]{0,100}@click="doConfirmReview\(row\)"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite \|\| rowDecisionBusy\.has\(row\.id\)"[\s\S]{0,100}@click="doDismissReview\(row\)"/)
 })
 
 console.log('== 已入账 / 被发票占用的流水：对方科目不由流水这边定 ==')

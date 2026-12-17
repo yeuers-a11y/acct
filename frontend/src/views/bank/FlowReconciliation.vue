@@ -781,7 +781,7 @@
                           link
                           type="primary"
                           size="small"
-                          :disabled="!store.canWrite || reviewingRowId === row.id"
+                          :disabled="!store.canWrite || rowDecisionBusy.has(row.id)"
                           @click="doConfirmReview(row)"
                         >
                           是同一笔，标为已入账
@@ -790,7 +790,7 @@
                           link
                           type="warning"
                           size="small"
-                          :disabled="!store.canWrite || reviewingRowId === row.id"
+                          :disabled="!store.canWrite || rowDecisionBusy.has(row.id)"
                           @click="doDismissReview(row)"
                         >
                           不是同一笔
@@ -802,7 +802,7 @@
                       <el-button
                         link
                         type="danger"
-                        :disabled="!store.canWrite || !canToggleIgnore(row)"
+                        :disabled="!store.canWrite || !canToggleIgnore(row) || rowDecisionBusy.has(row.id)"
                         @click="doIgnore(row)"
                       >
                         {{ row.status === 'IGNORED' ? '恢复' : '忽略' }}
@@ -1345,8 +1345,8 @@ const deletingProfileId = ref(null)
 const directionBusy = ref(new Set())
 const savingPlan = ref(false)
 const reclassifying = ref(false)
-/** 正在复核的行 id —— 复核中把这一行的两颗按钮置灰。 */
-const reviewingRowId = ref(null)
+/** 正在人工判断的行，忽略与两种复核结论共用，避免同一行互相覆盖。 */
+const rowDecisionBusy = ref(new Set())
 const pickedFile = ref(null)
 const diagPanels = ref([])
 const manualMapping = reactive({})
@@ -2423,8 +2423,10 @@ async function doReclassify(item) {
 }
 
 async function doIgnore(row) {
+  if (!row || rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
   const next = row.status === 'IGNORED' ? 'OPEN' : 'IGNORED'
+  rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
     await api.patchRow(context.bookId, row.id, { status: next })
     if (!sameBankContext(context)) return
@@ -2433,6 +2435,10 @@ async function doIgnore(row) {
     if (sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
+  } finally {
+    const pending = new Set(rowDecisionBusy.value)
+    pending.delete(row.id)
+    rowDecisionBusy.value = pending
   }
 }
 
@@ -2449,9 +2455,9 @@ async function doConfirmReview(row) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
     return
   }
-  if (reviewingRowId.value === row.id) return
+  if (rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
-  reviewingRowId.value = row.id
+  rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
     await api.confirmRowReview(context.bookId, row.id, candidate.voucher_id)
     if (!sameBankContext(context)) {
@@ -2466,7 +2472,9 @@ async function doConfirmReview(row) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
   } finally {
-    if (reviewingRowId.value === row.id) reviewingRowId.value = null
+    const pending = new Set(rowDecisionBusy.value)
+    pending.delete(row.id)
+    rowDecisionBusy.value = pending
   }
 }
 
@@ -2482,15 +2490,17 @@ async function doDismissReview(row) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
     return
   }
-  if (reviewingRowId.value === row.id) return
+  if (rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
-  reviewingRowId.value = row.id
+  rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
     await ElMessageBox.confirm(reviewDismissConfirm(row), '不是同一笔？', {
       type: 'warning',
     })
   } catch {
-    if (reviewingRowId.value === row.id) reviewingRowId.value = null
+    const pending = new Set(rowDecisionBusy.value)
+    pending.delete(row.id)
+    rowDecisionBusy.value = pending
     return   // 用户点了「再想想」—— 什么都不做
   }
   try {
@@ -2513,7 +2523,9 @@ async function doDismissReview(row) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
   } finally {
-    if (reviewingRowId.value === row.id) reviewingRowId.value = null
+    const pending = new Set(rowDecisionBusy.value)
+    pending.delete(row.id)
+    rowDecisionBusy.value = pending
   }
 }
 

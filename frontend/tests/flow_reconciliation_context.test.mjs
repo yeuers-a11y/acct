@@ -63,12 +63,13 @@ function makeActionHarness() {
     modal: deferred(),
     confirmReview: deferred(),
     dismissReview: deferred(),
+    ignore: deferred(),
     reclassify: deferred(),
     reparse: deferred(),
   }
   const calls = {
     modals: [], confirmReviews: [], dismissReviews: [],
-    reclassifies: [], reparses: [], deletes: [],
+    ignores: [], reclassifies: [], reparses: [], deletes: [],
     loadsRows: 0, loadsAll: 0, resets: 0,
     successes: [], warnings: [], errors: [],
   }
@@ -76,7 +77,7 @@ function makeActionHarness() {
   const state = {
     store: { bookId: 7 },
     activeStatementId: { value: 101 },
-    reviewingRowId: { value: null },
+    rowDecisionBusy: { value: new Set() },
     reclassifying: { value: false },
     reclassifyDialog: { row, open: true },
     reparsing: { value: false },
@@ -94,6 +95,10 @@ function makeActionHarness() {
       calls.dismissReviews.push(args)
       return requests.dismissReview.promise
     },
+    patchRow(...args) {
+      calls.ignores.push(args)
+      return requests.ignore.promise
+    },
     reclassifyRow(...args) {
       calls.reclassifies.push(args)
       return requests.reclassify.promise
@@ -109,7 +114,7 @@ function makeActionHarness() {
   }
   const functions = new Function('deps', `
     const {
-      store, activeStatementId, reviewingRowId, reclassifying,
+      store, activeStatementId, rowDecisionBusy, reclassifying,
       reclassifyDialog, reparsing, deletingStatementId,
       current, statements, api, ElMessage, ElMessageBox,
       manualMapping, toColumnMapping,
@@ -119,11 +124,11 @@ function makeActionHarness() {
     } = deps
     ${HELPERS}
     ${[
-      'doReclassify', 'doConfirmReview', 'doDismissReview', 'doReparse',
+      'doReclassify', 'doConfirmReview', 'doDismissReview', 'doIgnore', 'doReparse',
       'doDelete', 'applyManualMapping',
     ].map((name) => grabFn(name, SRC)).join('\n')}
     return {
-      doReclassify, doConfirmReview, doDismissReview, doReparse,
+      doReclassify, doConfirmReview, doDismissReview, doIgnore, doReparse,
       doDelete, applyManualMapping,
     }
   `)({
@@ -209,7 +214,11 @@ await test('确认复核请求晚回时不刷新已经切到的另一份对账�
     '没有发出确认复核',
   )
   await harness.doConfirmReview(harness.row)
+  await harness.doIgnore(harness.row)
+  await harness.doDismissReview(harness.row)
   assert.equal(harness.calls.confirmReviews.length, 1)
+  assert.equal(harness.calls.ignores.length, 0)
+  assert.equal(harness.calls.dismissReviews.length, 0)
 
   harness.activeStatementId.value = 102
   harness.requests.confirmReview.resolve({})
@@ -218,7 +227,59 @@ await test('确认复核请求晚回时不刷新已经切到的另一份对账�
   assert.deepEqual(harness.calls.confirmReviews[0], [7, 51, 301])
   assert.equal(harness.calls.loadsRows, 0)
   assert.match(harness.calls.successes.join('\n'), /原对账单/)
-  assert.equal(harness.reviewingRowId.value, null)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
+})
+
+await test('忽略请求在途时，同行的复核判断与再次忽略都不再发出', async () => {
+  const harness = makeActionHarness()
+  const ignoring = harness.doIgnore(harness.row)
+  await waitUntil(() => harness.calls.ignores.length === 1, '没有发出忽略')
+
+  await harness.doIgnore(harness.row)
+  await harness.doConfirmReview(harness.row)
+  await harness.doDismissReview(harness.row)
+
+  assert.equal(harness.calls.ignores.length, 1)
+  assert.equal(harness.calls.confirmReviews.length, 0)
+  assert.equal(harness.calls.dismissReviews.length, 0)
+  assert.equal(harness.calls.modals.length, 0)
+
+  harness.requests.ignore.resolve({})
+  await ignoring
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
+})
+
+await test('不同流水可并行判断，先完成的一行不会释放另一行的锁', async () => {
+  const harness = makeActionHarness()
+  const otherRow = { id: 52, review_candidate: { voucher_id: 302 } }
+  const confirming = harness.doConfirmReview(harness.row)
+  const ignoring = harness.doIgnore(otherRow)
+  await waitUntil(() => harness.calls.confirmReviews.length === 1, '没有发出确认复核')
+  await waitUntil(() => harness.calls.ignores.length === 1, '没有发出忽略')
+
+  assert.deepEqual([...harness.rowDecisionBusy.value].sort(), [51, 52])
+  harness.requests.ignore.resolve({})
+  await ignoring
+  assert.deepEqual([...harness.rowDecisionBusy.value], [51])
+
+  harness.requests.confirmReview.resolve({})
+  await confirming
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
+})
+
+await test('忽略失败后释放该行，并可在原上下文重试', async () => {
+  const harness = makeActionHarness()
+  harness.requests.ignore.reject(new Error('失败'))
+  await harness.doIgnore(harness.row)
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
+  assert.equal(harness.calls.errors.length, 1)
+
+  harness.requests.ignore = deferred()
+  const retrying = harness.doIgnore(harness.row)
+  await waitUntil(() => harness.calls.ignores.length === 2, '失败后不能重试忽略')
+  harness.requests.ignore.resolve({})
+  await retrying
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
 })
 
 await test('排除复核的确认框期间切对账单，不提交原判断', async () => {
@@ -232,7 +293,7 @@ await test('排除复核的确认框期间切对账单，不提交原判断', as
 
   assert.equal(harness.calls.dismissReviews.length, 0)
   assert.match(harness.calls.warnings.join('\n'), /未排除原复核/)
-  assert.equal(harness.reviewingRowId.value, null)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
 })
 
 console.log('\n== 改挂科目 ==')
