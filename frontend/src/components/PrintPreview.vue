@@ -78,7 +78,9 @@ const stageStyle = computed(() => {
 
 /** 容器宽度变了（窗口缩放、面板重排）就重算缩放比。 */
 let ro = null
+let alive = true
 function fit() {
+  if (!alive) return
   const host = box.value
   if (!host) return
   // clientWidth 是「内容 + padding」，真正能放版面的只有扣掉左右 padding 的内容宽。
@@ -142,6 +144,7 @@ function disconnectInnerRO() {
  * 脚本能跑 + 同源就可以读父页的 localStorage（登录 token 就在里面）。
  */
 function measure() {
+  if (!alive) return
   try {
     const d = frame.value?.contentDocument
     if (!d) return
@@ -150,6 +153,7 @@ function measure() {
     const w = d.defaultView
 
     const apply = () => {
+      if (!alive) return
       const h = Math.max(pagePx.value.h, Math.ceil(readContentBottom(d, w)) + H_PAD)
       if (h !== contentH.value) contentH.value = h
     }
@@ -169,6 +173,7 @@ function measure() {
     // 字体**的排版（摘要折行的位置、行的高度都可能不一样）。等字体到位
     // 再量一次，预览才是真正要印出来的那一份。
     fontsReady(d).then(() => {
+      if (!alive) return
       apply()
       nextTick(fit)
     })
@@ -187,6 +192,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  alive = false
   ro?.disconnect()
   ro = null
   disconnectInnerRO()
