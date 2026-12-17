@@ -527,21 +527,53 @@ async function onPickGroup(row, v) {
         ElMessage.warning('「内部账套」只能在桌面壳里整理')
         return
       }
-      await store.setInternalGroup(row.id, true)
+      try {
+        await store.setInternalGroup(row.id, true)
+      } catch (e) {
+        ElMessage.error(errorText(e, `放入「${INTERNAL_GROUP_NAME}」失败`))
+        return
+      }
       ElMessage.success(`已放进「${INTERNAL_GROUP_NAME}」`)
       return
     }
     let target = v
+    let created = ''
     if (v === NEW_GROUP) {
       const name = await askGroupName('给这一组起个名字', '新建分组')
       if (!name) return
-      const g = await store.createBookGroup(name)
-      target = g.id
+      try {
+        const g = await store.createBookGroup(name)
+        target = g.id
+        created = name
+      } catch (e) {
+        ElMessage.error(errorText(e, '新建分组失败'))
+        return
+      }
     }
-    if (row.internal_group) await store.setInternalGroup(row.id, false)
-    await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
-  } catch (e) {
-    ElMessage.error(errorText(e, '换组没成'))
+    let leftInternal = false
+    if (row.internal_group) {
+      try {
+        await store.setInternalGroup(row.id, false)
+      } catch (e) {
+        ElMessage.error(errorText(e, `移出「${INTERNAL_GROUP_NAME}」失败`))
+        return
+      }
+      leftInternal = true
+    }
+    try {
+      await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
+    } catch (e) {
+      const prefix = created ? `新分组「${created}」已建立，` : ''
+      if (leftInternal) {
+        ElMessage.error(
+          `${prefix}账套已移出「${INTERNAL_GROUP_NAME}」，但设置分组失败；请重新选择分组`
+        )
+      } else if (created) {
+        ElMessage.error(`${prefix}但账套未能放入该分组；请重新选择`)
+      } else {
+        ElMessage.error(errorText(e, '换组没成'))
+      }
+    }
   } finally {
     groupMutating.value = false
   }

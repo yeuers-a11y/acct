@@ -54,7 +54,7 @@ async function waitUntil(predicate, message) {
 function makeHarness(handlers = {}) {
   const calls = {
     confirm: 0, deletes: [], internal: [], groups: [],
-    errors: [], successes: [],
+    groupCreates: [], errors: [], successes: [],
   }
   const store = {
     shellMode: true,
@@ -65,6 +65,10 @@ function makeHarness(handlers = {}) {
     async setBookGroup(bookId, groupId) {
       calls.groups.push([bookId, groupId])
       return (handlers.setBookGroup || (async () => groupId))(bookId, groupId)
+    },
+    async createBookGroup(name) {
+      calls.groupCreates.push(name)
+      return (handlers.createBookGroup || (async () => ({ id: 9, name })))(name)
     },
     async deleteBookGroup(id) {
       calls.deletes.push(id)
@@ -192,6 +196,48 @@ await test('换组失败后释放互斥，下一次选择仍可提交', async ()
 
   await page.onPickGroup({ id: 7 }, 5)
   assert.deepEqual(page.calls.groups, [[7, 4], [7, 5]])
+})
+
+await test('移出内部账套成功但设置分组失败时，明确说出半完成状态', async () => {
+  const page = makeHarness({
+    setInternalGroup: async () => false,
+    setBookGroup: async () => { throw new Error('分组不存在') },
+  })
+
+  await page.onPickGroup({ id: 7, internal_group: true }, 4)
+
+  assert.deepEqual(page.calls.internal, [[7, false]])
+  assert.deepEqual(page.calls.groups, [[7, 4]])
+  assert.deepEqual(page.calls.errors, [
+    '账套已移出「内部账套」，但设置分组失败；请重新选择分组',
+  ])
+  assert.equal(page.groupMutating.value, false)
+})
+
+await test('新建分组成功但放入失败时，不把已建好的分组说成换组没成', async () => {
+  const page = makeHarness({
+    setBookGroup: async () => { throw new Error('写入失败') },
+  })
+
+  await page.onPickGroup({ id: 7 }, 'new')
+
+  assert.deepEqual(page.calls.groupCreates, ['新组'])
+  assert.deepEqual(page.calls.groups, [[7, 9]])
+  assert.deepEqual(page.calls.errors, [
+    '新分组「新组」已建立，但账套未能放入该分组；请重新选择',
+  ])
+})
+
+await test('新建分组本身失败时，明确停在新建分组这一步', async () => {
+  const page = makeHarness({
+    createBookGroup: async () => { throw new Error('重名') },
+  })
+
+  await page.onPickGroup({ id: 7 }, 'new')
+
+  assert.deepEqual(page.calls.errors, ['新建分组失败'])
+  assert.deepEqual(page.calls.groups, [])
+  assert.equal(page.groupMutating.value, false)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  book_group_action_context: ${pass} passed, ${fail} failed`)
