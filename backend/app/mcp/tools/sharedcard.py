@@ -41,7 +41,7 @@ from pydantic import Field
 
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.core.money import MONEY_ROUNDING
+from app.core.money import money_str
 from app.mcp.auth import require_write_capability
 from app.mcp.caliber import check_enum, clamp_page, clamp_page_size, money_value, split_keywords_with_overflow
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
@@ -343,7 +343,7 @@ def _money(value) -> Optional[str]:
     if value is None or value == "":
         return None
     try:
-        return f"{Decimal(str(value)).quantize(Decimal('0.01'), rounding=MONEY_ROUNDING):.2f}"
+        return money_str(value)
     except (InvalidOperation, TypeError, ValueError):
         return None
 
