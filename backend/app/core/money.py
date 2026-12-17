@@ -54,9 +54,12 @@ def quantize_money(value) -> Decimal:
     if not isinstance(value, Decimal):
         value = Decimal(str(value))
     try:
-        return value.quantize(MONEY_SCALE, rounding=MONEY_ROUNDING)
+        result = value.quantize(MONEY_SCALE, rounding=MONEY_ROUNDING)
     except InvalidOperation:
         return value
+    if result.is_zero():
+        return result.copy_abs()
+    return result
 
 
 def money_str(value) -> str:
