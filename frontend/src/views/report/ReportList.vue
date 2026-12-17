@@ -33,10 +33,14 @@
         <el-table-column label="操作" width="280" align="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openReport(row)">打开</el-button>
-            <el-button link type="primary" :disabled="!store.canWrite" @click="renameTemplate(row)">
+            <el-button link type="primary"
+                       :disabled="!store.canWrite || renamingId !== null || removingId !== null"
+                       :loading="renamingId === row.id" @click="renameTemplate(row)">
               <el-icon><EditPen /></el-icon>重命名
             </el-button>
-            <el-button link type="danger" :disabled="!store.canWrite || row.is_builtin"
+            <el-button link type="danger"
+                       :disabled="!store.canWrite || row.is_builtin || renamingId !== null || removingId !== null"
+                       :loading="removingId === row.id"
                        :title="row.is_builtin ? '内置报表不能删除' : '删除报表'" @click="removeTemplate(row)">
               <el-icon><Delete /></el-icon>删除
             </el-button>
@@ -62,10 +66,13 @@ import * as api from '@/api/report'
 import { useSessionStore } from '@/stores/session'
 import ReportImportDialog from '@/components/ReportImportDialog.vue'
 import { visibleTemplates } from '@/utils/reportTemplates'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 
 const templates = ref([])
-const loading = ref(false)
+const { loading, run, isStale } = useLatestLoad('report/list')
 const showImport = ref(false)
+const renamingId = ref(null)
+const removingId = ref(null)
 const store = useSessionStore()
 const router = useRouter()
 
@@ -76,12 +83,15 @@ const typeName = type => ({
 }[type] || '报表')
 
 async function load() {
-  loading.value = true
+  const bookId = store.bookId
+  if (!bookId) return
   try {
     // 导入了自家的模板后，同类的内置模板不再列出来（口径以导入的为准）
-    templates.value = visibleTemplates(await api.templates(store.bookId))
-  } finally {
-    loading.value = false
+    const items = await run(() => api.templates(bookId))
+    if (isStale(items) || store.bookId !== bookId) return
+    templates.value = visibleTemplates(items)
+  } catch {
+    // 真错由请求拦截器提示；页面上保留上一份可读列表，不换成空表。
   }
 }
 
@@ -90,30 +100,61 @@ function openReport(row) {
 }
 
 async function renameTemplate(row) {
-  if (!store.canWrite) return
-  const result = await ElMessageBox.prompt('输入新的报表名称', '重命名报表', {
-    inputValue: row.name,
-    confirmButtonText: '保存',
-    cancelButtonText: '取消',
-    inputValidator: value => value.trim() ? true : '报表名称不能为空',
-  }).catch(() => null)
-  const name = result?.value?.trim()
-  if (!name || name === row.name) return
-  await api.updateTemplate(row.id, { name }, store.bookId)
-  row.name = name
-  ElMessage.success('报表名称已更新')
+  if (!store.canWrite || renamingId.value !== null || removingId.value !== null) return
+  const bookId = store.bookId
+  if (!bookId) return
+  renamingId.value = row.id
+  try {
+    const result = await ElMessageBox.prompt('输入新的报表名称', '重命名报表', {
+      inputValue: row.name,
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValidator: value => value.trim() ? true : '报表名称不能为空',
+    }).catch(() => null)
+    const name = result?.value?.trim()
+    if (!name || name === row.name) return
+    if (store.bookId !== bookId) {
+      ElMessage.warning('账套已切换，原报表未改名')
+      return
+    }
+    await api.updateTemplate(row.id, { name }, bookId)
+    if (store.bookId === bookId) row.name = name
+    ElMessage.success(store.bookId === bookId ? '报表名称已更新' : '已重命名原账套的报表')
+  } catch {
+    // 接口失败由请求拦截器展示原因。
+  } finally {
+    renamingId.value = null
+  }
 }
 
 async function removeTemplate(row) {
-  if (!store.canWrite || row.is_builtin) return
-  const confirmed = await ElMessageBox.confirm(
-    `确定删除「${row.name}」？删除后该报表的行、列和公式都会一并删除。`,
-    '删除报表', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-  ).then(() => true).catch(() => false)
-  if (!confirmed) return
-  await api.deleteTemplate(row.id, store.bookId)
-  await load()
-  ElMessage.success('报表已删除')
+  if (!store.canWrite || row.is_builtin
+    || renamingId.value !== null || removingId.value !== null) return
+  const bookId = store.bookId
+  if (!bookId) return
+  removingId.value = row.id
+  try {
+    const confirmed = await ElMessageBox.confirm(
+      `确定删除「${row.name}」？删除后该报表的行、列和公式都会一并删除。`,
+      '删除报表', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    ).then(() => true).catch(() => false)
+    if (!confirmed) return
+    if (store.bookId !== bookId) {
+      ElMessage.warning('账套已切换，原报表未删除')
+      return
+    }
+    await api.deleteTemplate(row.id, bookId)
+    if (store.bookId !== bookId) {
+      ElMessage.success('已删除原账套的报表')
+      return
+    }
+    await load()
+    if (store.bookId === bookId) ElMessage.success('报表已删除')
+  } catch {
+    // 接口失败由请求拦截器展示原因。
+  } finally {
+    removingId.value = null
+  }
 }
 
 onMounted(load)

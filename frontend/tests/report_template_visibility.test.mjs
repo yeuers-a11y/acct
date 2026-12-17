@@ -107,14 +107,17 @@ t('后端返回空列表 / 非数组时不炸（首屏还没加载完也是这�
 console.log('== 接入点：两个页面都走同一套判定 ==')
 
 t('列表页用 visibleTemplates 过滤，且不再渲染来源说明', () => {
-  assert.match(LIST, /visibleTemplates\(await api\.templates\(store\.bookId\)\)/)
+  assert.match(LIST, /const items = await run\(\(\) => api\.templates\(bookId\)\)/)
+  assert.match(LIST, /templates\.value = visibleTemplates\(items\)/)
   assert.ok(!LIST.includes('来源说明'), '来源说明列还在')
   assert.ok(!/row\.remark/.test(LIST), '还在读 remark 渲染那一列')
 })
 
 t('报表页下拉与删除后都重算可见性', () => {
   assert.match(VIEW, /visibleTemplates\(await api\.templates\(store\.bookId\), templateId\.value\)/)
-  assert.match(VIEW, /allTemplates\.value = visibleTemplates\(await api\.templates\(store\.bookId\)\)/)
+  assert.match(VIEW, /allTemplates\.value = visibleTemplates\(await api\.templates\(store\.bookId\), forked\.id\)/)
+  assert.match(VIEW, /visible = visibleTemplates\(await api\.templates\(context\.bookId\)\)/)
+  assert.match(VIEW, /allTemplates\.value = visible\b/)
 })
 
 t('列表必须带账套：服务端要靠 book_id 判可见性并按 code 去重', () => {
