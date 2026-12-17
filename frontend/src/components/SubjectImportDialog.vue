@@ -4,6 +4,7 @@
     title="导入科目表（覆盖当前科目）"
     :width="dialogWidth"
     :close-on-click-modal="false"
+    :before-close="beforeClose"
     @closed="reset"
   >
     <el-alert type="warning" :closable="false" show-icon class="mb">
@@ -101,15 +102,15 @@
     </div>
 
     <template #footer>
-      <el-button v-if="step === 'preview'" @click="step = 'upload'">重新选择文件</el-button>
-      <el-button v-if="step !== 'done'" @click="visible = false">取消</el-button>
+      <el-button v-if="step === 'preview'" :disabled="committing" @click="step = 'upload'">重新选择文件</el-button>
+      <el-button v-if="step !== 'done'" :disabled="committing" @click="visible = false">取消</el-button>
       <el-button v-if="step === 'upload'" type="primary" :disabled="!file" :loading="previewing" @click="preview">
         <el-icon><View /></el-icon>&nbsp;解析并预览
       </el-button>
       <el-button
         v-if="step === 'preview'"
         type="danger"
-        :disabled="!canCommit"
+        :disabled="!canCommit || committing"
         :loading="committing"
         @click="commit"
       >
@@ -259,6 +260,11 @@ async function commit() {
   } finally {
     if (seq === importSeq) committing.value = false
   }
+}
+
+function beforeClose(done) {
+  if (committing.value) return
+  done()
 }
 
 function reset() {

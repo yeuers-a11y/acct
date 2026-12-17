@@ -180,8 +180,8 @@ function makeImportHarness() {
       targetBookId, targetYear, canCommit, api, ElMessageBox, ElMessage, emit,
     } = deps
     let importSeq = 0
-    ${['preview', 'commit', 'reset'].map((name) => grabFn(name, IMPORT)).join('\n')}
-    return { preview, commit, reset }
+    ${['preview', 'beforeClose', 'commit', 'reset'].map((name) => grabFn(name, IMPORT)).join('\n')}
+    return { preview, beforeClose, commit, reset }
   `)({
     ...state,
     targetBookId,
@@ -410,6 +410,22 @@ await test('覆盖确认框还在时重复点确认只弹一次，换目标后�
   assert.match(harness.calls.warnings.join('\n'), /未执行覆盖导入/)
 })
 
+await test('覆盖确认与导入期间不能从关闭入口离开，取消后恢复', async () => {
+  const harness = makeImportHarness()
+  harness.step.value = 'preview'
+  const running = harness.commit()
+  assert.equal(harness.committing.value, true)
+  let closed = 0
+  harness.beforeClose(() => { closed += 1 })
+  assert.equal(closed, 0)
+
+  harness.confirmGate.reject(new Error('cancel'))
+  await running
+  harness.beforeClose(() => { closed += 1 })
+  assert.equal(closed, 1)
+  assert.equal(harness.committing.value, false)
+})
+
 await test('覆盖请求在途切换账套时仍写原目标，但不完成或刷新新向导', async () => {
   const harness = makeImportHarness()
   harness.step.value = 'preview'
@@ -464,6 +480,13 @@ await test('删除请求在途切换账套时只完成原账套删除，不刷�
   assert.deepEqual(harness.calls.notified, [7])
   assert.equal(harness.calls.loads, 0)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('覆盖导入确认期间，关闭、取消与返回改文件入口均被禁用', () => {
+  assert.match(IMPORT, /:before-close="beforeClose"/)
+  assert.match(IMPORT, /v-if="step === 'preview'" :disabled="committing"/)
+  assert.match(IMPORT, /v-if="step !== 'done'" :disabled="committing"/)
+  assert.match(IMPORT, /:disabled="!canCommit \|\| committing"/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
