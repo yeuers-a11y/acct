@@ -261,7 +261,7 @@ await test('切账套、切期间和卸载时都会立即作废预览', () => {
   )
   assert.match(
     PAGE,
-    /onBeforeUnmount\(\(\) => \{\n  clearTimeout\(previewTimer\)\n  invalidatePreview\(\)/
+    /onBeforeUnmount\(\(\) => \{\n  viewAlive = false\n  clearTimeout\(previewTimer\)\n  invalidatePreview\(\)/
   )
 })
 

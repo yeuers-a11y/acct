@@ -1041,10 +1041,14 @@ function onMore(cmd) {
 }
 
 // ------------------------------------------------------------------ 生命周期
+let viewAlive = true
 onMounted(async () => {
-  meta.value = await printApi.templateMeta(store.bookId)
-  await loadTemplates()
-  await loadPreviewData()
+  const bookId = store.bookId
+  const loadedMeta = await printApi.templateMeta(bookId)
+  if (!viewAlive || store.bookId !== bookId) return
+  meta.value = loadedMeta
+  if (!await loadTemplates() || !viewAlive) return
+  if (!await loadPreviewData() || !viewAlive) return
   // 条件从 URL 复原（标签栏切回来时带着它）：先范围，再那一档里的模板
   restore()
   if (!templateId.value || !listOfScope.value.some((t) => t.id === templateId.value)) {
@@ -1058,11 +1062,10 @@ watch(() => previewPeriodId.value, () => schedulePreview(0, true))
 
 watch(() => store.bookId, async () => {
   invalidatePreview(true)
-  if (store.bookId) {
-    await loadTemplates()
-    await loadPreviewData()
-    await loadTemplate(templateId.value)
-  }
+  if (!store.bookId || !viewAlive) return
+  if (!await loadTemplates() || !viewAlive) return
+  if (!await loadPreviewData() || !viewAlive) return
+  await loadTemplate(templateId.value)
 })
 
 /**
@@ -1085,6 +1088,7 @@ function toggleRail() {
 }
 onMounted(() => { syncRail(); window.addEventListener('resize', syncRail) })
 onBeforeUnmount(() => {
+  viewAlive = false
   clearTimeout(previewTimer)
   invalidatePreview()
   invalidateTemplateList()
