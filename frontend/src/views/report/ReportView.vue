@@ -689,15 +689,22 @@ function onDesignToggle() {
  * 挂载，只改 `templateId` 的话地址栏还指着原版；用户刷新一下就回到没改过
  * 的原版上，看上去就是「改动没保存」。换掉地址栏，刷新才是同一个东西。
  */
-async function ensureOwnCopy() {
-  if (!templateId.value) return
-  const forked = await api.forkTemplate(templateId.value, store.bookId)
-  if (forked.id === templateId.value) return
+async function ensureOwnCopy(context = reportCopyContext()) {
+  if (!context.templateId
+      || !context.bookId
+      || !sameReportCopyContext(context)) return false
+  const forked = await api.forkTemplate(context.templateId, context.bookId)
+  if (!sameReportCopyContext(context)) return false
+  if (forked.id === context.templateId) return true
+  const forkedContext = { ...context, templateId: forked.id }
   templateId.value = forked.id
   router.replace(`/reports/${forked.id}`)
   // 列表里那条也要换成副本：基线和副本同 code 并存时，列表按「副本优先」
   // 去重，不重取的话下拉里那一项会变回基线。
-  allTemplates.value = visibleTemplates(await api.templates(store.bookId), forked.id)
+  const items = await api.templates(context.bookId)
+  if (!sameReportCopyContext(forkedContext)) return false
+  allTemplates.value = visibleTemplates(items, forked.id)
+  return true
 }
 
 async function toggleDesignMode() {
@@ -712,7 +719,10 @@ async function toggleDesignMode() {
     return
   }
   try {
-    await ensureOwnCopy()
+    if (!await ensureOwnCopy()) {
+      designMode.value = false
+      return
+    }
   } catch {
     // fork 失败就不进设计模式：进去了改的每一格都会被后端拒（基线只读），
     // 用户看到的是「打得进去、存不住」。不如一开始就不开。
@@ -847,6 +857,7 @@ onMounted(() => {
   if (zoomLayer.value) canvasRO.observe(zoomLayer.value)
 })
 onBeforeUnmount(() => {
+  viewAlive = false
   canvasRO?.disconnect()
   canvasRO = null
 })
@@ -930,6 +941,16 @@ function currentReportSelection() {
 
 function sameReportSelection(context) {
   return templateId.value === context.templateId && store.bookId === context.bookId
+}
+
+let viewAlive = true
+
+function reportCopyContext() {
+  return { ...currentReportSelection(), alive: viewAlive }
+}
+
+function sameReportCopyContext(context) {
+  return !!context && context.alive && viewAlive && sameReportSelection(context)
 }
 
 async function saveAll() {

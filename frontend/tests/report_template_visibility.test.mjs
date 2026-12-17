@@ -115,7 +115,7 @@ t('列表页用 visibleTemplates 过滤，且不再渲染来源说明', () => {
 
 t('报表页下拉与删除后都重算可见性', () => {
   assert.match(VIEW, /visibleTemplates\(await api\.templates\(store\.bookId\), templateId\.value\)/)
-  assert.match(VIEW, /allTemplates\.value = visibleTemplates\(await api\.templates\(store\.bookId\), forked\.id\)/)
+  assert.match(VIEW, /allTemplates\.value = visibleTemplates\(items, forked\.id\)/)
   assert.match(VIEW, /visible = visibleTemplates\(await api\.templates\(context\.bookId\)\)/)
   assert.match(VIEW, /allTemplates\.value = visible\b/)
 })
@@ -130,8 +130,8 @@ t('列表必须带账套：服务端要靠 book_id 判可见性并按 code 去�
 t('进设计模式先 fork：内置原版不能直接改，且地址栏要跟着换', () => {
   // 内置的资产负债表/利润表是所有账套共用的原版，直接改会扩散到别的账套。
   // 所以点「设计报表」先复制一份到本账套再改。
-  assert.match(VIEW, /async function ensureOwnCopy\(\)/)
-  assert.match(VIEW, /api\.forkTemplate\(templateId\.value, store\.bookId\)/)
+  assert.match(VIEW, /async function ensureOwnCopy\(context = reportCopyContext\(\)\)/)
+  assert.match(VIEW, /api\.forkTemplate\(context\.templateId, context\.bookId\)/)
   // URL 不换的话刷新会回到没改过的原版，看上去就是「改动没保存」。
   assert.match(VIEW, /router\.replace\(`\/reports\/\$\{forked\.id\}`\)/)
   assert.match(API, /export const forkTemplate/)
