@@ -225,6 +225,7 @@ function availBox() {
  * 总高度参与 fit，否则 4 页预览会被一起缩成缩略图，单页内容就失去可读性。
  */
 function fit() {
+  if (!alive) return
   const box = availBox()
   if (!box || box.w <= 0 || box.h <= 0) return
   if (!fitMode.value) return
@@ -304,6 +305,7 @@ function sameHotspots(a, b) {
 }
 
 function readHotspots(d) {
+  if (!alive) return
   if (props.slots > 1) { if (hotspots.value.length) hotspots.value = []; return }   // 凭证走元素层
   const pages = [...d.querySelectorAll('.page')]
   const pageEl = pages[activePage.value - 1]
@@ -483,6 +485,7 @@ function disconnectInnerRO() {
 }
 
 function measure() {
+  if (!alive) return
   try {
     const d = frame.value?.contentDocument
     if (!d) return
@@ -494,6 +497,7 @@ function measure() {
     const w = d.defaultView
 
     const apply = () => {
+      if (!alive) return
       const h = Math.max(pageH.value, Math.ceil(readContentBottom(d, w)) + H_PAD)
       if (h !== contentH.value) contentH.value = h
       const { count, tops, heights } = readPages(d)
@@ -516,6 +520,7 @@ function measure() {
     }
     // 字体到位后重量一次（内嵌字体时，load 时量到的是系统字体那一版排版）。
     fontsReady(d).then(() => {
+      if (!alive) return
       apply()
       nextTick(fit)
     })
@@ -538,6 +543,7 @@ function resetScroll() {
 }
 
 let ro = null
+let alive = true
 onMounted(() => {
   if (typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(() => fit())
@@ -547,6 +553,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  alive = false
   ro?.disconnect()
   ro = null
   disconnectInnerRO()
