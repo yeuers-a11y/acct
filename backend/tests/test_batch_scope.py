@@ -163,3 +163,11 @@ def test_不存在的ID的HTTP不是500(client, auth, book):
 
     r = client.post(f"/api/books/{book.id}/vouchers/unpost", headers=auth, json={"ids": [999999]})
     assert r.status_code == 400, f"应该是 400，实际 {r.status_code}：{r.text}"
+
+
+def test_批量编号超出数据库范围是422不是500(client, auth, book):
+    for action in ("post", "unpost", "batch-delete"):
+        r = client.post(
+            f"/api/books/{book.id}/vouchers/{action}",
+            headers=auth, json={"ids": [2_147_483_648]})
+        assert r.status_code == 422, f"{action} 返回 {r.status_code}：{r.text}"

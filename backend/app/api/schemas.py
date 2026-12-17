@@ -313,7 +313,9 @@ class BatchIds(BaseModel):
     # （实测 70000 个 id 必现）。同一个模型也被 ``/post`` 与 ``/unpost`` 用。
     #
     # 2000 张一批远超正常需要（批量记账/反记账通常是几十张）。
-    ids: list[int] = Field(max_length=2000)
+    ids: list[Annotated[int, Field(ge=1, le=2_147_483_647)]] = Field(
+        max_length=2000
+    )
 
 
 # ---- 发票导入 ----
