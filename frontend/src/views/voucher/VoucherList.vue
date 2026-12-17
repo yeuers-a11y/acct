@@ -378,9 +378,14 @@ async function load(opts) {
   // 后发先至会把**旧响应**写进表格 —— 页脚停在第 4 页、表格里是第 3 页的数据。
   // 页面上的代次守卫（composables/useLatestLoad.js）与 api 层的 getLatest
   // 是两道防线，缺一不可（理由见 useLatestLoad 的文件头）。
+  // 入口定格账套+期间+参数：回来时若顶栏已换账套/期间或页码排序已改，
+  // 代次挡不住「条件已变但没新一趟」的那一趟，整趟作废不落表。
+  const bookId = store.bookId
+  const periodId = store.periodId
+  const params = queryParams()
   let d
   try {
-    d = await run(() => api.queryVouchers(store.bookId, queryParams()), { silent })
+    d = await run(() => api.queryVouchers(bookId, params), { silent })
   } catch {
     // 加载失败**不是**「没有凭证」：这两件事在页面上长得一模一样。
     // 以前这里一声不吭：run() 把真错照原样往外抛，这里没人接 →
@@ -393,7 +398,8 @@ async function load(opts) {
   }
   // 过期的那一趟：结果已经到了，但条件（页码/排序/期间）早被用户改掉了 ——
   // 写进去就是「表格里的数对不上页脚」。
-  if (isStale(d)) return
+  if (isStale(d) || store.bookId !== bookId || store.periodId !== periodId
+    || JSON.stringify(queryParams()) !== JSON.stringify(params)) return
   rows.value = d.items
   total.value = d.total
   // **页码夹回有效范围**：切回前台重取是**原地**重取，用户停着的页码留着

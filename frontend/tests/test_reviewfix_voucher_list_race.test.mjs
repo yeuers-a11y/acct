@@ -141,7 +141,7 @@ function deferredApi() {
 
 test('load() 真的接上了代次守卫（抠出来的就是页面上那一段）', () => {
   assert.match(LOAD_SRC, /await run\(/, 'load() 没有走 run() —— 代次守卫没接上')
-  assert.match(LOAD_SRC, /if \(isStale\(d\)\) return/, 'load() 没有认过期的那一趟')
+  assert.match(LOAD_SRC, /isStale\(d\)/, 'load() 没有认过期的那一趟')
   assert.match(VIEW, /useLatestLoad\('voucher\/list'\)/,
     "守卫的 key 不是 'voucher/list' —— 与 api 层对不上，两道防线就掐不到同一把槽位")
 })
