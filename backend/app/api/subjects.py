@@ -11,7 +11,7 @@ from app.accounting.subjects import (SubjectWriteError, create_subject as svc_cr
                                      delete_subject as svc_delete,
                                      normalize_code, update_subject as svc_update)
 from app.accounting.subject_importer import parse_subject_workbook
-from app.api.schemas import SubjectEditIn, SubjectIn
+from app.api.schemas import DbId, DbInt, SubjectEditIn, SubjectIn
 from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
@@ -62,7 +62,7 @@ def _tree(rows: list[Subject], current_year_activity: set[int] | None = None) ->
 @router.get("")
 def list_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   include_inactive: bool = Query(False),
-                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                  year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                   request: Request = None):
     """include_inactive=true 时连停用科目一起返回：编辑老凭证时，
     老凭证上挂的那个科目可能已经停用，不返回的话格子里就空了。"""
@@ -112,7 +112,7 @@ def flat_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
                                          "发票制证这些地方仍然只要末级。"),
                   include_inactive: bool = Query(
                       False, description="是否连停用科目一起返回；历史资金线导出需要。"),
-                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                  year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                   request: Request = None):
     from app.accounting.years import resolve_year
 
@@ -137,7 +137,7 @@ def flat_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
 @router.get("/frequent")
 def frequent_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                       limit: int = Query(20, ge=1, le=100),
-                      year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                      year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                       request: Request = None):
     """最常用的末级科目：按这张账里已录入的分录数排。
 
@@ -252,7 +252,7 @@ def preview_subject_import(
     book: Book = Depends(get_my_book),
     db: Session = Depends(get_db),
     _link: UserBook = Depends(require_book_write),
-    year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+    year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
 ):
     """解析外部科目表并返回预览，不修改账套。"""
     from app.accounting.years import resolve_year
@@ -299,7 +299,7 @@ def import_subjects(
     db: Session = Depends(get_db),
     user: SysUser = Depends(get_current_user),
     _link: UserBook = Depends(require_book_write),
-    year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+    year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
 ):
     """确认覆盖**这个年度**的科目表：重新解析文件，并在一个事务内整表替换。
 
@@ -486,7 +486,7 @@ def import_subjects(
 def create_subject(payload: SubjectIn, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db), user: SysUser = Depends(get_current_user),
                    _link: UserBook = Depends(require_book_write),
-                   year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
+                   year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
     """在**某个年度**的科目表里新建科目。
 
     年度从两处取：查询参数优先、请求体兜底。过去只读查询参数，而前端把年度
@@ -511,7 +511,7 @@ def create_subject(payload: SubjectIn, book: Book = Depends(get_my_book),
 
 
 @router.patch("/{subject_id}")
-def update_subject(subject_id: int, payload: SubjectEditIn, book: Book = Depends(get_my_book),
+def update_subject(subject_id: DbId, payload: SubjectEditIn, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db), user: SysUser = Depends(get_current_user),
                    _link: UserBook = Depends(require_book_write)):
     try:
@@ -525,7 +525,7 @@ def update_subject(subject_id: int, payload: SubjectEditIn, book: Book = Depends
 
 
 @router.delete("/{subject_id}")
-def delete_subject(subject_id: int, book: Book = Depends(get_my_book),
+def delete_subject(subject_id: DbId, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db), user: SysUser = Depends(get_current_user),
                    _link: UserBook = Depends(require_book_write)):
     try:

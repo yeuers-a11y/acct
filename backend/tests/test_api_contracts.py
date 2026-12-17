@@ -120,6 +120,30 @@ def test_科目排序号超出数据库范围返回422(client, auth, book):
     assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
 
 
+def test_科目接口的越界年度和编号返回422(client, auth, book):
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/subjects", headers=auth,
+            params={"year": 2_147_483_648}),
+        lambda: client.post(
+            f"/api/books/{book.id}/subjects", headers=auth,
+            json={
+                "code": "1905", "name": "年度越界", "category": "ASSET",
+                "direction": "DEBIT", "year": 2_147_483_648,
+            }),
+        lambda: client.patch(
+            f"/api/books/{book.id}/subjects/2147483648", headers=auth, json={}),
+        lambda: client.delete(
+            f"/api/books/{book.id}/subjects/2147483648", headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界科目参数没有在请求层被拒：" + "；".join(failures)
+
+
 def test_超长账套编码规则返回422(client, auth):
     """``book.subject_code_rule varchar(32)``。"""
     r = client.post("/api/books", headers=auth, json={
