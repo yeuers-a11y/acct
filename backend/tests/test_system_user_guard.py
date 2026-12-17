@@ -605,3 +605,26 @@ def test_登录防护状态可读(client, auth):
     assert "source_bucketing" in body
     assert "shared_bucket" in body["source_bucketing"]
     assert "account" in body and "delay_ladder_seconds" in body["account"]
+
+
+def test_系统用户管理入口的越界编号返回422(client, auth):
+    requests = (
+        lambda: client.patch(
+            "/api/system/users/2147483648", headers=auth, json={}),
+        lambda: client.put(
+            "/api/system/users/2147483648/books",
+            headers=auth, json=[]),
+        lambda: client.put(
+            "/api/system/users/2147483648/extensions",
+            headers=auth, json={"sharedcard": False, "periodic": False}),
+        lambda: client.delete(
+            "/api/system/users/2147483648", headers=auth),
+        lambda: client.post(
+            "/api/system/users/2147483648/unlock", headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界系统用户编号没有在请求层被拒：" + "；".join(failures)

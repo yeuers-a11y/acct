@@ -26,6 +26,7 @@ from app.accounting.audit_helper import log
 from app.accounting.book_deletion import (
     TRIGGER_REVOKE, discard_deleted_book_originals, purge_unowned_books,
 )
+from app.api.schemas import DbId
 from app.backup import config as backup_config
 from app.backup import oss_client
 from app.backup import service as backup_service
@@ -438,7 +439,7 @@ def create_user(payload: UserIn, user: SysUser = Depends(get_current_user),
 
 
 @router.patch("/users/{user_id}")
-def update_user(user_id: int, payload: UserPatch, request: Request,
+def update_user(user_id: DbId, payload: UserPatch, request: Request,
                 user: SysUser = Depends(get_current_user),
                 db: Session = Depends(get_db),
                 _mfa: SysUser = Depends(require_recent_admin_mfa)):
@@ -526,7 +527,7 @@ def update_user(user_id: int, payload: UserPatch, request: Request,
 
 
 @router.put("/users/{user_id}/books")
-def set_books(user_id: int, books: list[BookLinkIn], request: Request,
+def set_books(user_id: DbId, books: list[BookLinkIn], request: Request,
               user: SysUser = Depends(get_current_user),
               db: Session = Depends(get_db),
               _mfa: SysUser = Depends(require_recent_admin_mfa)):
@@ -611,7 +612,7 @@ def set_books(user_id: int, books: list[BookLinkIn], request: Request,
 
 
 @router.put("/users/{user_id}/extensions")
-def set_extensions(user_id: int, payload: ExtensionAccessIn,
+def set_extensions(user_id: DbId, payload: ExtensionAccessIn,
                    user: SysUser = Depends(get_current_user),
                    db: Session = Depends(get_db),
                    _mfa: SysUser = Depends(require_recent_admin_mfa)):
@@ -654,7 +655,7 @@ def set_extensions(user_id: int, payload: ExtensionAccessIn,
 
 
 @router.delete("/users/{user_id}")
-def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
+def delete_user(user_id: DbId, user: SysUser = Depends(get_current_user),
                 db: Session = Depends(get_db),
                 _mfa: SysUser = Depends(require_recent_admin_mfa)):
     _require_admin(user)
@@ -718,7 +719,7 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
 
 
 @router.post("/users/{user_id}/unlock")
-def unlock_user(user_id: int, request: Request,
+def unlock_user(user_id: DbId, request: Request,
                 user: SysUser = Depends(get_current_user),
                 db: Session = Depends(get_db),
                 _mfa: SysUser = Depends(require_recent_admin_mfa)):
