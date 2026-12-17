@@ -118,11 +118,55 @@ function makeHarness(handlers = {}) {
       uploadDeclaration, uploadFolder, pickPdfs, refresh, removeDeclaration,
       errorText, downloadFile,
     } = deps
+    let alive = true
     ${['doUpload', 'onFolderPicked', 'doRemove', 'doExport']
     .map((name) => grabFn(name)).join('\n')}
-    return { doUpload, onFolderPicked, doRemove, doExport }
+    return {
+      doUpload, onFolderPicked, doRemove, doExport,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
+}
+
+function makeSettingsHarness(handlers = {}) {
+  const calls = { saves: [], refreshes: 0, successes: [], errors: [] }
+  const state = {
+    store: { bookId: 1 },
+    settingsLoading: { value: false },
+    savingSettings: { value: false },
+    settingsYear: { value: 2024 },
+    settingsDraft: { value: [{ key: 'vat', codes: ['1'], original: ['1'] }] },
+    settingsPayload: { value: { marker: 'old' } },
+  }
+  const lifecycle = new Function('deps', `
+    const {
+      store, settingsLoading, savingSettings, settingsYear,
+      settingsDraft, settingsPayload, saveAccountSettings,
+      buildSettingsDraft, changedItems, ElMessage, errorText, refresh,
+    } = deps
+    let alive = true
+    ${grabFn('saveSettings')}
+    return {
+      saveSettings,
+      unmount() { alive = false },
+    }
+  `)({
+    ...state,
+    saveAccountSettings: (...args) => {
+      calls.saves.push(args)
+      return (handlers.save || (async () => ({})))(...args)
+    },
+    buildSettingsDraft: (payload) => ({ marker: payload.marker }),
+    changedItems: () => ({ vat: ['2'] }),
+    ElMessage: {
+      success: (text) => calls.successes.push(text),
+      error: (text) => calls.errors.push(text),
+    },
+    errorText: (_error, fallback) => fallback,
+    refresh: async () => { calls.refreshes++ },
+  })
+  return { ...state, ...lifecycle, calls }
 }
 
 let pass = 0
@@ -235,6 +279,115 @@ await test('上传、文件夹与删除按钮共享档案忙碌态', () => {
   assert.match(PAGE, /:disabled="folderUploading \|\| removingId !== null"/)
   assert.match(PAGE, /:disabled="uploading \|\| removingId !== null"/)
   assert.match(PAGE, /:disabled="removingId !== null \|\| uploading \|\| folderUploading"/)
+})
+
+console.log('== 离页后的写入与上传 ==')
+
+await test('单份上传请求在途离页，不刷新旧页', async () => {
+  const reply = deferred()
+  const page = makeHarness({ upload: () => reply.promise })
+  const uploading = page.functions.doUpload({ file: { name: '申报表.pdf' } })
+  assert.equal(page.calls.uploads.length, 1)
+
+  page.functions.unmount()
+  reply.resolve({})
+  await uploading
+
+  assert.equal(page.calls.refreshes, 0)
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.uploading.value, false)
+})
+
+await test('文件夹上传在途离页，后续文件不再上传也不刷新', async () => {
+  const gate = deferred()
+  const files = [{ name: 'a.pdf' }, { name: 'b.pdf' }]
+  const page = makeHarness({
+    upload: () => gate.promise,
+    folder: async (_files, options) => {
+      await options.upload(files[0])
+      options.onProgress?.(1, files.length)
+      try {
+        await options.upload(files[1])
+      } catch {
+        // 模拟批量上传逐份记录失败，不中断剩余流程。
+      }
+      return { failed: [{ name: 'b.pdf', error: '页面已离开' }] }
+    },
+  })
+  const input = { value: 'x', files }
+  const running = page.functions.onFolderPicked({ target: input })
+  assert.equal(page.calls.uploads.length, 1)
+
+  page.functions.unmount()
+  gate.resolve({})
+  await running
+
+  assert.equal(page.calls.uploads.length, 1)
+  assert.equal(page.folderProgress.value, '')
+  assert.equal(page.calls.refreshes, 0)
+  assert.equal(page.folderUploading.value, false)
+})
+
+await test('删除确认期间离页，不再删除也不刷新旧页', async () => {
+  const confirm = deferred()
+  const remove = deferred()
+  const page = makeHarness({
+    confirm: () => confirm.promise,
+    remove: () => remove.promise,
+  })
+  const running = page.functions.doRemove({ id: 31, filename: '申报表.pdf' })
+  assert.equal(page.calls.confirms, 1)
+
+  page.functions.unmount()
+  confirm.resolve(true)
+  await new Promise((resolve) => setImmediate(resolve))
+  remove.resolve({})
+  await running
+
+  assert.equal(page.calls.removes.length, 0)
+  assert.equal(page.calls.refreshes, 0)
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.removingId.value, null)
+})
+
+await test('删除请求在途离页，不刷新旧页也不提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({
+    confirm: async () => true,
+    remove: () => reply.promise,
+  })
+  const running = page.functions.doRemove({ id: 31, filename: '申报表.pdf' })
+  await Promise.resolve()
+  assert.equal(page.calls.removes.length, 1)
+
+  page.functions.unmount()
+  reply.resolve({})
+  await running
+
+  assert.equal(page.calls.refreshes, 0)
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.removingId.value, null)
+})
+
+await test('科目设置保存请求在途离页，不更新草稿也不刷新', async () => {
+  const reply = deferred()
+  const page = makeSettingsHarness({ save: () => reply.promise })
+  const running = page.saveSettings()
+  assert.equal(page.calls.saves.length, 1)
+
+  page.unmount()
+  reply.resolve({ marker: 'new' })
+  await running
+
+  assert.equal(page.settingsPayload.value.marker, 'old')
+  assert.equal(page.calls.refreshes, 0)
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.savingSettings.value, false)
+})
+
+await test('税务申报页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('档案上传、批量导入与删除期间冻结抽屉关闭入口', () => {

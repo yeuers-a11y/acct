@@ -361,7 +361,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CircleCheck, Download, FolderOpened, Setting, Upload, Warning, WarningFilled,
@@ -386,6 +386,11 @@ import {
 } from './taxdecl_view'
 
 const store = useSessionStore()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 const declarations = ref([])
 const result = ref({ rows: [], notices: [], diff_count: 0, book_name: '' })
@@ -577,6 +582,7 @@ async function loadSubjectOptions(bookId, selectedYear, payload) {
 }
 
 async function saveSettings() {
+  if (!alive) return
   if (settingsLoading.value || savingSettings.value) return
   const changed = changedItems(settingsDraft.value)
   if (!Object.keys(changed).length) return
@@ -585,6 +591,7 @@ async function saveSettings() {
   savingSettings.value = true
   try {
     const payload = await saveAccountSettings(bookId, year, changed)
+    if (!alive) return
     ElMessage.success('科目设置已保存')
     if (store.bookId === bookId && settingsYear.value === year) {
       settingsPayload.value = payload
@@ -595,7 +602,7 @@ async function saveSettings() {
       await refresh()
     }
   } catch (e) {
-    ElMessage.error(errorText(e, '保存失败'))
+    if (alive) ElMessage.error(errorText(e, '保存失败'))
   } finally {
     savingSettings.value = false
   }
@@ -612,17 +619,18 @@ function showWarnings(row) {
 }
 
 async function doUpload({ file }) {
-  if (uploading.value || folderUploading.value || removingId.value !== null) return
+  if (!alive || uploading.value || folderUploading.value || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId) return
   uploading.value = true
   try {
     await uploadDeclaration(bookId, file)
+    if (!alive) return
     // **不弹提示**：上传成没成功，档案列表自己看得见（成功就多一行，
     // 失败就还是原来那些）—— 弹个「已入库」没人看，报错了也没人管。
     if (store.bookId === bookId) await refresh()
   } catch (e) {
-    console.error('上传申报表失败', e)
+    if (alive) console.error('上传申报表失败', e)
   } finally {
     uploading.value = false
   }
@@ -639,6 +647,7 @@ function pickFolder() {
  * 子目录里的 PDF 一并带上来（路径留在 `webkitRelativePath`）。
  */
 async function onFolderPicked(event) {
+  if (!alive) return
   const input = event.target
   const files = Array.from(input.files || [])
   input.value = '' // 允许连续选同一个文件夹
@@ -651,9 +660,15 @@ async function onFolderPicked(event) {
   folderUploading.value = true
   try {
     const { failed } = await uploadFolder(files, {
-      upload: (file) => uploadDeclaration(bookId, file),
-      onProgress: (done, all) => { folderProgress.value = `正在上传 ${done}/${all}` },
+      upload: (file) => {
+        if (!alive) return Promise.reject(new Error('页面已离开'))
+        return uploadDeclaration(bookId, file)
+      },
+      onProgress: (done, all) => {
+        if (alive) folderProgress.value = `正在上传 ${done}/${all}`
+      },
     })
+    if (!alive) return
     // 同 doUpload：不弹提示。入库几份、哪几份没进来，档案列表自己看得见。
     if (failed.length) {
       console.warn(`${failed.length} 份没导入：` +
@@ -667,7 +682,7 @@ async function onFolderPicked(event) {
 }
 
 async function doRemove(row) {
-  if (removingId.value !== null || uploading.value || folderUploading.value) return
+  if (!alive || removingId.value !== null || uploading.value || folderUploading.value) return
   const bookId = store.bookId
   if (!bookId) return
   const declarationId = row.id
@@ -681,13 +696,17 @@ async function doRemove(row) {
         + (duplicated ? '同一属期同一表型还有另一份，比对只用最近入库的一份。' : ''),
         '删除申报表', { type: 'warning' })
     } catch { return }
+    if (!alive) return
     if (store.bookId !== bookId) return
     try {
       await removeDeclaration(bookId, declarationId)
+      if (!alive) return
       if (store.bookId === bookId) await refresh()
     } catch (e) {
-      const detail = errorText(e, '删除失败')
-      ElMessage.error(store.bookId === bookId ? detail : `原账套：${detail}`)
+      if (alive) {
+        const detail = errorText(e, '删除失败')
+        ElMessage.error(store.bookId === bookId ? detail : `原账套：${detail}`)
+      }
     }
   } finally {
     if (removingId.value === declarationId) removingId.value = null
