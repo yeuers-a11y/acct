@@ -142,7 +142,7 @@ console.log('== 只认最新一趟 ==')
 
 t('用 useLatestLoad 的代次守卫', () => {
   assert.match(SEARCH, /useLatestLoad\('invoice\/search'\)/)
-  assert.match(SEARCH, /if \(isStale\(d\)\) return/)
+  assert.match(SEARCH, /if \(isStale\(d\) \|\| store\.bookId !== bookId\) return/)
 })
 
 t('改了条件回第一页', () => {

@@ -233,6 +233,8 @@ const originalId = ref(null)
 const originalTitle = ref('发票原件')
 /** 放大预览要的是「一串能直接加载的地址」—— el-image 的 preview-src-list 是 URL 列表。 */
 const originalUrls = computed(() => originalPages.value.map(page => page.url))
+/** 只认最后一次「查看」：连续点两张票时，先发后到的结果不能顶掉后点的那张。 */
+let originalSeq = 0
 
 /**
  * 把这张票的原件摆出来。
@@ -241,34 +243,42 @@ const originalUrls = computed(() => originalPages.value.map(page => page.url))
  * （见 api/client.js 的响应拦截器），这里只把弹窗收成「没有可显示的原件」。
  */
 async function showOriginal(row) {
+  const seq = ++originalSeq
+  const bookId = store.bookId
   originalId.value = row.id
   originalPages.value = []
   originalLoading.value = true
   originalTitle.value = row.invoice_no ? `发票原件 · ${row.invoice_no}` : '发票原件'
   originalVisible.value = true
   try {
-    const data = await invoiceApi.getOriginal(store.bookId, row.id)
+    const data = await invoiceApi.getOriginal(bookId, row.id)
+    if (seq !== originalSeq || store.bookId !== bookId) return
     originalPages.value = data?.pages || []
   } catch {
+    if (seq !== originalSeq || store.bookId !== bookId) return
     originalPages.value = []
   } finally {
-    originalLoading.value = false
-    originalId.value = null
+    if (seq === originalSeq) {
+      originalLoading.value = false
+      originalId.value = null
+    }
   }
 }
 
 async function load() {
-  if (!store.bookId) return
+  const bookId = store.bookId
+  if (!bookId) return
+  const request = params()
   let d
   try {
-    d = await run(() => invoiceApi.searchRecords(store.bookId, params()))
+    d = await run(() => invoiceApi.searchRecords(bookId, request))
   } catch {
     // 加载失败**不是**「没有发票」：这两件事在页面上长得一模一样。
     // run() 把真错照原样往外抛，这里接住它，顶部由 loadError 挂一条提示。
     return
   }
   // 过期的那一趟：结果到了，但条件早被改掉了 —— 不能写进页面。
-  if (isStale(d)) return
+  if (isStale(d) || store.bookId !== bookId) return
   rows.value = d.items || []
   total.value = d.total || 0
 }
