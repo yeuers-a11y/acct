@@ -6,16 +6,20 @@
     <header class="pt-bar">
       <div class="bar-l">
         <span class="pt-title">打印模板</span>
-        <el-select v-model="scope" class="sel" @change="onScopeChange">
+        <el-select v-model="scope" class="sel" :disabled="templateWriting" @change="onScopeChange">
           <el-option v-for="(label, key) in SCOPES" :key="key" :label="label" :value="key" />
         </el-select>
-        <el-select v-model="templateId" class="sel sel-tpl" @change="loadTemplate">
+        <el-select v-model="templateId" class="sel sel-tpl" :disabled="templateWriting" @change="loadTemplate">
           <el-option v-if="showBuiltin" label="（内置默认）" :value="0" />
           <el-option v-for="t in listOfScope" :key="t.id" :label="tplLabel(t)" :value="t.id" />
         </el-select>
-        <el-button :disabled="!canCreate" @click="doCreate"><el-icon><Plus /></el-icon>&nbsp;新建</el-button>
+        <el-button :disabled="!canCreate || templateWriting" @click="doCreate">
+          <el-icon><Plus /></el-icon>&nbsp;新建
+        </el-button>
         <el-dropdown trigger="click" @command="onMore">
-          <el-button title="更多操作"><el-icon><MoreFilled /></el-icon></el-button>
+          <el-button title="更多操作" :disabled="templateWriting">
+            <el-icon><MoreFilled /></el-icon>
+          </el-button>
           <template #dropdown>
             <!-- 每项的可用性各按各的判据（utils/printTemplate.js，与后端同一套）：
                  改「系统基线」或「我的私有副本」只要能写这个账套就行（改动只对我
@@ -63,7 +67,10 @@
         <!-- 顶栏这个「保存」不能删：它是工具栏上唯一的保存入口，底部那条
              save-bar 带的是「放弃改动 + 未保存提示」。自动化回归也按
              「工具栏上有一个保存按钮」定位它（tools/uitest/pt_new.mjs）。 -->
-        <el-button type="primary" :loading="saving" :disabled="!canEditSelected || !templateId" @click="save">
+        <el-button
+          type="primary" :loading="saving"
+          :disabled="!canEditSelected || !templateId || templateWriting" @click="save"
+        >
           保存
         </el-button>
       </div>
@@ -205,10 +212,13 @@
         </div>
 
         <div class="save-bar" :class="{ dirty }">
-          <el-button @click="loadTemplate(templateId)" :disabled="!dirty">放弃改动</el-button>
+          <el-button @click="loadTemplate(templateId)" :disabled="!dirty || templateWriting">放弃改动</el-button>
           <span class="save-tip">{{ saveHint }}</span>
           <span class="spacer" />
-          <el-button type="primary" :loading="saving" :disabled="!canEditSelected || !templateId || !dirty" @click="save">
+          <el-button
+            type="primary" :loading="saving"
+            :disabled="!canEditSelected || !templateId || !dirty || templateWriting" @click="save"
+          >
             保存模板
           </el-button>
         </div>
@@ -308,6 +318,7 @@ const inspectorTab = ref('page')
 const subjects = ref([])
 const reports = ref([])
 const saving = ref(false)
+const templateWriting = ref(false)
 const {
   run: runTemplateList,
   isStale: isTemplateListStale,
@@ -817,24 +828,60 @@ function doPrint() {
  * 新 id。不跟着切的后果是下一次保存又拿旧 id（基线）再复制一份，攒出一串同名
  * 私有副本，而真正在改的那一份没人选中 —— 表现是「改了没生效」。
  */
-async function applyWriteResult(res, { relaunch = true } = {}) {
-  const forked = !!res.forked
-  if (res.id && res.id !== templateId.value) templateId.value = res.id
-  await loadTemplates()
-  if (relaunch) await loadTemplate(templateId.value)
-  return forked
+function templateWriteContext() {
+  return { bookId: store.bookId, scope: scope.value, templateId: templateId.value }
+}
+
+function sameTemplateScope(context) {
+  return context.bookId === store.bookId && context.scope === scope.value
+}
+
+function sameTemplateSelection(context) {
+  return sameTemplateScope(context) && context.templateId === templateId.value
+}
+
+/** 模板写操作一次只做一件：提示框打开、接口在途都算在动作里。 */
+async function withTemplateWrite(task) {
+  if (templateWriting.value) return
+  templateWriting.value = true
+  try {
+    return await task()
+  } finally {
+    templateWriting.value = false
+  }
+}
+
+async function applyWriteResult(res, context) {
+  if (!sameTemplateScope(context)) return false
+  const sameSelected = templateId.value === context.templateId
+  if (sameSelected && res.id && res.id !== templateId.value) templateId.value = res.id
+  if (!(await loadTemplates()) || !sameTemplateScope(context)) return false
+  const stillOnSaved = sameSelected
+    && templateId.value === (res.id || context.templateId)
+  return stillOnSaved
 }
 
 async function save() {
   if (!canEditSelected.value || !templateId.value) return
-  saving.value = true
-  try {
-    const res = await printApi.updateTemplate(store.bookId, templateId.value, { content: tpl.value })
-    await applyWriteResult(res)
-    ElMessage.success('模板已保存')
-  } finally {
-    saving.value = false
-  }
+  return withTemplateWrite(async () => {
+    const context = templateWriteContext()
+    const content = clone(tpl.value)
+    const sentSnapshot = JSON.stringify(content)
+    saving.value = true
+    try {
+      const res = await printApi.updateTemplate(
+        context.bookId, context.templateId, { content })
+      // 成功后不重新回灌同一份模板：请求在途、列表刷新期间都可能继续输入，
+      // 自动重载会把新敲的内容无声抹掉。这里只把保存水位推到真正发出去的那版。
+      const stillOnSaved = await applyWriteResult(res, context)
+      if (stillOnSaved) {
+        savedSnapshot.value = sentSnapshot
+      }
+      ElMessage.success('模板已保存')
+    } finally {
+      saving.value = false
+    }
+  })
 }
 
 /**
@@ -843,22 +890,30 @@ async function save() {
  */
 async function doRename() {
   if (!canEditSelected.value || !templateId.value) return
-  const cur = selectedTpl.value
-  if (!cur) return
-  let name
-  try {
-    ;({ value: name } = await ElMessageBox.prompt('模板名称', '重命名打印模板', {
-      inputValue: cur.name,
-      inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
-    }))
-  } catch {
-    return                       // 点了取消
-  }
-  const next = name.trim()
-  if (next === cur.name) return
-  const res = await printApi.updateTemplate(store.bookId, cur.id, { name: next })
-  await applyWriteResult(res, { relaunch: false })
-  ElMessage.success(`已改名为「${next}」`)
+  return withTemplateWrite(async () => {
+    const context = templateWriteContext()
+    const cur = selectedTpl.value
+    if (!cur) return
+    let name
+    try {
+      ;({ value: name } = await ElMessageBox.prompt('模板名称', '重命名打印模板', {
+        inputValue: cur.name,
+        inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
+      }))
+    } catch {
+      return                       // 点了取消
+    }
+    const next = name.trim()
+    if (next === cur.name) return
+    if (!sameTemplateSelection(context)) {
+      ElMessage.warning('模板已切换，未重命名')
+      return
+    }
+    const res = await printApi.updateTemplate(
+      context.bookId, context.templateId, { name: next })
+    await applyWriteResult(res, context)
+    ElMessage.success(`已改名为「${next}」`)
+  })
 }
 
 /**
@@ -870,39 +925,66 @@ async function doRename() {
  */
 async function doCreate() {
   if (!canCreate.value) return
-  let name
-  try {
-    ;({ value: name } = await ElMessageBox.prompt('新模板名称', '新建打印模板', {
-      inputValue: `${SCOPES[scope.value]} 模板`,
-      inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
-    }))
-  } catch {
-    return
-  }
-  const t = await printApi.createTemplate(store.bookId, {
-    scope: scope.value,
-    name: name.trim(),
-    content: clone(tpl.value),
-    is_default: false,
+  return withTemplateWrite(async () => {
+    const context = templateWriteContext()
+    const content = clone(tpl.value)
+    let name
+    try {
+      ;({ value: name } = await ElMessageBox.prompt('新模板名称', '新建打印模板', {
+        inputValue: `${SCOPES[scope.value]} 模板`,
+        inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
+      }))
+    } catch {
+      return
+    }
+    if (!sameTemplateSelection(context)) {
+      ElMessage.warning('模板已切换，未新建')
+      return
+    }
+    const t = await printApi.createTemplate(context.bookId, {
+      scope: context.scope,
+      name: name.trim(),
+      content,
+      is_default: false,
+    })
+    ElMessage.success('已基于当前版式新建')
+    if (!sameTemplateScope(context)) return
+    if (!(await loadTemplates()) || !sameTemplateScope(context)) return
+    // 新建请求在途时用户若已选了别的模板，不抢回当前选择，新模板留在列表里。
+    if (templateId.value === context.templateId) {
+      templateId.value = t.id
+      await loadTemplate(t.id)
+    }
   })
-  await loadTemplates()
-  templateId.value = t.id
-  await loadTemplate(t.id)
-  ElMessage.success('已基于当前版式新建')
 }
 
 async function doDelete() {
   if (!canDeleteSelected.value || !templateId.value) return
-  try {
-    await ElMessageBox.confirm('删除后无法恢复，确定删除该打印模板吗？', '删除模板', { type: 'warning' })
-  } catch {
-    return
-  }
-  await printApi.deleteTemplate(store.bookId, templateId.value)
-  ElMessage.success('已删除')
-  await loadTemplates()
-  templateId.value = listOfScope.value[0]?.id || 0
-  await loadTemplate(templateId.value)
+  return withTemplateWrite(async () => {
+    const context = templateWriteContext()
+    try {
+      await ElMessageBox.confirm('删除后无法恢复，确定删除该打印模板吗？', '删除模板', { type: 'warning' })
+    } catch {
+      return
+    }
+    if (!sameTemplateSelection(context)) {
+      ElMessage.warning('模板已切换，未删除')
+      return
+    }
+    await printApi.deleteTemplate(context.bookId, context.templateId)
+    const stillSameScope = sameTemplateScope(context)
+    const deletedCurrent = stillSameScope && templateId.value === context.templateId
+    if (stillSameScope) {
+      // 服务端已删就先把这一项从本地列表和选择里拿掉；刷新失败也不能留着
+      // 一条已经删除、却仍能继续保存/设默认/删除的模板。
+      list.value = list.value.filter((item) => item.id !== context.templateId)
+      if (deletedCurrent) templateId.value = listOfScope.value[0]?.id || 0
+    }
+    ElMessage.success('已删除')
+    if (!sameTemplateScope(context)) return
+    if (deletedCurrent) await loadTemplate(templateId.value)
+    if (!(await loadTemplates()) || !sameTemplateScope(context)) return
+  })
 }
 
 /**
@@ -916,21 +998,29 @@ async function doDelete() {
  */
 async function doToggleDefault() {
   if (!canEditSelected.value || !templateId.value) return
-  const cur = selectedTpl.value
-  if (!cur) return
-  const next = !cur.is_default
-  if (next) {
-    try {
-      await ElMessageBox.confirm(
-        `设为默认后，不指定模板直接打印${SCOPES[scope.value]}时会用这一份版式。`,
-        `将「${cur.name}」设为默认模板`, { type: 'warning' })
-    } catch {
-      return                        // 点了取消
+  return withTemplateWrite(async () => {
+    const context = templateWriteContext()
+    const cur = selectedTpl.value
+    if (!cur) return
+    const next = !cur.is_default
+    if (next) {
+      try {
+        await ElMessageBox.confirm(
+          `设为默认后，不指定模板直接打印${SCOPES[scope.value]}时会用这一份版式。`,
+          `将「${cur.name}」设为默认模板`, { type: 'warning' })
+      } catch {
+        return                        // 点了取消
+      }
     }
-  }
-  const res = await printApi.updateTemplate(store.bookId, cur.id, { is_default: next })
-  await applyWriteResult(res, { relaunch: false })
-  ElMessage.success(`「${cur.name}」${next ? '设为默认模板' : '取消默认'}`)
+    if (!sameTemplateSelection(context)) {
+      ElMessage.warning('模板已切换，默认项未修改')
+      return
+    }
+    const res = await printApi.updateTemplate(
+      context.bookId, context.templateId, { is_default: next })
+    await applyWriteResult(res, context)
+    ElMessage.success(`「${cur.name}」${next ? '设为默认模板' : '取消默认'}`)
+  })
 }
 
 function onMore(cmd) {
