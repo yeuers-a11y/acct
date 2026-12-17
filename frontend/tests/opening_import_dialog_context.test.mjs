@@ -86,11 +86,12 @@ function makeHarness(handlers = {}) {
       result, canConfirm, balanced, diff, store, ElMessage, ElMessageBox, api,
       moneyText, emit,
     } = deps
+    let alive = true
     let parseSeq = 0
     ${['invalidateParse', 'onPick', 'parseFile', 'doParse', 'reparse', 'confirm', 'beforeClose', 'reset'].map(grabFn).join('\n')}
     return {
       invalidateParse, onPick, parseFile, doParse, reparse,
-      confirm, beforeClose, reset,
+      confirm, beforeClose, reset, unmount() { alive = false },
     }
   `)(state)
   return { ...state, calls, functions }
@@ -230,6 +231,73 @@ await test('关弹窗重置会作废在途解析', async () => {
   assert.equal(page.step.value, 'pick')
   assert.equal(page.file.value, null)
   assert.deepEqual(page.result.value.rows, [])
+})
+
+await test('解析失败回包在切账套或离页后不再向当前页面弹旧错误', async () => {
+  const switchedReply = deferred()
+  const switched = makeHarness({ parse: () => switchedReply.promise })
+  const switchedRun = switched.functions.doParse()
+  switched.store.bookId = 8
+  switchedReply.reject(new Error('old book failed'))
+  assert.equal(await switchedRun, false)
+  assert.equal(switched.calls.errors.length, 0)
+  assert.equal(switched.parsing.value, false)
+
+  const leftReply = deferred()
+  const left = makeHarness({ parse: () => leftReply.promise })
+  const leftRun = left.functions.doParse()
+  left.functions.unmount()
+  leftReply.reject(new Error('left page failed'))
+  assert.equal(await leftRun, false)
+  assert.equal(left.calls.errors.length, 0)
+  assert.equal(left.parsing.value, false)
+})
+
+await test('重解析失败回包在离页后不再弹旧错误', async () => {
+  const reply = deferred()
+  const page = makeHarness({ parse: () => reply.promise })
+  page.step.value = 'preview'
+  page.result.value = { rows: [{ code: 'old' }], matched: 1, basis: 'opening' }
+  const running = page.functions.reparse('closing')
+  page.functions.unmount()
+  reply.reject(new Error('left page reparsing failed'))
+
+  assert.equal(await running, false)
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.reparsing.value, false)
+})
+
+await test('解析成功回包在离页后不再回填步骤与预览', async () => {
+  const reply = deferred()
+  const page = makeHarness({ parse: () => reply.promise })
+  const running = page.functions.doParse()
+  page.functions.unmount()
+  reply.resolve({ rows: [{ code: 'late' }], matched: 1 })
+
+  assert.equal(await running, false)
+  assert.equal(page.step.value, 'pick')
+  assert.deepEqual(page.result.value.rows, [])
+  assert.equal(page.parsing.value, false)
+})
+
+await test('借贷不平确认框等待期间卸载，不再把预览交给已卸载页面', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  page.step.value = 'preview'
+  const preview = { rows: [{ code: '1001' }], matched: 1, balanced: false }
+  page.result.value = preview
+  const running = page.functions.confirm()
+  page.functions.unmount()
+  answer.resolve()
+
+  assert.equal(await running, false)
+  assert.equal(page.calls.imports.length, 0)
+  assert.equal(page.step.value, 'preview')
+  assert.equal(page.confirming.value, false)
+})
+
+await test('组件卸载钩子会停止迟到回包副作用', () => {
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)

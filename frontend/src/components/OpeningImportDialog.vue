@@ -144,7 +144,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, UploadFilled, View } from '@element-plus/icons-vue'
 import * as api from '@/api/book'
@@ -174,6 +174,11 @@ const confirming = ref(false)
 const moreErrors = ref(false)
 const result = ref({ rows: [], errors: [] })
 let parseSeq = 0
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 const PREVIEW_ROWS = 200
 const allErrors = computed(() => result.value.errors || [])
@@ -250,7 +255,7 @@ async function parseFile(b = basis.value) {
   const fd = new FormData()
   fd.append('file', selectedFile)
   const parsed = await api.parseOpenings(bookId, fd, b, currentYear)
-  if (seq !== parseSeq || store.bookId !== bookId
+  if (!alive || seq !== parseSeq || store.bookId !== bookId
     || store.currentYear !== currentYear || file.value !== selectedFile) return false
   result.value = parsed
   step.value = 'preview'
@@ -260,13 +265,16 @@ async function parseFile(b = basis.value) {
 async function doParse() {
   if (!file.value || parsing.value || reparsing.value || confirming.value) return false
   const seq = parseSeq + 1
+  const bookId = store.bookId
+  const currentYear = store.currentYear
   parsing.value = true
   try {
     const ok = await parseFile()
     if (!ok || seq !== parseSeq) return false
     return true
   } catch (e) {
-    if (seq !== parseSeq) return false
+    if (!alive || seq !== parseSeq || store.bookId !== bookId
+      || store.currentYear !== currentYear) return false
     ElMessage.error(e?.response?.data?.detail || '解析失败')
     return false
   } finally {
@@ -286,6 +294,8 @@ async function reparse(b) {
     return false
   }
   const seq = parseSeq + 1
+  const bookId = store.bookId
+  const currentYear = store.currentYear
   reparsing.value = true
   moreErrors.value = false
   try {
@@ -293,7 +303,8 @@ async function reparse(b) {
     if (!ok || seq !== parseSeq) return false
     return true
   } catch (e) {
-    if (seq !== parseSeq) return false
+    if (!alive || seq !== parseSeq || store.bookId !== bookId
+      || store.currentYear !== currentYear) return false
     ElMessage.error(e?.response?.data?.detail || '解析失败')
     return false
   } finally {
@@ -309,7 +320,7 @@ async function confirm() {
   const selectedFile = file.value
   const preview = result.value
   const previewBasis = basis.value
-  const isCurrent = () => seq === parseSeq && store.bookId === bookId
+  const isCurrent = () => alive && seq === parseSeq && store.bookId === bookId
     && store.currentYear === currentYear && file.value === selectedFile
     && result.value === preview && basis.value === previewBasis
   confirming.value = true
