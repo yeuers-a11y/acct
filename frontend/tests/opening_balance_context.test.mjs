@@ -269,5 +269,70 @@ await test('保存请求期间切换账套，只完成原账套写入且不刷�
   assert.equal(harness.saving.value, false)
 })
 
+console.log('\n== 保存期间的编辑 ==')
+
+await test('保存期间金额与方向事件都不能再改草稿', async () => {
+  const amounts = {}
+  const drafts = {}
+  const sides = { 1: '借' }
+  const data = { value: { editable: true } }
+  let sanitizeCalls = 0
+  const { typeAmount, flip } = new Function('deps', `
+    const {
+      saving, data, amounts, drafts, sides, ElMessage,
+      sanitizeAmountDetailed, amountInputText,
+    } = deps
+    ${grabFn('typeAmount', SRC)}
+    ${grabFn('flip', SRC)}
+    return { typeAmount, flip }
+  `)({
+    saving: { value: true },
+    data,
+    amounts,
+    drafts,
+    sides,
+    ElMessage: { error() {}, warning() {} },
+    sanitizeAmountDetailed() {
+      sanitizeCalls++
+      return { value: '999', notices: [] }
+    },
+    amountInputText: (typed) => typed,
+  })
+
+  typeAmount({ id: 1, is_leaf: true, code: '1001', name: '库存现金' }, '999')
+  flip({ id: 1, is_leaf: true })
+
+  assert.equal(sanitizeCalls, 0)
+  assert.deepEqual(amounts, {})
+  assert.deepEqual(drafts, {})
+  assert.equal(sides[1], '借')
+})
+
+await test('保存期间导入回调直接拒绝，不覆盖正在保存的快照', async () => {
+  const warnings = []
+  const applyImport = new Function('deps', `
+    const { saving, ElMessage } = deps
+    ${grabFn('applyImport', SRC)}
+    return applyImport
+  `)({
+    saving: { value: true },
+    ElMessage: {
+      warning(message) { warnings.push(message) },
+      error() {},
+      success() {},
+    },
+  })
+
+  applyImport({ rows: [{ subject_id: 1, signed: '999' }], year: 2026 })
+  assert.match(warnings.join('\n'), /期初余额正在保存/)
+})
+
+await test('金额输入、方向标签与导入按钮都在保存期间禁用', () => {
+  assert.match(SRC, /v-if="s\.is_leaf"[\s\S]{0,160}:disabled="!data\.editable \|\| saving"/)
+  assert.match(SRC, /:disabled="initBlocking \|\| saving" @click="importVisible = true"/)
+  assert.match(SRC, /:class="\{ flip: s\.is_leaf, 'is-disabled': s\.is_leaf && saving \}"/)
+  assert.match(grabFn('flip', SRC), /if \(saving\.value/)
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  opening_balance_context: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

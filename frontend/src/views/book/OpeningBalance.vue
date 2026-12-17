@@ -45,7 +45,7 @@
       <div class="head-actions">
         <el-button @click="downloadTpl">下载空白模板</el-button>
         <el-button @click="exportXlsx">导出当前</el-button>
-        <el-button :disabled="initBlocking" @click="importVisible = true">
+        <el-button :disabled="initBlocking || saving" @click="importVisible = true">
           从 Excel 导入
         </el-button>
         <el-button type="primary" :loading="saving"
@@ -76,13 +76,16 @@
               <el-tag
                 :type="sideOf(s) === '借' ? 'primary' : 'warning'"
                 size="small"
-                :class="{ flip: s.is_leaf }"
-                :role="s.is_leaf ? 'button' : undefined"
-                :tabindex="s.is_leaf ? 0 : undefined"
+                :class="{ flip: s.is_leaf, 'is-disabled': s.is_leaf && saving }"
+                :role="s.is_leaf && !saving ? 'button' : undefined"
+                :tabindex="s.is_leaf && !saving ? 0 : undefined"
+                :aria-disabled="s.is_leaf ? saving : undefined"
                 @click="flip(s)"
                 @keydown.enter.prevent="flip(s)"
                 @keydown.space.prevent="flip(s)"
-                :title="s.is_leaf ? flipHint(s) : '上级科目：方位和金额都是下面这些明细的合计'"
+                :title="saving
+                  ? '正在保存期初余额'
+                  : (s.is_leaf ? flipHint(s) : '上级科目：方位和金额都是下面这些明细的合计')"
               >{{ sideOf(s) }}</el-tag>
               <el-tooltip v-if="reverse(s)" content="与科目默认方向相反" placement="top">
                 <span class="rev">反</span>
@@ -92,7 +95,7 @@
               <el-input
                 v-if="s.is_leaf"
                 :model-value="shown(s.id)"
-                :disabled="!data.editable"
+                :disabled="!data.editable || saving"
                 size="small"
                 class="money"
                 align="right"
@@ -317,6 +320,7 @@ function moneyText(cents) {
 const shown = (id) => (drafts[id] !== undefined ? drafts[id] : (amounts[id] ?? ''))
 
 function typeAmount(s, typed) {
+  if (saving.value || !data.value.editable || !s.is_leaf) return
   const { value, notices } = sanitizeAmountDetailed(typed)
   // 超出**数据模型上限**（18 位整数，后端也存不下）：**不收**。
   // 这一类不是「丢了几位」，是「这个数根本不认」——
@@ -446,7 +450,7 @@ const flipHint = (s) => `点击切换为${sides[s.id] === '借' ? '贷' : '借'}
 // 反方向余额（应收账款挂客户预收）就没法录，而界面一直在暗示它可以。
 
 function flip(s) {
-  if (!data.value.editable || !s.is_leaf) return
+  if (saving.value || !data.value.editable || !s.is_leaf) return
   sides[s.id] = sides[s.id] === '借' ? '贷' : '借'
   dirty.value = true
 }
@@ -640,6 +644,10 @@ async function save() {
  *  值照原样填进去 —— 悄悄截小的话，用户看不出是哪一处被改了。
  */
 function applyImport(res) {
+  if (saving.value) {
+    ElMessage.warning('期初余额正在保存，请等待完成后再导入')
+    return
+  }
   // ---- 先核对「这份解析结果是不是我这一页的」再填 ----------------------
   //
   // 解析结果里的每一行都指着**解析时那张科目表**的科目 id。年度对不上时，
@@ -821,6 +829,7 @@ onMounted(async () => {
 .grid .code { width: 130px; color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
 .grid .dir { width: 88px; text-align: center; }
 .grid .dir .flip { cursor: pointer; user-select: none; }
+.grid .dir .flip.is-disabled { cursor: default; opacity: .55; pointer-events: none; }
 .grid .dir .rev { margin-left: 4px; font-size: 11px; color: var(--cwq-danger); }
 .grid .amt { width: 220px; }
 .grid .sub-total :deep(input) { font-weight: 600; }
