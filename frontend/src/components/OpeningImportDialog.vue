@@ -4,6 +4,9 @@
     title="从 Excel 导入期初余额"
     :width="dialogWidth"
     :close-on-click-modal="false"
+    :close-on-press-escape="!confirming"
+    :show-close="!confirming"
+    :before-close="beforeClose"
     @closed="reset"
   >
     <!-- 第 1 步：选文件 -->
@@ -127,11 +130,12 @@
     </div>
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
+      <el-button :disabled="confirming" @click="visible = false">取消</el-button>
       <el-button v-if="step === 'pick'" type="primary" :disabled="!file || parsing" :loading="parsing" @click="doParse">
         <el-icon><View /></el-icon>&nbsp;解析并预览
       </el-button>
-      <el-button v-if="step === 'preview'" type="primary" :disabled="!canConfirm" :loading="confirming" @click="confirm">
+      <el-button v-if="step === 'preview'" type="primary"
+                 :disabled="!canConfirm || confirming" :loading="confirming" @click="confirm">
         确认导入
       </el-button>
       <el-button v-if="step === 'done'" type="primary" @click="visible = false">知道了</el-button>
@@ -214,6 +218,7 @@ function invalidateParse() {
 }
 
 function onPick(uploadFile) {
+  if (confirming.value) return
   const name = uploadFile.raw?.name || uploadFile.name || ''
   // accept 只是给文件选择框的建议，拖进来的文件不经过它 —— 这里再拦一道，
   // 否则拖一个 .txt 进来，报错来自后端而不是这里，用户看不懂
@@ -331,6 +336,11 @@ async function confirm() {
   } finally {
     if (seq === parseSeq) confirming.value = false
   }
+}
+
+function beforeClose(done) {
+  if (confirming.value) return
+  done()
 }
 
 function reset() {

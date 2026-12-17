@@ -87,8 +87,11 @@ function makeHarness(handlers = {}) {
       moneyText, emit,
     } = deps
     let parseSeq = 0
-    ${['invalidateParse', 'onPick', 'parseFile', 'doParse', 'reparse', 'confirm', 'reset'].map(grabFn).join('\n')}
-    return { invalidateParse, onPick, parseFile, doParse, reparse, confirm, reset }
+    ${['invalidateParse', 'onPick', 'parseFile', 'doParse', 'reparse', 'confirm', 'beforeClose', 'reset'].map(grabFn).join('\n')}
+    return {
+      invalidateParse, onPick, parseFile, doParse, reparse,
+      confirm, beforeClose, reset,
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -184,6 +187,37 @@ await test('确认成功只发出点击时固定的预览，并进入完成态',
   assert.equal(page.calls.imports[0], preview)
   assert.equal(page.step.value, 'done')
   assert.equal(page.confirming.value, false)
+})
+
+await test('确认等待期间不能换文件，确认框关闭入口被写锁挡住', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  page.step.value = 'preview'
+  const preview = { rows: [{ code: '1001' }], matched: 1, balanced: false }
+  page.result.value = preview
+  const original = page.file.value
+  const running = page.functions.confirm()
+
+  page.functions.onPick({ raw: { name: '乙.xlsx' }, name: '乙.xlsx' })
+  let closed = false
+  page.functions.beforeClose(() => { closed = true })
+  assert.equal(page.file.value, original)
+  assert.equal(closed, false)
+
+  answer.resolve()
+  await running
+  page.confirming.value = false
+  page.functions.beforeClose(() => { closed = true })
+  assert.equal(closed, true)
+})
+
+await test('确认在途时冻结弹窗关闭、取消与重复确认入口', () => {
+  const dialog = (PAGE.match(/<el-dialog(?=\s)[^>]*>/) || [''])[0]
+  assert.match(dialog, /:close-on-press-escape="!confirming"/)
+  assert.match(dialog, /:show-close="!confirming"/)
+  assert.match(dialog, /:before-close="beforeClose"/)
+  assert.match(PAGE, /<el-button :disabled="confirming" @click="visible = false">取消<\/el-button>/)
+  assert.match(PAGE, /:disabled="!canConfirm \|\| confirming" :loading="confirming" @click="confirm"/)
 })
 
 await test('关弹窗重置会作废在途解析', async () => {
