@@ -47,6 +47,7 @@ function buildFunctions(names, deps) {
       reportWriteBusy, templateId, template, allTemplates, store,
       dirty, ready, api, ElMessage, ElMessageBox,
       router, visibleTemplates, dirtyKeysReset, load,
+      labelWriteChains = new Map(),
     } = deps
     ${HELPERS}
     ${names.map((name) => grabFn(name, SRC)).join('\n')}
@@ -345,6 +346,24 @@ await test('行样式写入失败后释放共用的写锁', async () => {
 
   assert.equal(state.structureBusy.value, false)
   assert.equal(state.reportWriteBusy.value, false)
+})
+
+await test('结构操作先等待在途的项目名与列名写入', async () => {
+  const gate = deferred()
+  const state = sharedState()
+  state.labelWriteChains = new Map([['row-label', gate.promise]])
+  const { withStructureBusy } = buildFunctions(['withStructureBusy'], state)
+  let ran = false
+
+  const running = withStructureBusy(() => { ran = true })
+  await Promise.resolve()
+  assert.equal(ran, false, '名称写入尚未完成就改了行号')
+  assert.equal(state.structureBusy.value, true)
+
+  gate.resolve()
+  await running
+  assert.equal(ran, true)
+  assert.equal(state.structureBusy.value, false)
 })
 
 await test('行样式按钮在共用写锁期间全部禁用', () => {

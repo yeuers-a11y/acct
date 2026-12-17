@@ -265,6 +265,7 @@ t('**行为**：双击「＋行」只发一次 POST', async () => {
     const templateId = deps.templateId
     const store = deps.store
     const reportWriteBusy = deps.reportWriteBusy
+    const labelWriteChains = new Map()
     let viewAlive = true
     ${grabFn('currentReportSelection', s)}
     ${grabFn('sameReportSelection', s)}

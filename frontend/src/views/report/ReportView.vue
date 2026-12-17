@@ -1065,6 +1065,7 @@ async function withStructureBusy(fn) {
   if (reportWriteBusy.value) return
   structureBusy.value = true
   try {
+    await Promise.all([...labelWriteChains.values()])
     await fn()
   } finally {
     structureBusy.value = false
