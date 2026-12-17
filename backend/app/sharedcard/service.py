@@ -2064,12 +2064,16 @@ def _target_book_hint(payload):
     snapshot = payload.get("entry_snapshot")
     if not isinstance(snapshot, list) or not snapshot:
         return None
-    books = {item.get("book_id") for item in snapshot if isinstance(item, dict)}
-    books.discard(None)
+    books = set()
+    for item in snapshot:
+        if not isinstance(item, dict):
+            continue
+        book_id = item.get("book_id")
+        if type(book_id) is int and 1 <= book_id <= DB_INT_MAX:
+            books.add(book_id)
     if len(books) != 1:
         return None
-    book_id = books.pop()
-    return book_id if type(book_id) is int else None
+    return next(iter(books))
 
 
 def _book_period_labels(ctx, visible_books, only_book=None):

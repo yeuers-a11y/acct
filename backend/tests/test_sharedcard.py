@@ -5267,3 +5267,15 @@ def test_共享卡核对组编号限制有符号bigint范围(shared, client, aut
         response = client.post(base, headers=auth, json=body)
         assert response.status_code == 422, (
             body, response.status_code, response.text[:300])
+
+
+def test_共享卡核对快照账套提示非法时不返回500(continuous_case, client, auth):
+    """快照只是读取范围提示，非法 book_id 应退回全量核对并报快照不匹配。"""
+    path, _workspace, _tx, entry, payload = continuous_case
+    for bad_book in ([], {}, HUGE):
+        response = client.post(path + "/reconciliations", headers=auth, json={
+            **payload,
+            "entry_snapshot": [{"id": entry["id"], "book_id": bad_book}],
+        })
+        assert response.status_code == 409, (
+            bad_book, response.status_code, response.text[:300])
