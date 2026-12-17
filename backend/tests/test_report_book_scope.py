@@ -109,6 +109,15 @@ def _import_payload(fingerprint="0123456789abcdef01234567"):
     }
 
 
+def test_导入模板时越界年度返回422(client, auth, book):
+    r = client.post(
+        f"/api/reports/templates/import?book_id={book.id}&year=2147483648",
+        headers=auth,
+        json=_import_payload(),
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 # ------------------------------------------------------------ 列表的可见性
 
 
