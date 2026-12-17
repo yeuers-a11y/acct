@@ -869,6 +869,14 @@ function syncBookView() {
   }
 }
 
+function clearCreatedGuideWhenClosed(open) {
+  if (open || !initBookId.value) return
+  if (store.lastCreatedBookId !== initBookId.value) return
+  store.setLastCreatedBook(0)
+}
+
+watch(initVisible, clearCreatedGuideWhenClosed)
+
 onMounted(() => {
   loading.value = !store.books.length
   syncBookView()
