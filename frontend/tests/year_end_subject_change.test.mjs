@@ -85,11 +85,13 @@ t('年度结转从确认到重提都固定发起时的账套', () => {
     '年度结转入口没有把发起账套交给重提函数')
 })
 
-t('年度结转成功后刷新页面失败，不再误报成结转失败', () => {
+t('年度结转成功后的刷新只在原账套原年度继续', () => {
   assert.ok(/年度结转已完成，但页面刷新失败；请刷新后再查看新年度/.test(PANEL),
     '服务端已结转成功、仅刷新失败时仍会被外层 catch 说成「年度结转失败」')
-  assert.ok(/if \(store\.bookId === bookId\)[\s\S]{0,500}store\.setYear\(r\.new_year\)/.test(PANEL),
-    '切换账套后仍把旧账套的新年度写到当前账套')
+  assert.ok(/const sameContext = \(\) => store\.bookId === bookId && store\.currentYear === from/.test(PANEL),
+    '年度结转没有固定发起年度')
+  assert.ok(/await store\.loadBooks\(\)[\s\S]{0,220}if \(!sameContext\(\)\) return[\s\S]{0,220}await store\.loadPeriods\(\)[\s\S]{0,220}if \(!sameContext\(\)\) return[\s\S]{0,160}store\.setYear\(r\.new_year\)/.test(PANEL),
+    '切换账套/年度后仍把旧账套的新年度写到当前页面')
 })
 
 console.log('== 弹窗：并排摆出新旧科目名与要搬的钱 ==')
