@@ -50,7 +50,7 @@ from app.accounting.vouchers import (create_voucher,
                                      VoucherNumberAllocator)
 from app.core.config import settings
 from app.core.db import SessionLocal, begin_repeatable_read
-from app.core.deps import is_read_only, normalize_role
+from app.core.deps import DB_INT_MAX, is_read_only, normalize_role
 from app.core.idempotency import request_hash
 from app.core.text_clean import scrub_control_chars
 from app.mcp import auth as mcp_auth
@@ -158,7 +158,7 @@ class ProposalEntryIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    subject_id: int = Field(gt=0)
+    subject_id: int = Field(ge=1, le=DB_INT_MAX)
     direction: Literal["DEBIT", "CREDIT"]
     #: 两位小数的金额（如 ``"1200.00"``）。负数 = 红字。
     #: **字符串或数字都行** —— 客户端会把数字样字符串转成 JSON 数字，

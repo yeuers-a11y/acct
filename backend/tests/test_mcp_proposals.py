@@ -770,6 +770,16 @@ def test_year_与_period_code_矛盾时直接被拒(db, book, subjects):
                        reason="范围矛盾", operations=[_create_op(subjects)])
 
 
+def test_提交凭证提案时越界科目编号在校验层拒绝(db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+    operations = [_create_op(subjects)]
+    operations[0]["entries"][0]["subject_id"] = 2147483648
+
+    with pytest.raises(ValidationError):
+        _proposal(db, _principal(token, admin_user),
+                  _payload(book, subjects, operations=operations))
+
+
 def test_proposal_requires_enabled_flag(db, book, subjects, admin_user,
                                         monkeypatch):
     token = _token(db, admin_user)
