@@ -101,10 +101,17 @@ function harness(over = {}) {
       store, isLocked, deletingId, selection, rows, total,
       ElMessageBox, ElMessage, api, load,
     } = deps
+    let alive = true
     ${REMOVE_SRC}
-    return removeOne
+    return {
+      removeOne,
+      unmount() { alive = false },
+    }
   `)(deps)
-  return { ...deps, ...deps.ElMessageBox, removeOne, calls, said }
+  return {
+    ...deps, ...deps.ElMessageBox, removeOne: removeOne.removeOne,
+    unmount: removeOne.unmount, calls, said,
+  }
 }
 
 const ROW = { id: 9, voucher_no: '记-0009', status: 'DRAFT' }
@@ -212,10 +219,57 @@ test('删除失败或取消后释放按钮，不提前移除列表中仍在的�
   assert.equal(page.deletingId.value, null)
 })
 
+test('删除确认框等待期间离页，不再发出删除凭证请求', async () => {
+  const confirm = deferred()
+  const page = harness({
+    ElMessageBox: {
+      confirm: () => {
+        page.calls.confirm++
+        return confirm.promise
+      },
+    },
+  })
+  const request = page.removeOne(ROW)
+  page.unmount()
+  confirm.resolve(true)
+  await request
+
+  assert.deepEqual(page.calls.remove, [])
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.deletingId.value, null)
+})
+
+test('删除请求离页后不再提示、改旧列表或刷新页面', async () => {
+  const started = deferred()
+  const reply = deferred()
+  const page = harness({
+    api: {
+      deleteVoucher: (bookId, id) => {
+        page.calls.remove.push({ bookId, id })
+        started.resolve()
+        return reply.promise
+      },
+    },
+  })
+  const request = page.removeOne(ROW)
+  await started.promise
+  page.unmount()
+  reply.resolve()
+  await request
+
+  assert.deepEqual(page.rows.value.map((row) => row.id), [9, 10])
+  assert.deepEqual(page.selection.value.map((row) => row.id), [9, 10])
+  assert.equal(page.total.value, 2)
+  assert.equal(page.calls.load, 0)
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.deletingId.value, null)
+})
+
 test('删除按钮在整个删除动作期间禁用', () => {
   assert.match(
     VIEW,
     /:disabled="isLocked\(row\) \|\| deletingId !== null"/,
     '确认框或请求在途时删除按钮仍然可以再次点击',
   )
+  assert.match(VIEW, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })

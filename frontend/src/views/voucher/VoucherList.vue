@@ -201,7 +201,7 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Printer, Upload } from '@element-plus/icons-vue'
@@ -221,6 +221,12 @@ import { reportNumber } from '@/utils/format'
 const store = useSessionStore()
 const router = useRouter()
 const route = useRoute()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
+
 const rows = ref([])
 const total = ref(0)
 /**
@@ -511,7 +517,7 @@ function open(row) {
  * 取消本来就是一个正常的决定，不该当异常。
  */
 async function removeOne(row) {
-  if (deletingId.value !== null) return
+  if (!alive || deletingId.value !== null) return
   if (isLocked(row)) {
     return ElMessage.warning(
       row.status === 'POSTED'
@@ -527,12 +533,14 @@ async function removeOne(row) {
       .then(() => true)
       .catch(() => false)
     if (!ok) return
+    if (!alive) return
     // 确认框打开期间换账套后，旧行 id 不能被拿去请求新账套。
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，未删除凭证')
       return
     }
     await api.deleteVoucher(bookId, voucherId)
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success(`已在原账套删除凭证 ${voucherNo}`)
       return
