@@ -5246,3 +5246,24 @@ def test_共享卡工作台导出拒绝非法行编号(shared, client, auth, loa
             url, headers=auth, json={"kind": kind, "ids": ids})
         assert response.status_code == 422, (
             kind, ids, response.status_code, response.text[:300])
+
+
+def test_共享卡核对组编号限制有符号bigint范围(shared, client, auth, loaded):
+    """核对组主键是 BigInteger，既不能套 int32，也不能放过 bigint 溢出。"""
+    huge_bigint = 9_223_372_036_854_775_808
+    base = shared + f"/cards/{loaded['card_id']}/reconciliations"
+
+    response = client.patch(
+        f"{base}/{huge_bigint}", headers=auth, json={"note": ""})
+    assert response.status_code == 422, response.text[:300]
+
+    response = client.delete(f"{base}/{huge_bigint}", headers=auth)
+    assert response.status_code == 422, response.text[:300]
+
+    for body in (
+        {"group_id": huge_bigint, "bank": [], "entries": []},
+        {"merge_group_ids": [huge_bigint], "bank": [], "entries": []},
+    ):
+        response = client.post(base, headers=auth, json=body)
+        assert response.status_code == 422, (
+            body, response.status_code, response.text[:300])

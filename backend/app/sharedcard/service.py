@@ -69,6 +69,11 @@ from app.sharedcard.ctx import Ctx, ctx_dep
 #: 参数「无默认值」的形状，``build_body_payload_wrapper`` 仍能正常分发 POST 请求体。
 DbPathId = Annotated[int, Path(ge=1, le=DB_INT_MAX)]
 DbQueryId = Annotated[int | None, Query(ge=1, le=DB_INT_MAX)]
+#: 核对组主键由 UUID 派生，是负数 / 正数皆可的 PostgreSQL BIGINT。
+#: 不能套 int32，但超出有符号 64 位同样会让查询触发 22003。
+DB_BIGINT_MIN = -(1 << 63)
+DB_BIGINT_MAX = (1 << 63) - 1
+DbGroupId = Annotated[int, Path(ge=DB_BIGINT_MIN, le=DB_BIGINT_MAX)]
 
 CARD_TABLE = "sharedcard_card"
 MEMBER_TABLE = "sharedcard_member"
@@ -193,6 +198,15 @@ def _db_id(value, label: str = "编号") -> int:
     if type(value) is not int:
         _fail("%s无效。" % label)
     if not 1 <= value <= DB_INT_MAX:
+        _fail("%s超出有效范围。" % label)
+    return value
+
+
+def _group_id(value, label: str = "核对组编号") -> int:
+    """校验核对组的 BIGINT 主键范围，保留历史正数编号的兼容性。"""
+    if type(value) is not int:
+        _fail("%s无效。" % label)
+    if not DB_BIGINT_MIN <= value <= DB_BIGINT_MAX:
         _fail("%s超出有效范围。" % label)
     return value
 
@@ -5830,10 +5844,7 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
     组还是原来那一组（分录不变），只把新流水加进银行侧，差额随之缩小；
     差额归零，这一组才算真正对上。
     """
-    try:
-        group_id = int(payload.get("group_id"))
-    except (TypeError, ValueError):
-        _fail("核对组编号不合法。")
+    group_id = _group_id(payload.get("group_id"))
     group = next((g for g in model.get("groups") or []
                   if int(g.get("id")) == group_id), None)
     if not group:
@@ -5949,7 +5960,9 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
     """
     raw_ids = payload.get("merge_group_ids")
     if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 200 \
-            or any(type(item) is not int for item in raw_ids) \
+            or any(type(item) is not int
+                   or not DB_BIGINT_MIN <= item <= DB_BIGINT_MAX
+                   for item in raw_ids) \
             or len(set(raw_ids)) != len(raw_ids):
         _fail("请提供不重复的待合并容缺组编号列表。")
     merge_ids = list(raw_ids)
@@ -6182,7 +6195,7 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         "archived_groups": archived_groups,
     }
 
-def update_reconciliation(card_id: DbPathId, group_id: int, payload: dict,
+def update_reconciliation(card_id: DbPathId, group_id: DbGroupId, payload: dict,
                           ctx: Ctx = Depends(ctx_dep)):
     """修改（添加 / 编辑 / 清空）生效核对组的说明。
 
@@ -6190,6 +6203,7 @@ def update_reconciliation(card_id: DbPathId, group_id: int, payload: dict,
     返回更新后的核对组对象供页面原地打补丁，无需重拉整个工作台。
     """
     _require_caps()
+    group_id = _group_id(group_id)
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     if not isinstance(payload, dict) or "note" not in payload:
@@ -6241,9 +6255,10 @@ def update_reconciliation(card_id: DbPathId, group_id: int, payload: dict,
     ctx.audit_write("sharedcard_group_note_updated")
     return {"id": int(group_id), "ok": True, "group": _group_view(updated)}
 
-def revoke(card_id: DbPathId, group_id: int, ctx: Ctx = Depends(ctx_dep)):
+def revoke(card_id: DbPathId, group_id: DbGroupId, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
+    group_id = _group_id(group_id)
     books = _books(ctx)
     # 跨账套精准按 id / group_key 查 2 行，替代全表扫描整张 sharedcard_recon。
     found_group = _read_across(
