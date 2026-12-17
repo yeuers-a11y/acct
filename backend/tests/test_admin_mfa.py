@@ -297,6 +297,14 @@ def test_还没点链接时poll只回待验证(client, admin_user, mfa_ready):
     assert not r.json().get("access_token")
 
 
+def test_轮询越界挑战编号返回422(client):
+    r = client.post(
+        "/api/auth/mfa/poll",
+        json={"challenge_id": 2147483648, "client_secret": "x"},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 # ============================================================ 5. 只能换一次
 
 

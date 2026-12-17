@@ -41,7 +41,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log as write_audit
-from app.api.schemas import LoginIn, RegisterIn, TokenOut
+from app.api.schemas import DbId, LoginIn, RegisterIn, TokenOut
 from app.core import audit as core_audit
 from app.core import system_settings
 from app.core import lockout
@@ -104,7 +104,7 @@ class MfaPollOut(BaseModel):
 class MfaChallengeIn(BaseModel):
     """「用 challenge_id + client_secret 证明我是发起方」的入参。"""
 
-    challenge_id: int = Field(ge=1)
+    challenge_id: DbId
     client_secret: str = Field(min_length=1, max_length=256)
     # 应急口令。**只在进程环境里配了 ADMIN_MFA_EMERGENCY_CODE 时才有用**，
     # 用一次即废。它绝不出现在任何响应里，也绝不写日志。
