@@ -18,11 +18,27 @@ const initLoadSeq = new WeakMap()
 const initLoadEpoch = new WeakMap()
 const authFlowSeq = new WeakMap()
 const mfaResendInFlight = new WeakMap()
+const refreshMeSeq = new WeakMap()
+
+function invalidateRefreshMe(store) {
+  refreshMeSeq.set(store, (refreshMeSeq.get(store) || 0) + 1)
+}
+
+function nextRefreshMeSeq(store) {
+  const seq = (refreshMeSeq.get(store) || 0) + 1
+  refreshMeSeq.set(store, seq)
+  return seq
+}
+
+function isCurrentRefreshMe(store, token, seq) {
+  return store.token === token && refreshMeSeq.get(store) === seq
+}
 
 function nextAuthFlowSeq(store) {
   const seq = (authFlowSeq.get(store) || 0) + 1
   authFlowSeq.set(store, seq)
   mfaResendInFlight.delete(store)
+  invalidateRefreshMe(store)
   invalidateBootstrap(store)
   return seq
 }
@@ -523,6 +539,7 @@ const useSessionStoreBase = defineStore('session', {
      */
     applyToken(data) {
       if (!data?.access_token) return
+      invalidateRefreshMe(this)
       invalidateBootstrap(this)
       if (data.user?.id != null && this.user?.id != null
           && String(data.user.id) !== String(this.user.id)) {
@@ -837,10 +854,16 @@ const useSessionStoreBase = defineStore('session', {
      *  is_admin 字段，不刷新的话管理员会凭空丢掉「用户与授权」菜单。
      *  顺带也能让被降权的人立刻生效。 */
     async refreshMe() {
+      const token = this.token
+      if (!token) return
+      const seq = nextRefreshMeSeq(this)
       try {
-        this.user = await authApi.me()
+        const user = await authApi.me()
+        if (!isCurrentRefreshMe(this, token, seq)) return
+        this.user = user
         localStorage.setItem('cwq_user', JSON.stringify(this.user))
       } catch {
+        if (!isCurrentRefreshMe(this, token, seq)) return
         // 令牌已经失效（或 /me 挂了）—— 这是**被清掉**，不是人点的登出。
         // 所以只清本地、不去补一条 LOGOUT 留痕：那条请求注定 401，
         // 就算通了也会把「被动失效」记成「本人登出」，审计上反而是假的。
@@ -911,6 +934,7 @@ const useSessionStoreBase = defineStore('session', {
     /** 将 bootstrap 的权威结果写入 Pinia，并更新仅包含上下文元数据的快照。 */
     applyBootstrap(data = {}) {
       ensureBookSwitchWatch(this)
+      invalidateRefreshMe(this)
       nextPeriodLoadSeq(this)
       nextBooksLoadSeq(this)
       nextBookGroupLoadSeq(this)
@@ -969,6 +993,7 @@ const useSessionStoreBase = defineStore('session', {
      */
     applyProfile(data) {
       if (!data) return
+      invalidateRefreshMe(this)
       const next = { ...(this.user || {}) }
       for (const k of ['id', 'username', 'real_name', 'is_admin']) {
         if (data[k] !== undefined) next[k] = data[k]
