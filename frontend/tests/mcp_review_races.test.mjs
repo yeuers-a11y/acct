@@ -536,6 +536,71 @@ await t('结果不明、正在核实时，再点确认也回 busy，不重发', 
 })
 
 console.log('')
+console.log('== 状态轮询与审核动作交错 ==')
+
+await t('确认前发出的轮询晚回，不能把已执行提案改回待审', async () => {
+  const quiet = deferred()
+  let gets = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      gets += 1
+      return gets === 2 ? quiet.promise : proposal()
+    },
+    [`POST ${CONFIRM}`]: () => proposal({
+      status: 'APPLIED', can_confirm: false, result: [{ voucher_no: '记0012' }],
+    }),
+  })
+  const review = freshReview()
+  try {
+    await review.load()
+    review.start()
+    window.dispatchEvent(new Event('focus'))
+    await until(() => gets === 2, '聚合状态轮询发出')
+
+    const result = await review.confirm('pw')
+    assert.equal(result.ok, true)
+    assert.equal(review.status.value, 'APPLIED')
+
+    quiet.resolve(proposal())
+    await wait(30)
+    assert.equal(review.status.value, 'APPLIED', '旧轮询把已执行提案改回了待审')
+    assert.equal(review.canConfirm.value, false, '已执行提案被旧轮询重新点亮确认')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('两次状态轮询乱序返回，旧回包不能覆盖新回包', async () => {
+  const first = deferred()
+  const second = deferred()
+  let gets = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      gets += 1
+      if (gets === 2) return first.promise
+      if (gets === 3) return second.promise
+      return proposal()
+    },
+  })
+  const review = freshReview()
+  try {
+    await review.load()
+    review.start()
+    window.dispatchEvent(new Event('focus'))
+    window.dispatchEvent(new Event('focus'))
+    await until(() => gets === 3, '两趟状态轮询都发出')
+
+    second.resolve(proposal({
+      status: 'REJECTED', can_confirm: false, blocked_reason: '已驳回',
+    }))
+    await wait(20)
+    assert.equal(review.status.value, 'REJECTED')
+
+    first.resolve(proposal())
+    await wait(20)
+    assert.equal(review.status.value, 'REJECTED', '先发的旧轮询覆盖了后发的新状态')
+  } finally { stub.restore(); review.stop() }
+})
+
+console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()
 process.exit(fail === 0 ? 0 : 1)

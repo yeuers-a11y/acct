@@ -106,6 +106,14 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * 回来时 key 又对上了。代数只增不减，旧请求一律作废。
    */
   let generation = 0
+  /**
+   * 提案快照回填代次：加载、轮询、确认与驳回共享。
+   *
+   * 同一张提案也会有请求交错：旧轮询晚于确认回执返回时，把已执行改回
+   * 待审；两次轮询乱序时，先发的结果盖住后发的。任何权威写入或新一趟
+   * 状态读取都推进这一代次，旧快照不得再落页。
+   */
+  let snapshotSeq = 0
 
   const status = computed(() => String(proposal.value?.status || '').toUpperCase())
   const terminal = computed(() => TERMINAL_STATUSES.includes(status.value))
@@ -138,6 +146,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
 
   function applyProposal(data) {
     if (!data || typeof data !== 'object') return null
+    snapshotSeq += 1
     proposal.value = data
     if (terminal.value) verifying.value = false
     // **拿到权威快照了，「没核实到」这句话就不成立** —— 状态是查到了的
@@ -169,9 +178,16 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     if (!targetIsValid()) return null
     const gen = generation
     const key = targetKey()
-    const data = await api.getProposal(target.bookId, target.proposalId, { silent })
+    const snapshot = ++snapshotSeq
+    let data
+    try {
+      data = await api.getProposal(target.bookId, target.proposalId, { silent })
+    } catch (error) {
+      if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
+      throw error
+    }
     // 等待期间用户换了一张提案：这份回执是**上一张**的，丢掉。
-    if (gen !== generation || key !== targetKey()) return null
+    if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
     const applied = applyProposal(data)
     // 显式重读 = 人重新看一眼这份预览；失效标记到这儿才算解除。
     staleDetected.value = false
@@ -185,10 +201,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     const key = targetKey()
     const book = target.bookId
     const pid = target.proposalId
+    const snapshot = ++snapshotSeq
     try {
       const fresh = await api.getProposal(book, pid, { silent: true })
       if (!fresh || typeof fresh !== 'object') return
-      if (gen !== generation || key !== targetKey()) return   // 目标换过了，别把上一张的内容盖上来
+      if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return
       // 摘要变了 = 人看过的右栏已经不是服务端此刻要执行的内容：
       // 只亮失效，**不用新快照覆盖**，否则确认的会是没看过的那一份。
       if (proposal.value && fresh.preview_digest !== proposal.value.preview_digest) {
@@ -244,6 +261,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     // 这一趟从开始到结束都钉在**这一张**提案上；期间换目标就整趟作废。
     const book = target.bookId
     const pid = target.proposalId
+    snapshotSeq += 1
     busy.value = true
     try {
       // 先记下人看过的那份摘要，再去服务端取**此刻**的权威状态 ——
@@ -393,6 +411,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     const gen = generation
     const book = target.bookId
     const pid = target.proposalId
+    snapshotSeq += 1
     busy.value = true
     try {
       const digest = proposal.value.preview_digest
@@ -422,6 +441,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   async function retarget(nextBookId, nextProposalId) {
     // 先换代：任何在途请求从这里开始作废（包括 A → B → A 回到同一张）。
     generation += 1
+    snapshotSeq += 1
     target.bookId = nextBookId
     target.proposalId = nextProposalId
     proposal.value = null
@@ -462,6 +482,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   }
 
   function stop() {
+    snapshotSeq += 1
     if (timer) clearInterval(timer)
     timer = null
     if (focusHandler && typeof window !== 'undefined' && window.removeEventListener) {
