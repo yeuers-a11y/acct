@@ -267,7 +267,8 @@ def search_invoices(request: Request, book: Book = Depends(get_my_book),
                     invoice_no: Optional[str] = None, counterparty: Optional[str] = None,
                     item: Optional[str] = None,
                     voucher_no: Optional[str] = None, amount: Optional[Decimal] = None,
-                    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+                    page: int = Query(1, ge=1, le=2_147_483_647),
+                    page_size: int = Query(50, ge=1, le=200)):
     """跨批次检索发票（发票号 / 对方单位 / 项目 / 凭证号 / 含税金额）。
 
     口径见 :mod:`app.invoice.search` 的模块说明：**号码类条件是子串匹配，

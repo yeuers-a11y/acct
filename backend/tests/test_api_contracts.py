@@ -209,6 +209,15 @@ def test_对账接口的越界流水与规则编号返回422(client, auth, book)
     assert not failures, "越界对账编号没有在请求层被拒：" + "；".join(failures)
 
 
+def test_发票检索的超大页码返回422(client, auth, book):
+    r = client.get(
+        f"/api/books/{book.id}/invoices/search",
+        headers=auth,
+        params={"page": 10**30},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_超长账套编码规则返回422(client, auth):
     """``book.subject_code_rule varchar(32)``。"""
     r = client.post("/api/books", headers=auth, json={
