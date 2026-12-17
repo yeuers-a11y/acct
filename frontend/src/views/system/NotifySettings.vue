@@ -15,7 +15,7 @@
     <div class="card">
       <el-form :model="form" label-width="110px" class="notify-form">
         <el-form-item label="接收告警">
-          <el-switch v-model="form.enabled" :disabled="!isAdmin" />
+          <el-switch v-model="form.enabled" :disabled="!isAdmin || actionBusy" />
           <span class="muted form-hint">
             关掉之后配置仍然保留，随时可以再打开。告警发不出去<b>不会</b>影响业务本身。
           </span>
@@ -25,7 +25,7 @@
           <el-input
             v-model="form.recipients" type="textarea" :rows="2"
             placeholder="admin@example.com，ops@example.com"
-            :disabled="!isAdmin"
+            :disabled="!isAdmin || actionBusy"
           />
           <span class="muted form-hint">
             多个地址用逗号或换行分隔。写错的地址会被跳过（不会拖累其它地址），
@@ -37,16 +37,18 @@
         <el-divider content-position="left">SMTP 服务器</el-divider>
 
         <el-form-item label="服务器">
-          <el-input v-model="form.host" placeholder="smtp.exmail.qq.com" :disabled="!isAdmin" />
+          <el-input v-model="form.host" placeholder="smtp.exmail.qq.com"
+                    :disabled="!isAdmin || actionBusy" />
         </el-form-item>
 
         <el-form-item label="端口">
-          <el-input-number v-model="form.port" :min="1" :max="65535" :step="1" controls-position="right" style="width: 140px" :disabled="!isAdmin" />
+          <el-input-number v-model="form.port" :min="1" :max="65535" :step="1" controls-position="right"
+                           style="width: 140px" :disabled="!isAdmin || actionBusy" />
           <span class="muted form-hint">465 = 隐式 TLS，587 = STARTTLS，25 = 明文</span>
         </el-form-item>
 
         <el-form-item label="加密方式">
-          <el-radio-group v-model="securityMode" :disabled="!isAdmin">
+          <el-radio-group v-model="securityMode" :disabled="!isAdmin || actionBusy">
             <el-radio value="ssl">SSL（465，握手即加密）</el-radio>
             <el-radio value="tls">STARTTLS（587，握手后升级）</el-radio>
             <el-radio value="none">不加密（仅限内网网关）</el-radio>
@@ -57,14 +59,15 @@
         </el-form-item>
 
         <el-form-item label="登录账号">
-          <el-input v-model="form.username" placeholder="notice@example.com" :disabled="!isAdmin" />
+          <el-input v-model="form.username" placeholder="notice@example.com"
+                    :disabled="!isAdmin || actionBusy" />
         </el-form-item>
 
         <el-form-item label="登录口令">
           <el-input
             v-model="passwordInput" type="password" show-password autocomplete="off"
             :placeholder="form.password_set ? '留空表示不修改' : '填写 SMTP 登录口令'"
-            :disabled="!isAdmin"
+            :disabled="!isAdmin || actionBusy"
           />
           <span class="muted form-hint">
             出于安全考虑，已配置的口令不再回显，也找不回来 —— 只能覆盖重填。
@@ -72,19 +75,24 @@
         </el-form-item>
 
         <el-form-item label="发件人">
-          <el-input v-model="form.from_address" placeholder="留空则用登录账号" :disabled="!isAdmin" />
+          <el-input v-model="form.from_address" placeholder="留空则用登录账号"
+                    :disabled="!isAdmin || actionBusy" />
         </el-form-item>
 
         <el-form-item label="超时">
-          <el-input-number v-model="form.timeout_seconds" :min="1" :max="60" :step="1" controls-position="right" style="width: 140px" :disabled="!isAdmin" />
+          <el-input-number v-model="form.timeout_seconds" :min="1" :max="60" :step="1" controls-position="right"
+                           style="width: 140px" :disabled="!isAdmin || actionBusy" />
           <span class="unit">秒</span>
           <span class="muted form-hint">发不出去必须很快地失败 —— 通知是旁路，不该拖住业务。</span>
         </el-form-item>
 
         <el-form-item>
-          <el-button type="primary" :loading="saving" :disabled="!isAdmin" @click="save">保存</el-button>
-          <el-button :loading="testing" :disabled="!isAdmin" @click="sendTest">发送测试邮件</el-button>
-          <el-button v-if="form.password_set" :disabled="!isAdmin" @click="clearPassword">清除口令</el-button>
+          <el-button type="primary" :loading="saving" :disabled="!isAdmin || actionBusy"
+                     @click="save">保存</el-button>
+          <el-button :loading="testing" :disabled="!isAdmin || actionBusy"
+                     @click="sendTest">发送测试邮件</el-button>
+          <el-button v-if="form.password_set" :disabled="!isAdmin || actionBusy"
+                     @click="clearPassword">清除口令</el-button>
         </el-form-item>
       </el-form>
     </div>
@@ -123,6 +131,8 @@ const isAdmin = computed(() => store.isAdmin)
 
 const saving = ref(false)
 const testing = ref(false)
+// 保存、测试发送与清除口令作用于同一份 SMTP 配置，确认或请求在途时互斥。
+const actionBusy = ref(false)
 // 口令只往这一个变量里流，保存完立刻清空，不留在响应式状态里等着被人翻。
 const passwordInput = ref('')
 
@@ -152,43 +162,73 @@ async function load() {
   Object.assign(form, await api.getNotifyConfig())
 }
 
+async function persistConfig() {
+  const payload = {
+    host: form.host,
+    port: form.port,
+    username: form.username,
+    from_address: form.from_address,
+    use_ssl: form.use_ssl,
+    use_tls: form.use_tls,
+    timeout_seconds: form.timeout_seconds,
+    recipients: form.recipients,
+    enabled: form.enabled,
+  }
+  // 口令留空就是「不改」。后端不接受「空串 = 清空」，所以这里
+  // 空值干脆不往上传，天然不会误清。
+  if (passwordInput.value) payload.password = passwordInput.value
+  const saved = await api.saveNotifyConfig(payload)
+  Object.assign(form, saved)
+  passwordInput.value = ''
+  return saved
+}
+
 async function save() {
+  if (actionBusy.value) return false
+  actionBusy.value = true
   saving.value = true
   try {
-    const payload = {
-      host: form.host,
-      port: form.port,
-      username: form.username,
-      from_address: form.from_address,
-      use_ssl: form.use_ssl,
-      use_tls: form.use_tls,
-      timeout_seconds: form.timeout_seconds,
-      recipients: form.recipients,
-      enabled: form.enabled,
-    }
-    // 口令留空就是「不改」。后端不接受「空串 = 清空」，所以这里
-    // 空值干脆不往上传，天然不会误清。
-    if (passwordInput.value) payload.password = passwordInput.value
-    Object.assign(form, await api.saveNotifyConfig(payload))
-    passwordInput.value = ''
+    await persistConfig()
     ElMessage.success('邮件通知配置已保存')
-  } finally { saving.value = false }
+    return true
+  } catch {
+    return false
+  } finally {
+    saving.value = false
+    actionBusy.value = false
+  }
 }
 
 async function clearPassword() {
-  await ElMessageBox.confirm(
-    '清除后系统将无法登录 SMTP 服务器，告警邮件会发不出去（业务本身不受影响）。确定清除吗？',
-    '清除登录口令', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
-  )
-  saving.value = true
+  if (actionBusy.value) return
+  actionBusy.value = true
   try {
-    Object.assign(form, await api.saveNotifyConfig({ clear_password: true }))
-    passwordInput.value = ''
-    ElMessage.success('登录口令已清除')
-  } finally { saving.value = false }
+    try {
+      await ElMessageBox.confirm(
+        '清除后系统将无法登录 SMTP 服务器，告警邮件会发不出去（业务本身不受影响）。确定清除吗？',
+        '清除登录口令', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+    saving.value = true
+    try {
+      Object.assign(form, await api.saveNotifyConfig({ clear_password: true }))
+      passwordInput.value = ''
+      ElMessage.success('登录口令已清除')
+    } catch {
+      // 失败文案由全局拦截器给出。
+    } finally {
+      saving.value = false
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function sendTest() {
+  if (actionBusy.value) return
+  actionBusy.value = true
   testing.value = true
   try {
     const result = await api.testNotify()
@@ -203,7 +243,10 @@ async function sendTest() {
     // （全局响应拦截器也会弹一次同样的文案。那是全站既有的行为
     // —— 许多页面都靠它兜底，所以这里不去动它。）
     ElMessage.error(errorText(e, '测试发送失败'), { duration: 10000 })
-  } finally { testing.value = false }
+  } finally {
+    testing.value = false
+    actionBusy.value = false
+  }
 }
 
 onMounted(load)
