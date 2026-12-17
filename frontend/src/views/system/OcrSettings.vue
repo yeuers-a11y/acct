@@ -17,17 +17,20 @@
         </el-form-item>
 
         <el-form-item label="接口地址">
-          <el-input v-model="form.api_url" placeholder="https://…/api/v2/ocr/jobs" />
+          <el-input v-model="form.api_url" placeholder="https://…/api/v2/ocr/jobs"
+                    :disabled="actionBusy" />
         </el-form-item>
 
         <el-form-item label="模型">
-          <el-input v-model="form.model_name" placeholder="PaddleOCR-VL-1.6" />
+          <el-input v-model="form.model_name" placeholder="PaddleOCR-VL-1.6"
+                    :disabled="actionBusy" />
         </el-form-item>
 
         <el-form-item label="访问令牌">
           <el-input
             v-model="tokenInput" type="password" show-password autocomplete="off"
             :placeholder="form.token_set ? '留空表示不修改' : '粘贴 API Token'"
+            :disabled="actionBusy"
           />
           <span class="muted form-hint">
             出于安全考虑，已配置的令牌不再回显，也找不回来 —— 只能覆盖重填。
@@ -35,20 +38,26 @@
         </el-form-item>
 
         <el-form-item label="超时 / 轮询">
-          <el-input-number v-model="form.timeout_seconds" :min="10" :max="3600" :step="30" controls-position="right" style="width: 150px" />
+          <el-input-number v-model="form.timeout_seconds" :min="10" :max="3600" :step="30"
+                           controls-position="right" style="width: 150px" :disabled="actionBusy" />
           <span class="unit">秒</span>
-          <el-input-number v-model="form.poll_seconds" :min="0.5" :max="60" :step="0.5" controls-position="right" style="width: 150px; margin-left: 16px" />
+          <el-input-number v-model="form.poll_seconds" :min="0.5" :max="60" :step="0.5"
+                           controls-position="right" style="width: 150px; margin-left: 16px"
+                           :disabled="actionBusy" />
           <span class="unit">秒 / 次</span>
         </el-form-item>
 
         <el-form-item label="可选参数">
-          <el-input v-model="form.optional_payload" placeholder='{"useDocUnwarping":false}' />
+          <el-input v-model="form.optional_payload" placeholder='{"useDocUnwarping":false}'
+                    :disabled="actionBusy" />
           <span class="muted form-hint">原样透传给服务端的 JSON，填错会被对方拒绝，不建议改。</span>
         </el-form-item>
 
         <el-form-item>
-          <el-button type="primary" :loading="saving" @click="save">保存</el-button>
-          <el-button v-if="form.token_set" @click="clearToken">清除令牌</el-button>
+          <el-button type="primary" :loading="saving" :disabled="actionBusy"
+                     @click="save">保存</el-button>
+          <el-button v-if="form.token_set" :disabled="actionBusy"
+                     @click="clearToken">清除令牌</el-button>
         </el-form-item>
       </el-form>
     </div>
@@ -61,6 +70,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/system'
 
 const saving = ref(false)
+// 保存与清除令牌共用同一份 OCR 配置，确认或请求在途时互斥。
+const actionBusy = ref(false)
 // 令牌只往这一个变量里流，保存完立刻清空，不留在响应式状态里等着被人翻。
 const tokenInput = ref('')
 
@@ -75,38 +86,66 @@ async function load() {
   Object.assign(form, await api.getOcrConfig())
 }
 
+async function persistConfig() {
+  // token 留空就是「不改」。后端不接受「空串 = 清空」，所以这里
+  // 空值干脆不往上传，天然不会误清。
+  const payload = {
+    api_url: form.api_url,
+    model: form.model_name,
+    timeout_seconds: form.timeout_seconds,
+    poll_seconds: form.poll_seconds,
+    optional_payload: form.optional_payload,
+  }
+  if (tokenInput.value) payload.api_token = tokenInput.value
+  const saved = await api.saveOcrConfig(payload)
+  Object.assign(form, saved)
+  tokenInput.value = ''
+  return saved
+}
+
 async function save() {
+  if (actionBusy.value) return false
+  actionBusy.value = true
   saving.value = true
   try {
-    // token 留空就是「不改」。后端不接受「空串 = 清空」，所以这里
-    // 空值干脆不往上传，天然不会误清。
-    const payload = {
-      api_url: form.api_url,
-      model: form.model_name,
-      timeout_seconds: form.timeout_seconds,
-      poll_seconds: form.poll_seconds,
-      optional_payload: form.optional_payload,
-    }
-    if (tokenInput.value) payload.api_token = tokenInput.value
-    Object.assign(form, await api.saveOcrConfig(payload))
-    tokenInput.value = ''
+    await persistConfig()
     ElMessage.success('外部服务配置已保存')
-  } finally { saving.value = false }
+    return true
+  } catch {
+    return false
+  } finally {
+    saving.value = false
+    actionBusy.value = false
+  }
 }
 
 async function clearToken() {
+  if (actionBusy.value) return
+  actionBusy.value = true
   // 清令牌会让扫描件这条路直接失效（退回只支持文本层 PDF），所以明确问一次，
   // 而不是在保存时顺带做掉。
-  await ElMessageBox.confirm(
-    '清除后扫描件将无法识别，只能处理自带文本层的电子发票。确定清除吗？',
-    '清除访问令牌', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
-  )
-  saving.value = true
   try {
-    Object.assign(form, await api.saveOcrConfig({ clear_token: true }))
-    tokenInput.value = ''
-    ElMessage.success('访问令牌已清除')
-  } finally { saving.value = false }
+    try {
+      await ElMessageBox.confirm(
+        '清除后扫描件将无法识别，只能处理自带文本层的电子发票。确定清除吗？',
+        '清除访问令牌', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+    saving.value = true
+    try {
+      Object.assign(form, await api.saveOcrConfig({ clear_token: true }))
+      tokenInput.value = ''
+      ElMessage.success('访问令牌已清除')
+    } catch {
+      // 失败文案由全局拦截器给出。
+    } finally {
+      saving.value = false
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 onMounted(load)
