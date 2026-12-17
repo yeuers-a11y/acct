@@ -280,6 +280,7 @@ const visible = ref(false)
 const initVisible = ref(false)
 const initBookId = ref(0)
 let initOpenSeq = 0
+let switchSeq = 0
 let viewAlive = true
 
 /** 这一屏显示哪一批账套。 */
@@ -808,7 +809,13 @@ async function submitEdit() {
 }
 
 async function switchTo(id, year) {
-  await store.setBook(id)
+  const seq = ++switchSeq
+  try {
+    await store.setBook(id)
+  } catch {
+    return
+  }
+  if (!viewAlive || seq !== switchSeq || store.bookId !== id) return
   if (year) store.setYear(year)
   router.push('/vouchers')
 }
