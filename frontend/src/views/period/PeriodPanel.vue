@@ -341,7 +341,7 @@ async function loadProfit() {
     profit.value = r
     // 下拉当前值 = 手工设定值（没有设定就是自动识别）
     profitFormCode.value = r.setting_code || AUTO
-    loadProfitSubjects(year)
+    loadProfitSubjects(bookId, year)
   } catch {
     if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     // 问过了但没问到：状态按「未知」处理，**不**当成「没有本年利润科目」——
@@ -365,32 +365,38 @@ async function loadProfit() {
 async function onProfitChange(code) {
   const cur = store.currentPeriod
   if (!cur) return
+  const bookId = store.bookId
+  const year = cur.year
   const before = profit.value?.setting_code || ''
   try {
-    const r = await api.setProfitSubject(store.bookId, cur.year, code === AUTO ? null : code)
+    const r = await api.setProfitSubject(bookId, year, code === AUTO ? null : code)
+    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profit.value = r
     profitAsked.value = true
     ElMessage.success(r.source === 'setting'
       ? `本年利润科目已设为 ${r.setting_code}`
       : '本年利润科目回到自动识别')
   } catch (e) {
+    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
   }
 }
 
 /** 拉这一年的末级科目，供下拉选。 */
-async function loadProfitSubjects(year) {
+async function loadProfitSubjects(bookId, year) {
   profitLoading.value = true
   try {
-    const rows = await subjectApi.subjectFlat(store.bookId, { year })
-    if (store.currentPeriod?.year !== year) return
+    const rows = await subjectApi.subjectFlat(bookId, { year })
+    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitSubjects.value = rows || []
   } catch {
-    if (store.currentPeriod?.year !== year) return
+    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitSubjects.value = []
   } finally {
-    if (store.currentPeriod?.year === year) profitLoading.value = false
+    if (store.bookId === bookId && store.currentPeriod?.year === year) {
+      profitLoading.value = false
+    }
   }
 }
 
@@ -461,7 +467,7 @@ async function loadRetained() {
     retained.value = r
     // 下拉当前值 = 手工设定值（没有设定就是自动识别）
     retainedFormCode.value = r.setting_code || AUTO
-    loadRetainedSubjects(year)
+    loadRetainedSubjects(bookId, year)
   } catch {
     if (store.bookId !== bookId || store.currentYear !== year) return
     // 问过了但没问到：状态按「未知」处理，**不**当成「没有未分配利润科目」——
@@ -478,34 +484,39 @@ async function loadRetained() {
  * 失败时把下拉拨回原值（界面上留着一个没存上的选择，用户会以为已经改了）。
  */
 async function onRetainedChange(code) {
+  const bookId = store.bookId
   const year = store.currentYear
   if (!year) return
   const before = retained.value?.setting_code || ''
   try {
-    const r = await api.setRetainedSubject(store.bookId, year, code === AUTO ? null : code)
+    const r = await api.setRetainedSubject(bookId, year, code === AUTO ? null : code)
+    if (store.bookId !== bookId || store.currentYear !== year) return
     retained.value = r
     retainedAsked.value = true
     ElMessage.success(r.source === 'setting'
       ? `未分配利润科目已设为 ${r.setting_code}`
       : '未分配利润科目回到自动识别')
   } catch (e) {
+    if (store.bookId !== bookId || store.currentYear !== year) return
     retainedFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
   }
 }
 
 /** 拉这一年的末级科目，供下拉选。 */
-async function loadRetainedSubjects(year) {
+async function loadRetainedSubjects(bookId, year) {
   retainedLoading.value = true
   try {
-    const rows = await subjectApi.subjectFlat(store.bookId, { year })
-    if (store.currentYear !== year) return
+    const rows = await subjectApi.subjectFlat(bookId, { year })
+    if (store.bookId !== bookId || store.currentYear !== year) return
     retainedSubjects.value = rows || []
   } catch {
-    if (store.currentYear !== year) return
+    if (store.bookId !== bookId || store.currentYear !== year) return
     retainedSubjects.value = []
   } finally {
-    if (store.currentYear === year) retainedLoading.value = false
+    if (store.bookId === bookId && store.currentYear === year) {
+      retainedLoading.value = false
+    }
   }
 }
 
@@ -540,6 +551,9 @@ function resolveAsk(ok) {
  */
 async function doCarry() {
   const p = store.currentPeriod
+  const bookId = store.bookId
+  if (!p || !bookId) return
+  const sameContext = () => store.bookId === bookId && store.periodId === p.id
   // 前端也守一道：按钮虽然已经禁了，但「先结上一月」这句话本身比后端
   // 抛出来的整句报错更早出现在屏幕上，而且指明了该去结哪个月。
   if (prevBlocked.value) {
@@ -558,12 +572,17 @@ async function doCarry() {
         confirmText: '结转'
       })
   if (!ok) return
+  if (!sameContext()) return
 
   carrying.value = true
   try {
-    const r = await api.carryForward(store.bookId, p.id, true)
-    await store.loadPeriods()
-    await loadCarryInfo()
+    let r
+    try {
+      r = await api.carryForward(bookId, p.id, true)
+    } catch (e) {
+      ElMessage.error(failureText(e, '结转失败'))
+      return
+    }
     if (r.replaced) {
       // 重做结转 = 删旧结转凭证 → 按当前顺序整理凭证号 → 新结转凭证排在最后。
       // 所以「别人的凭证号往前挪了」是这套流程的正常结果，要说清楚 ——
@@ -577,8 +596,14 @@ async function doCarry() {
     } else {
       ElMessage.success(`已生成 ${r.vouchers.join('、')}`)
     }
-  } catch (e) {
-    ElMessage.error(failureText(e, '结转失败'))
+    if (store.bookId === bookId) {
+      try {
+        await store.loadPeriods()
+        if (sameContext()) await loadCarryInfo()
+      } catch {
+        ElMessage.warning('结转已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
+      }
+    }
   } finally {
     carrying.value = false
   }
@@ -609,10 +634,14 @@ async function doClose() {
   // 是 undefined，falsy），这里补一道：宁可说一句「先选一个期间」，也别让
   // 后面那句 `p.version` 抛出来变成一次白屏
   if (!p) return ElMessage.warning('先在顶栏选一个会计期间')
+  const bookId = store.bookId
+  if (!bookId) return
+  const sameContext = () => store.bookId === bookId && store.periodId === p.id
   // 封账之前先体检一次：断号、时序不对的月份一旦锁进历史，纸质凭证按号装订
   // 就跟系统对不上了。与其等接口报错，不如在点确认之前就把差在哪儿说清楚。
   try {
-    const chk = await voucherPeriodCheck(store.bookId, p.id)
+    const chk = await voucherPeriodCheck(bookId, p.id)
+    if (!sameContext()) return
     if (!chk.clean) {
       return ElMessage.warning(
         `${p.code} 的凭证还没整理干净，先别结账：${chk.blocking.join('；')}。`
@@ -626,14 +655,23 @@ async function doClose() {
     tone: 'success', icon: Lock, title: '结账', chips: [p.code],
     lead: '锁定后凭证不可再改。', confirmText: '结账'
   })) return
+  if (!sameContext()) return
+  let r
   try {
-    const r = await closePeriodWithVersion(p)
-    await store.loadPeriods()
-    const extra = r.auto_closed_periods?.length ? `，顺带结账 ${r.auto_closed_periods.join('、')}` : ''
-    const posted = r.auto_posted ? `，自动记账 ${r.auto_posted} 张` : ''
-    ElMessage.success(`${p.code} 已结账${extra}${posted}`)
+    r = await closePeriodWithVersion(bookId, p)
   } catch (e) {
     await handlePeriodError(e, '结账失败')
+    return
+  }
+  const extra = r.auto_closed_periods?.length ? `，顺带结账 ${r.auto_closed_periods.join('、')}` : ''
+  const posted = r.auto_posted ? `，自动记账 ${r.auto_posted} 张` : ''
+  ElMessage.success(`${p.code} 已结账${extra}${posted}`)
+  if (store.bookId === bookId) {
+    try {
+      await store.loadPeriods()
+    } catch {
+      ElMessage.warning('结账已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
+    }
   }
 }
 
@@ -648,12 +686,12 @@ async function doClose() {
  *  「closePeriod 还没有 version 参数」。现在有了，路径回到单一来源 ——
  *  写在两个文件里意味着改后端路由时必然漏改一处。
  */
-async function closePeriodWithVersion(p) {
-  return api.closePeriod(store.bookId, p.id, p.version)
+async function closePeriodWithVersion(bookId, p) {
+  return api.closePeriod(bookId, p.id, p.version)
 }
 
-async function uncloseWithVersion(p) {
-  return api.unclose(store.bookId, p.id, p.version, true)
+async function uncloseWithVersion(bookId, p) {
+  return api.unclose(bookId, p.id, p.version, true)
 }
 
 /**
@@ -682,14 +720,18 @@ async function handlePeriodError(e, fallback) {
 async function previewUnclose() {
   const p = store.currentPeriod
   if (!p) return ElMessage.warning('先在顶栏选一个会计期间')
+  const bookId = store.bookId
+  if (!bookId) return
+  const sameContext = () => store.bookId === bookId && store.periodId === p.id
   // 这一趟**没有标 silent**：失败时全局拦截器已经报过了，
   // 页面不再重复报一遍（重复报就是「同时两个弹窗」）。
   let r
   try {
-    r = await api.unclosePreview(store.bookId, p.id)
+    r = await api.unclosePreview(bookId, p.id)
   } catch {
     return
   }
+  if (!sameContext()) return
   if (!r.periods.length) return ElMessage.info('所选期间及其之后没有已结账的期间，无需反结账')
 
   const ok = await ask({
@@ -698,16 +740,23 @@ async function previewUnclose() {
     confirmText: '反结账'
   })
   if (!ok) return
+  if (!sameContext()) return
 
   let done
   try {
-    done = await uncloseWithVersion(p)
+    done = await uncloseWithVersion(bookId, p)
   } catch (e) {
     await handlePeriodError(e, '反结账失败')
     return
   }
-  await store.loadPeriods()
   ElMessage.success(`已解锁 ${done.periods.length} 个期间，${done.unposted_vouchers} 张凭证转未记账`)
+  if (store.bookId === bookId) {
+    try {
+      await store.loadPeriods()
+    } catch {
+      ElMessage.warning('反结账已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
+    }
+  }
 }
 
 watch([() => store.periodId, () => store.bookId], loadCarryInfo)
@@ -761,11 +810,12 @@ function askSubjectChanges(data) {
  *
  * 返回 ``null`` = 用户在差异确认框里点了取消 —— 那不是错误，外层别弹红字。
  */
-async function submitYearEnd(from) {
+async function submitYearEnd(from, bookId = store.bookId) {
   let codes = []
   for (let round = 0; round < 3; round++) {
+    if (store.bookId !== bookId) return null
     try {
-      return await api.yearEnd(store.bookId, from, from + 1, codes)
+      return await api.yearEnd(bookId, from, from + 1, codes)
     } catch (e) {
       const data = e?.response?.data
       if (!data?.requires_confirmation) throw e
@@ -783,20 +833,20 @@ async function submitYearEnd(from) {
  * 第二次是「科目改了名字，这些余额还按编码搬吗」—— 只有真出现改名科目时才有。
  */
 async function doYearEnd() {
+  const bookId = store.bookId
   const from = store.currentYear
+  if (!bookId || !from) return
   if (!await ask({
     tone: 'warning', icon: Calendar, title: '年度结转',
     chips: [`${from} → ${from + 1}`],
     lead: '期末余额转为下一年 1 月期初',
     confirmText: `结转到 ${from + 1} 年`
   })) return
+  if (store.bookId !== bookId || store.currentYear !== from) return
   yearEnding.value = true
   try {
-    const r = await submitYearEnd(from)
+    const r = await submitYearEnd(from, bookId)
     if (!r) return          // 在改名确认框里点了取消 —— 不是错误
-    await store.loadBooks()
-    await store.loadPeriods()
-    store.setYear(r.new_year)
     // 利润没结转完时后端会**先补做结转损益、再重新生成结转本年利润** ——
     // 多出来的那张凭证必须说出来，否则用户只看到「账上凭空多了两张凭证」。
     const fixed = (r.uncarried_profit || []).length
@@ -808,6 +858,17 @@ async function doYearEnd() {
       ? `；凭证号已整理：${r.renumbered.map(x => `${x.old_no} → ${x.new_no}`).join('、')}`
       : ''
     ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额${fixed}${renumbered}`)
+    if (store.bookId === bookId) {
+      try {
+        await store.loadBooks()
+        if (store.bookId === bookId) {
+          await store.loadPeriods()
+          if (store.bookId === bookId) store.setYear(r.new_year)
+        }
+      } catch {
+        ElMessage.warning('年度结转已完成，但页面刷新失败；请刷新后再查看新年度')
+      }
+    }
   } catch (e) {
     // **统一走 failureText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
     // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。

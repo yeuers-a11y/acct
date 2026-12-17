@@ -80,14 +80,14 @@ console.log('== 请求必须带上期间版本 ==')
 t('close 带上 version（不传 = 不比对，等于没有乐观锁）', () => {
   assert.ok(/periods\/\$\{pid\}\/close`,\s*\{\s*version\s*\}/.test(API),
     'api/book.js 的 closePeriod 没把 version 放进 body —— 等于告诉后端「别比」')
-  assert.ok(/api\.closePeriod\(\s*store\.bookId,\s*p\.id,\s*p\.version\s*\)/.test(SRC),
-    'PeriodPanel 没把期间版本号递给 api.closePeriod')
+  assert.ok(/api\.closePeriod\(\s*bookId,\s*p\.id,\s*p\.version\s*\)/.test(SRC),
+    'PeriodPanel 没把发起账套和期间版本号递给 api.closePeriod')
 })
 t('unclose 也带上 version（它会把区间内凭证批量退回未记账，更不能按陈旧状态做）', () => {
   assert.ok(/periods\/\$\{pid\}\/unclose`,\s*\{\s*revert_posting: revertPosting,\s*version\s*\}/.test(API),
     'api/book.js 的 unclose 没带 version')
-  assert.ok(/api\.unclose\(\s*store\.bookId,\s*p\.id,\s*p\.version/.test(SRC),
-    'PeriodPanel 没把期间版本号递给 api.unclose')
+  assert.ok(/api\.unclose\(\s*bookId,\s*p\.id,\s*p\.version/.test(SRC),
+    'PeriodPanel 没把发起账套和期间版本号递给 api.unclose')
 })
 t('版本号来自 GET /periods 的那一项，不另存一份（两处版本号迟早对不上）', () => {
   assert.ok(/\bp\.version\b/.test(SRC),

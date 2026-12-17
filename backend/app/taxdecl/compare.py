@@ -216,6 +216,7 @@ class _BookView:
         periods = self.eng.periods()
         self._ord_of = {(p.year, p.month): p.ord for p in periods}
         self._subs_by_year: dict[int, dict[str, Subject]] = {}
+        self._selected_subjects: dict[tuple[int, str], tuple[Subject, ...]] = {}
         self._amounts: dict[tuple, dict[str, Decimal]] = {}
         # 用户自己设的科目（哪一项比对该看哪个科目）。
         self._overrides = S.resolve(db, book.id)
@@ -237,6 +238,43 @@ class _BookView:
         """这一项配了、但这一年科目表里没有的编码 —— 要说出来，不能装作 0。"""
         subs = self.subjects(year)
         return tuple(c for c in self.codes(year, item) if c not in subs)
+
+    def selected_subjects(self, year: int, item: str) -> tuple[Subject, ...]:
+        """所配科目覆盖到的末级科目，同一科系重复选中只留一份。
+
+        用户可能同时选「应交增值税」和它下面的「销项税额」。两者都取余额或
+        发生额时，子科目的金额已经上卷到父科目，直接把两行相加会算两遍。
+        这里先把每个选项展开成实际承载分录的末级科目，再按科目 id 去重；
+        父科目只负责覆盖整棵子树，不再作为独立金额累加。
+        """
+        key = (year, item)
+        cached = self._selected_subjects.get(key)
+        if cached is not None:
+            return cached
+
+        subs = self.subjects(year)
+        children: dict[int, list[Subject]] = {}
+        for subject in subs.values():
+            if subject.parent_id is not None:
+                children.setdefault(subject.parent_id, []).append(subject)
+
+        stack = [subs[code] for code in self.codes(year, item) if code in subs]
+        seen: set[int] = set()
+        leaves: dict[int, Subject] = {}
+        while stack:
+            subject = stack.pop()
+            if subject.id in seen:
+                continue
+            seen.add(subject.id)
+            descendants = children.get(subject.id)
+            if descendants:
+                stack.extend(descendants)
+            else:
+                leaves[subject.id] = subject
+
+        out = tuple(leaves.values())
+        self._selected_subjects[key] = out
+        return out
 
     # -- 区间 --
 
@@ -280,9 +318,8 @@ class _BookView:
             return None
         from_ord, to_ord, _missing = rng
 
-        subs = self.subjects(year)
-        pairs = [(name, subs[code]) for name in PL_ITEMS
-                 for code in self.codes(year, name) if code in subs]
+        pairs = [(name, subject) for name in PL_ITEMS
+                 for subject in self.selected_subjects(year, name)]
         ids = [s.id for _name, s in pairs]
         moves = self.eng.range_movements(ids, from_ord, to_ord) if ids else {}
 
@@ -325,8 +362,7 @@ class _BookView:
             return None
         from_ord, to_ord, _missing = rng
 
-        subs = self.subjects(year)
-        pairs = [subs[code] for code in self.codes(year, item) if code in subs]
+        pairs = self.selected_subjects(year, item)
         ids = [s.id for s in pairs]
         moves = self.eng.range_movements(ids, from_ord, to_ord) if ids else {}
 
@@ -355,8 +391,7 @@ class _BookView:
             return None
         _from_ord, to_ord, _missing = rng
 
-        subs = self.subjects(year)
-        pairs = [subs[code] for code in self.codes(year, item) if code in subs]
+        pairs = self.selected_subjects(year, item)
         ids = [s.id for s in pairs]
         figures = self.eng.compute(ids, to_ord) if ids else {}
 
@@ -540,8 +575,8 @@ def _tax_rows(view: _BookView, vat: dict[tuple[int, int], Filing],
             year, quarter * 3 - 2, quarter * 3, "vat")
         result.rows.append(DiffRow(
             "税额", year, quarter,
-            "申报增值税应纳 vs 账上增值税计提",
-            "申报增值税应纳", declared_vat, "账上增值税计提",
+            "申报增值税应纳 vs 账上增值税余额",
+            "申报增值税应纳", declared_vat, "账上增值税余额",
             book_vat["vat"] if book_vat else None,
         ))
 

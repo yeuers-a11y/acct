@@ -85,8 +85,8 @@ t('api 层有一对「读 / 设」的接口，路径与后端一致', () => {
 })
 
 t('年度结转卡片里的下拉要拉这一年的末级科目（凭证只记末级）', () => {
-  assert.ok(/subjectApi\.subjectFlat\(store\.bookId, \{ year \}\)/.test(PANEL),
-    '下拉没有拉这一年的科目表')
+  assert.ok(/subjectApi\.subjectFlat\(bookId, \{ year \}\)/.test(PANEL),
+    '下拉没有固定发起账套去拉这一年的科目表')
 })
 
 console.log('')

@@ -15,9 +15,11 @@ export const STALE = Symbol('stale-response')
  *   · views/ledger/BalanceSheet.vue    'ledger/balance'
  *   · views/report/ReportView.vue      'report/render'
  *   · views/voucher/VoucherList.vue    'voucher/list'
+ *   · views/voucher/InvoiceImport.vue  'invoice/page'
  *   · views/system/AuditLog.vue        'system/audit'
  *   · views/subject/SubjectTree.vue    'subject/tree'
  *   · views/dashboard/DashboardView.vue 'dashboard/overview'
+ *   · views/tax/TaxDeclarationView.vue 'taxdecl/refresh'
  *       （页内的「年份 / 科目层级」两个过滤也属于上面说的「页内动作」：
  *        换年不换路由，整页不重挂，所以这一页必须自己接守卫）
  *

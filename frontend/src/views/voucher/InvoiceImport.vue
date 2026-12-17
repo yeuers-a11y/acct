@@ -800,10 +800,13 @@ import {
   isCommittedRow, isIgnoredRow, partitionFiles, skipNote,
 } from './invoice_upload'
 import InvoiceSearch from './InvoiceSearch.vue'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { formatDateTime } from '@/utils/datetime'
 import { useSessionStore } from '@/stores/session'
 
 const store = useSessionStore()
+const { run: runPageLoad, isStale: isPageLoadStale, invalidate: invalidatePageLoad } =
+  useLatestLoad('invoice/page')
 const tab = ref('batches')
 const subjects = ref([])
 const rules = ref([])
@@ -1205,28 +1208,33 @@ function lineAmount(row, index) {
 
 async function loadAll() {
   if (!store.bookId) return
+  const bookId = store.bookId
+  const subjectYearValue = subjectYear.value
+  const params = periodParams.value
+  const activeTab = tab.value
   // **表单里有还没落库的改动时，回填会把它盖掉**（用户会以为刚敲的字被
   // 吃了）。首次回填之前 configReady 还是 false，那时谈不上「改动」。
   const keepEdits = configReady.value && configHasPending()
   // 回填期间不许触发自动保存（表单里的值还没跟服务端对齐）
   configReady.value = false
-  const params = periodParams.value
   let cfg, flat, ruleRows, batches, limits, misses
   try {
-    ;[cfg, flat, ruleRows, batches, limits, misses] = await Promise.all([
-      invoiceApi.getConfig(store.bookId),
+    const loaded = await runPageLoad(() => Promise.all([
+      invoiceApi.getConfig(bookId),
       // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
-      subjectApi.subjectFlat(store.bookId, { year: subjectYear.value }),
-      invoiceApi.listRules(store.bookId),
+      subjectApi.subjectFlat(bookId, { year: subjectYearValue }),
+      invoiceApi.listRules(bookId),
       // 处理历史只给**本会计期间相关**的那批，别的期间到右上角切
-      invoiceApi.listBatches(store.bookId, params),
-      invoiceApi.getLimits(store.bookId).catch(() => null),
+      invoiceApi.listBatches(bookId, params),
+      invoiceApi.getLimits(bookId).catch(() => null),
       // 期间还没定下来时没有「本期」，也就谈不上「本期未匹配」。
       // 只在**科目规则**这一页要它：这份清单要把本期批次的发票逐行重算一遍，
       // 进来就要看一眼上传页面的人不必付这份开销。
-      params && tab.value === 'rules'
-        ? invoiceApi.unmatchedInvoices(store.bookId, params) : [],
-    ])
+      params && activeTab === 'rules'
+        ? invoiceApi.unmatchedInvoices(bookId, params) : [],
+    ]))
+    if (isPageLoadStale(loaded)) return
+    ;[cfg, flat, ruleRows, batches, limits, misses] = loaded
   } catch (err) {
     // **读不到服务端那份配置就不许自动保存**：表单里是空默认值，存回去
     // 等于清空用户配好的科目。也不能一声不吭 —— 卡头那行字写下来，
@@ -1249,7 +1257,7 @@ async function loadAll() {
   subjects.value = flat
   rules.value = ruleRows
   history.value = batches
-  unmatchedRows.value = misses || []
+  if (activeTab === tab.value) unmatchedRows.value = misses || []
 }
 let batchPollTimer = null
 let pollingBatchId = null
@@ -1654,6 +1662,7 @@ watch(tab, (value) => {
 onMounted(loadAll)
 onBeforeUnmount(() => {
   stopBatchPolling()
+  invalidatePageLoad()
   // 最后 0.4 秒的输入还没发出去：补一趟 —— 但要打给**改动发生时**那本账
   // （换账套时整页重挂，那时 store.bookId 已经是新的了；发错账会把旧账套的
   // 税号写进新账套）。pendingBookId 就是为这件事记的。

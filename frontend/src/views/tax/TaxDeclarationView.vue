@@ -267,6 +267,7 @@
           <el-select
             v-model="settingsYear"
             class="scope-select"
+            :disabled="savingSettings || settingsLoading"
             @change="loadSettings"
           >
             <el-option
@@ -331,12 +332,14 @@
             {{ settingsChangedCount ? `已改 ${settingsChangedCount} 项` : '尚未改动' }}
           </span>
           <div class="foot-btns">
-            <el-button @click="resetSettings">清空这一档</el-button>
+            <el-button :disabled="settingsLoading || savingSettings" @click="resetSettings">
+              清空这一档
+            </el-button>
             <el-button @click="settingsOpen = false">取消</el-button>
             <el-button
               type="primary"
               :loading="savingSettings"
-              :disabled="!settingsChanged"
+              :disabled="settingsLoading || !settingsChanged"
               @click="saveSettings"
             >
               保存
@@ -359,6 +362,7 @@ import { formatDate } from '@/utils/datetime'
 import { errorText } from '@/utils/errorText'
 import { downloadFile } from '@/api/print'
 import { subjectTree } from '@/api/subject'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import {
   compareBook, getAccountSettings, listDeclarations, removeDeclaration,
   saveAccountSettings, uploadDeclaration,
@@ -378,9 +382,9 @@ const declarations = ref([])
 const result = ref({ rows: [], notices: [], diff_count: 0, book_name: '' })
 // 默认只看要核对的：160 行里 102 行相等，先看差额与缺数。缺数不是 0，不能被筛掉。
 const onlyDiff = ref(true)
-const loading = ref(false)
 const loaded = ref(false)
-const loadError = ref('')
+const { loading, error: loadError, run, isStale, invalidate } =
+  useLatestLoad('taxdecl/refresh')
 const archiveOpen = ref(false)
 const warningsOpen = ref(false)
 const warningsOf = ref(null)
@@ -394,10 +398,15 @@ const settingsOpen = ref(false)
 const settingsPayload = ref({ year: 0, years: [], items: [] })
 const settingsDraft = ref([])
 const settingsYear = ref(0)
-const settingsLoading = ref(false)
-const settingsError = ref('')
 const savingSettings = ref(false)
 const subjectOptions = ref([])
+const {
+  loading: settingsLoading,
+  error: settingsError,
+  run: runSettingsLoad,
+  isStale: isSettingsStale,
+  invalidate: invalidateSettings,
+} = useLatestLoad('taxdecl/settings')
 // 通用档（year=0）没有自己的科目表，选项列表得借用某一本年度的表来显示。
 const subjectTreeYear = ref(null)
 
@@ -458,18 +467,27 @@ const emptyText = computed(() => {
 
 async function refresh() {
   if (!store.bookId) {
+    invalidate()
     declarations.value = []
     result.value = { rows: [], notices: [], diff_count: 0, book_name: '' }
+    loadError.value = ''
     loaded.value = true
+    loading.value = false
     return
   }
-  loading.value = true
-  loadError.value = ''
-  // 档案与比对是两条独立的链路：比对慢/超时不该把档案一起藏掉。
-  const [listResult, compareResult] = await Promise.allSettled([
-    listDeclarations(store.bookId),
-    compareBook(store.bookId),
-  ])
+  const bookId = store.bookId
+  let settled
+  try {
+    // 档案与比对是两条独立的链路：比对慢/超时不该把档案一起藏掉。
+    settled = await run(() => Promise.allSettled([
+      listDeclarations(bookId),
+      compareBook(bookId),
+    ]))
+  } catch {
+    return
+  }
+  if (isStale(settled)) return
+  const [listResult, compareResult] = settled
   if (listResult.status === 'fulfilled') {
     declarations.value = listResult.value.items || []
   }
@@ -484,7 +502,6 @@ async function refresh() {
     errors.push(`比对结果：${errorText(compareResult.reason, '加载失败')}`)
   }
   loadError.value = errors.join('；')
-  loading.value = false
   loaded.value = true
 }
 
@@ -502,19 +519,28 @@ async function openSettings() {
 }
 
 async function loadSettings() {
-  if (!store.bookId) return
-  settingsLoading.value = true
-  settingsError.value = ''
-  try {
-    const payload = await getAccountSettings(store.bookId, settingsYear.value)
-    settingsPayload.value = payload
-    settingsDraft.value = buildSettingsDraft(payload)
-    await loadSubjectOptions()
-  } catch (e) {
-    settingsError.value = errorText(e, '科目设置加载失败')
-  } finally {
+  const bookId = store.bookId
+  const year = settingsYear.value
+  if (!bookId) {
+    invalidateSettings()
     settingsLoading.value = false
+    return
   }
+  let loadedSettings
+  try {
+    loadedSettings = await runSettingsLoad(async () => {
+      const payload = await getAccountSettings(bookId, year)
+      const options = await loadSubjectOptions(bookId, year, payload)
+      return { payload, options }
+    })
+  } catch (e) {
+    return
+  }
+  if (isSettingsStale(loadedSettings)) return
+  settingsPayload.value = loadedSettings.payload
+  settingsDraft.value = buildSettingsDraft(loadedSettings.payload)
+  subjectTreeYear.value = loadedSettings.options.year
+  subjectOptions.value = loadedSettings.options.items
 }
 
 /**
@@ -523,35 +549,38 @@ async function loadSettings() {
  * **通用档没有自己的科目表**（year=0），借最近一年那份来显示选项 ——
  * 通用设置本来就意味着「各年共用」，看到哪一年的表都行，能选到就够。
  */
-async function loadSubjectOptions() {
-  const years = settingsPayload.value.years || []
-  const year = settingsYear.value !== 0
-    ? settingsYear.value
+async function loadSubjectOptions(bookId, selectedYear, payload) {
+  const years = payload.years || []
+  const year = selectedYear !== 0
+    ? selectedYear
     : (years.length ? years[years.length - 1] : null)
-  subjectTreeYear.value = year
-  if (!year) {
-    subjectOptions.value = []
-    return
-  }
+  if (!year) return { year: null, items: [] }
   try {
-    const tree = await subjectTree(store.bookId, { year, include_inactive: true })
-    subjectOptions.value = buildSubjectOptions(tree)
+    const tree = await subjectTree(bookId, { year, include_inactive: true })
+    return { year, items: buildSubjectOptions(tree) }
   } catch (e) {
-    subjectOptions.value = []
+    return { year, items: [] }
   }
 }
 
 async function saveSettings() {
+  if (settingsLoading.value || savingSettings.value) return
   const changed = changedItems(settingsDraft.value)
   if (!Object.keys(changed).length) return
+  const bookId = store.bookId
+  const year = settingsYear.value
   savingSettings.value = true
   try {
-    const payload = await saveAccountSettings(store.bookId, settingsYear.value, changed)
-    settingsPayload.value = payload
-    settingsDraft.value = buildSettingsDraft(payload)
+    const payload = await saveAccountSettings(bookId, year, changed)
     ElMessage.success('科目设置已保存')
-    // 设置改了账面数怎么算 —— 比对结果要跟着重算。
-    await refresh()
+    if (store.bookId === bookId && settingsYear.value === year) {
+      settingsPayload.value = payload
+      settingsDraft.value = buildSettingsDraft(payload)
+    }
+    if (store.bookId === bookId) {
+      // 设置改了账面数怎么算 —— 比对结果要跟着重算。
+      await refresh()
+    }
   } catch (e) {
     ElMessage.error(errorText(e, '保存失败'))
   } finally {
@@ -597,14 +626,15 @@ async function onFolderPicked(event) {
   const input = event.target
   const files = Array.from(input.files || [])
   input.value = '' // 允许连续选同一个文件夹
-  if (!pickPdfs(files).length) {
+  const bookId = store.bookId
+  if (!bookId || !pickPdfs(files).length) {
     console.warn('这个文件夹里没有 PDF')
     return
   }
   folderUploading.value = true
   try {
     const { failed } = await uploadFolder(files, {
-      upload: (file) => uploadDeclaration(store.bookId, file),
+      upload: (file) => uploadDeclaration(bookId, file),
       onProgress: (done, all) => { folderProgress.value = `正在上传 ${done}/${all}` },
     })
     // 同 doUpload：不弹提示。入库几份、哪几份没进来，档案列表自己看得见。
@@ -620,6 +650,8 @@ async function onFolderPicked(event) {
 }
 
 async function doRemove(row) {
+  const bookId = store.bookId
+  if (!bookId) return
   const duplicated = declarations.value.some((other) => other.id !== row.id
     && other.form === row.form && other.year === row.year && other.quarter === row.quarter)
   try {
@@ -628,8 +660,9 @@ async function doRemove(row) {
       + (duplicated ? '同一属期同一表型还有另一份，比对只用最近入库的一份。' : ''),
       '删除申报表', { type: 'warning' })
   } catch { return }
+  if (store.bookId !== bookId) return
   try {
-    await removeDeclaration(store.bookId, row.id)
+    await removeDeclaration(bookId, row.id)
     await refresh()
   } catch (e) {
     ElMessage.error(errorText(e, '删除失败'))
@@ -651,6 +684,8 @@ async function doExport() {
 // 顶栏换账套就整页换数 —— 比对结果只属于当前这本账。
 // 先清空再加载：新账套名下不能出现上一本账的行。
 watch(() => store.bookId, () => {
+  invalidateSettings()
+  settingsLoading.value = false
   archiveOpen.value = false
   warningsOpen.value = false
   settingsOpen.value = false

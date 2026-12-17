@@ -226,7 +226,7 @@ def test_增值税取科目余额_借贷都参与且带上期余额(db, book, ad
     q2 = replace(_vat_q1(), quarter=2, filename="增值税2026Q2.pdf")
     result = compare(db, book, [_vat_q1(), q2])
     rows = [r for r in result.rows
-            if r.item == "申报增值税应纳 vs 账上增值税计提"]
+            if r.item == "申报增值税应纳 vs 账上增值税余额"]
     q2_row = next(r for r in rows if r.quarter == 2)
     assert q2_row.right == Decimal("8000.00")
 
@@ -388,6 +388,33 @@ def test_科目设置_改了之后账面数按新科目算(db, book, admin_user)
     row = _row(result, "申报增值税应纳")
     assert row.right == Decimal("0.00")
     assert row.is_diff
+
+
+def test_科目设置_父子科目同时选到只算一次(db, book, admin_user):
+    _book_with_q1(db, book, admin_user)
+    vat_parent = _subject(db, book, "222101")
+    vat_child = Subject(
+        book_id=book.id, year=vat_parent.year, code="22210199",
+        name="待认证进项税额", parent_id=vat_parent.id,
+        level=vat_parent.level + 1, category="LIABILITY", direction="CREDIT",
+        is_leaf=True, carry_forward=False, sort_no=99, active=True,
+    )
+    db.add(vat_child)
+    db.commit()
+    cash = _subject(db, book, "1002")
+    _post(db, book, admin_user, date(2026, 3, 28), [
+        {"subject_id": cash.id, "direction": "DEBIT", "amount": "600.00",
+         "summary": "补记销项税"},
+        {"subject_id": vat_child.id, "direction": "CREDIT", "amount": "600.00",
+         "summary": "补记销项税"},
+    ])
+    service.save_account_settings(
+        db, book, 2026, {"vat": [vat_parent.code, vat_child.code]}
+    )
+
+    result = compare(db, book, [_vat_q1()])
+
+    assert _row(result, "申报增值税应纳").right == Decimal("600.00")
 
 
 def test_科目设置_通用设置与本年度设置谁说了算(db, book):

@@ -60,8 +60,8 @@ t('确认之后把清单里的「编码 + 新名字」原样带回去重提', ()
   // 科目上，而借贷仍然平、系统自检不报错。
   assert.ok(PANEL.includes("codes = (data.subject_changes || []).map(c => `${c.code}\\t${c.new_name || ''}`)"),
     '确认之后没有把清单里的「编码 + 新名字」收集起来')
-  assert.ok(/api\.yearEnd\(store\.bookId, from, from \+ 1, codes\)/.test(PANEL),
-    '重提时没有把确认清单带回去')
+  assert.ok(/api\.yearEnd\(bookId, from, from \+ 1, codes\)/.test(PANEL),
+    '重提时没有把确认清单与发起账套带回去')
 })
 
 t('确认可以再问一轮（清单变了就重新问，而不是拿旧确认无限重试）', () => {
@@ -74,6 +74,22 @@ t('用户在差异清单上点取消 = 不是错误，不弹红字', () => {
     '取消没有被当成「不是错误」')
   assert.ok(/if \(!r\) return/.test(PANEL),
     '外层没把 null 当成「用户取消了」')
+})
+
+t('年度结转从确认到重提都固定发起时的账套', () => {
+  assert.ok(/async function submitYearEnd\(from, bookId = store\.bookId\)/.test(PANEL),
+    '结转重提没有固定发起账套')
+  assert.ok(/if \(store\.bookId !== bookId\) return null/.test(PANEL),
+    '确认框打开期间换账套后仍会继续重提')
+  assert.ok(/const r = await submitYearEnd\(from, bookId\)/.test(PANEL),
+    '年度结转入口没有把发起账套交给重提函数')
+})
+
+t('年度结转成功后刷新页面失败，不再误报成结转失败', () => {
+  assert.ok(/年度结转已完成，但页面刷新失败；请刷新后再查看新年度/.test(PANEL),
+    '服务端已结转成功、仅刷新失败时仍会被外层 catch 说成「年度结转失败」')
+  assert.ok(/if \(store\.bookId === bookId\)[\s\S]{0,500}store\.setYear\(r\.new_year\)/.test(PANEL),
+    '切换账套后仍把旧账套的新年度写到当前账套')
 })
 
 console.log('== 弹窗：并排摆出新旧科目名与要搬的钱 ==')
