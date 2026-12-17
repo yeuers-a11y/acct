@@ -5034,3 +5034,78 @@ def test_核对组说明支持添加修改和删除(shared, client, auth, db, ad
         json={'note': '试图改已撤销组'},
     )
     assert revoked_patch.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# 编号边界
+# ---------------------------------------------------------------------------
+
+def test_共享卡路由越界编号在请求层拒绝(shared, client, auth, loaded):
+    """路径与查询参数里的共享卡编号超出数据库整数范围时返回 422。
+
+    共享卡路由动态注册，入口参数若不声明范围，大整数会直接进入 ORM 查询，
+    PostgreSQL 抛 ``integer out of range`` 后落成 500。这里覆盖卡、成员、
+    规则墓碑、对账单、凭证与账套编号，避免逐条路由漏网。
+    """
+    card_id = loaded["card_id"]
+    huge = 2_147_483_648
+    cases = [
+        ("get", f"/cards/{huge}", {}),
+        ("get", "/cards/0", {}),
+        ("patch", f"/cards/{huge}", {"json": {"name": "越界"}}),
+        ("delete", f"/cards/{huge}", {}),
+        ("get", f"/cards/{huge}/members", {}),
+        ("post", f"/cards/{huge}/members",
+         {"json": {"book_id": 0, "subject_code": "1002"}}),
+        ("delete", f"/cards/{card_id}/members/{huge}", {}),
+        ("get", f"/cards/{huge}/rules", {}),
+        ("post", f"/cards/{huge}/rules", {"json": {}}),
+        ("patch", f"/cards/{card_id}/rules/{huge}", {"json": {}}),
+        ("delete", f"/cards/{card_id}/rules/{huge}", {}),
+        ("get", f"/cards/{huge}/statements", {}),
+        ("post", f"/cards/{huge}/statements",
+         {"files": {"files": ("x.xlsx", b"x", "application/octet-stream")}}),
+        ("get", f"/cards/{huge}/balance", {}),
+        ("get", f"/cards/{card_id}/balance", {"params": {"stmt_id": huge}}),
+        ("get", f"/statements/{huge}", {}),
+        ("delete", f"/statements/{huge}", {}),
+        ("get", f"/statements/{huge}/rows", {}),
+        ("post", f"/statements/{huge}/reparse",
+         {"files": {"files": ("x.xlsx", b"x", "application/octet-stream")}}),
+        ("post", f"/statements/{huge}/allocate", {}),
+        ("post", f"/statements/{huge}/assign",
+         {"json": {"rows": [1], "book_id": 1}}),
+        ("post", f"/statements/{huge}/prescreen", {}),
+        ("post", f"/statements/{huge}/prescreen/undo", {}),
+        ("get", f"/statements/{huge}/export", {}),
+        ("patch", f"/statements/{huge}/match-months", {"json": {"months": []}}),
+        ("get", f"/cards/{huge}/flow-export", {}),
+        ("get", f"/cards/{huge}/ledger-export", {"params": {"months": "2026-09"}}),
+        ("get", f"/cards/{card_id}/ledger-export", {"params": {"stmt_id": huge}}),
+        ("get", "/queue", {"params": {"card_id": huge}}),
+        ("get", f"/cards/{huge}/workspace", {}),
+        ("get", f"/cards/{huge}/fund-line", {}),
+        ("get", f"/cards/{huge}/ledger-line", {}),
+        ("get", f"/cards/{card_id}/ledger-line", {"params": {"book_id": huge}}),
+        ("get", f"/cards/{huge}/voucher-links", {}),
+        ("get", f"/cards/{card_id}/voucher-links",
+         {"params": {"voucher_id": huge}}),
+        ("get", f"/cards/{card_id}/voucher-links",
+         {"params": {"book_id": huge}}),
+        ("post", f"/cards/{huge}/voucher-links", {"json": {}}),
+        ("get", f"/cards/{huge}/candidates", {}),
+        ("get", f"/cards/{card_id}/candidates", {"params": {"book_id": huge}}),
+        ("post", f"/cards/{huge}/ownership", {"json": {}}),
+        ("post", f"/cards/{huge}/reconciliations", {"json": {}}),
+        ("patch", f"/cards/{huge}/reconciliations/1", {"json": {"note": ""}}),
+        ("delete", f"/cards/{huge}/reconciliations/1", {}),
+        ("post", f"/cards/{huge}/export-view",
+         {"json": {"kind": "bank", "ids": ["tx-1"]}}),
+    ]
+    for method, path, kwargs in cases:
+        url = shared + path
+        resp = client.request(method, url, headers=auth, **kwargs)
+        assert resp.status_code == 422, (
+            method, url, resp.status_code, resp.text[:300])
+        assert isinstance(resp.json().get("detail"), list), (
+            method, url, resp.json())

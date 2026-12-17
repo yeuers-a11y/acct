@@ -47,17 +47,28 @@ import json
 import hashlib
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Annotated
 
-from fastapi import Depends, File, HTTPException, Request, UploadFile
+from fastapi import Depends, File, HTTPException, Path, Query, Request, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 
 from app.core.business_time import business_today
 from app.core.db import begin_repeatable_read
+from app.core.deps import DB_INT_MAX
 from app.core.money import money_str
 from app.core.version_cache import cached_response
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.sharedcard.ctx import Ctx, ctx_dep
+
+#: 路径与查询参数里的数据库编号范围。
+#:
+#: 共享卡路由由 :class:`app.sharedcard.api._Registrar` 动态注册，入口参数若只写
+#: ``int``，超范围的整数会一路进 ORM 的 WHERE，PostgreSQL 抛 22003 后落成 500。
+#: 用 ``Annotated`` 声明范围，FastAPI 在进入处理函数前就回 422；同时不改变路径
+#: 参数「无默认值」的形状，``build_body_payload_wrapper`` 仍能正常分发 POST 请求体。
+DbPathId = Annotated[int, Path(ge=1, le=DB_INT_MAX)]
+DbQueryId = Annotated[int | None, Query(ge=1, le=DB_INT_MAX)]
 
 CARD_TABLE = "sharedcard_card"
 MEMBER_TABLE = "sharedcard_member"
@@ -173,6 +184,21 @@ def _fail(message, status=422):
     raise HTTPException(status, message)
 
 
+def _db_id(value, label: str = "编号") -> int:
+    """把入口编号收在数据库 INTEGER 能表示的范围内。
+
+    路由层已经用 FastAPI 的范围约束挡住越界值；这里兜住服务函数的直接调用方
+    （内部桥接、MCP 工具等），避免把超范围整数带进 ORM 查询变成 500。
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        _fail("%s无效。" % label)
+    if not 1 <= number <= DB_INT_MAX:
+        _fail("%s超出有效范围。" % label)
+    return number
+
+
 def _lock_card(ctx: Ctx, card_id: int) -> None:
     """把同一张共享卡上的状态变更排成先后顺序。
 
@@ -182,7 +208,7 @@ def _lock_card(ctx: Ctx, card_id: int) -> None:
     从重建工作台到提交的整段判断；不同共享卡互不等待。
     """
     digest = hashlib.blake2b(
-        f"sharedcard-card:{int(card_id)}".encode("ascii"),
+        f"sharedcard-card:{_db_id(card_id, '共享卡编号')}".encode("ascii"),
         digest_size=8,
     ).digest()
     key = int.from_bytes(digest, "big", signed=True)
@@ -429,7 +455,8 @@ def _card(ctx, card_id: int):
 
     可见 ≠ 可改：写操作一律走 :func:`_owned_card`，只有主人能动。
     """
-    rows = ctx.data.read(CARD_TABLE, where={"id": int(card_id)}, limit=1)
+    card_id = _db_id(card_id, "共享卡编号")
+    rows = ctx.data.read(CARD_TABLE, where={"id": card_id}, limit=1)
     if not rows:
         # **404 而不是 422**：对调用者而言，这张卡**不存在**（他看不见它）。
         # 422 是「你的参数不对」—— 那会让调用方以为换个 id 重试就能拿到。
@@ -540,7 +567,8 @@ def _stmt(ctx, stmt_id: int, books=None):
     改匹配月份、删除原件），都走这一个函数 —— 判据只有这一份。写操作再加
     一道 :func:`_owned_stmt`，可见不等于可改。
     """
-    rows = _read_across(ctx, STMT_TABLE, books=books, where={"id": int(stmt_id)})
+    stmt_id = _db_id(stmt_id, "对账单编号")
+    rows = _read_across(ctx, STMT_TABLE, books=books, where={"id": stmt_id})
     if not rows:
         _fail("这份对账单不存在或不在你能访问的账套里")
     stmt = rows[0]
@@ -3300,7 +3328,7 @@ def create_card(payload: dict, ctx: Ctx = Depends(ctx_dep)):
     ctx.audit_write("card_created")
     return {"card": card}
 
-def card_detail(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+def card_detail(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """卡详情：卡本身 + 成员 + 最近一份对账单的状态。
 
     **带上这张卡能导出账面明细账的月份**（``ledger_months``）：那些月份来自
@@ -3351,7 +3379,7 @@ def card_detail(card_id: int, ctx: Ctx = Depends(ctx_dep)):
         } for item in statements],
     }
 
-def update_card(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def update_card(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     _lock_card(ctx, card_id)
     card = _owned_card(ctx, card_id)
@@ -3372,7 +3400,7 @@ def update_card(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         ctx.audit_write("card_updated")
     return {"card": _card(ctx, card_id)}
 
-def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+def delete_card(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """删卡。
 
     连同它的成员、对账单与流水行一起删 —— 留着孤儿行毫无意义，
@@ -3416,7 +3444,7 @@ def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     ctx.audit_write("card_deleted")
     return {"deleted": True}
 
-def list_members(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+def list_members(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     # **卡是私有的**（2.4.0 起）：成员表是账套表，不加这一道，能访问那本
     # 账的人就能读出别人那张卡的成员与登记科目。
@@ -3431,7 +3459,7 @@ def list_members(card_id: int, ctx: Ctx = Depends(ctx_dep)):
         "enabled": bool(item.get("enabled", True)),
     } for item in _members(ctx, card_id, books)]}
 
-def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def create_member(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """加成员：这张卡在某个账套用哪个科目承载。
 
     科目要过四道校验（存在、属本账套、末级、启用）外加一道「属这张卡
@@ -3466,7 +3494,8 @@ def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     ctx.audit_write("member_added")
     return {"member": member}
 
-def delete_member(card_id: int, member_id: int, ctx: Ctx = Depends(ctx_dep)):
+def delete_member(card_id: DbPathId, member_id: DbPathId,
+                  ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     # **卡是私有的**（2.4.0 起）：能访问那本账的人不该能拆掉别人那张卡的成员。
     _lock_card(ctx, card_id)
@@ -3489,7 +3518,7 @@ def delete_member(card_id: int, member_id: int, ctx: Ctx = Depends(ctx_dep)):
         return {"deleted": True}
     _fail("这个成员不存在")
 
-def rules_gone_list(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+def rules_gone_list(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """**归属规则已经下线**（1.2.0 起）。
 
     整块功能去掉：页签、表单、规则接口与「按规则自动归属」都没了。每一行
@@ -3505,16 +3534,19 @@ def rules_gone_list(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     """
     _fail(RULES_GONE, 422)
 
-def rules_gone_write(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def rules_gone_write(card_id: DbPathId, payload: dict,
+                     ctx: Ctx = Depends(ctx_dep)):
     _fail(RULES_GONE, 422)
 
-def rules_gone_update(card_id: int, rule_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def rules_gone_update(card_id: DbPathId, rule_id: DbPathId, payload: dict,
+                      ctx: Ctx = Depends(ctx_dep)):
     _fail(RULES_GONE, 422)
 
-def rules_gone_delete(card_id: int, rule_id: int, ctx: Ctx = Depends(ctx_dep)):
+def rules_gone_delete(card_id: DbPathId, rule_id: DbPathId,
+                      ctx: Ctx = Depends(ctx_dep)):
     _fail(RULES_GONE, 422)
 
-def list_statements(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+def list_statements(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     # **卡默认私有**（2.4.0 起，主人可开「所有人可见」）：对账单表是账套表
     # —— 不加这一道，能访问那本账的人就能列出别人那张卡的对账单。
@@ -3556,8 +3588,9 @@ def list_statements(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     out.sort(key=lambda item: _text(item.get("period_end")), reverse=True)
     return {"statements": out}
 
-def upload_statement(card_id: int, files: list[UploadFile] = File(...),
-                     book_id: int = None, column_mapping: str = None, ctx: Ctx = Depends(ctx_dep)):
+def upload_statement(card_id: DbPathId, files: list[UploadFile] = File(...),
+                     book_id: DbQueryId = None, column_mapping: str = None,
+                     ctx: Ctx = Depends(ctx_dep)):
     """**为这张共享卡**上传它唯一的那一份对账单。
 
     解析交给**宿主的解析器**（``ctx.statement.parse``）—— 插件自己再写
@@ -3665,8 +3698,9 @@ def upload_statement(card_id: int, files: list[UploadFile] = File(...),
         "file_path": _text((result.get("file") or {}).get("relative_path")),
     }
 
-def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
-                      column_mapping: str = None, ctx: Ctx = Depends(ctx_dep)):
+def reparse_statement(stmt_id: DbPathId, files: list[UploadFile] = File(...),
+                      column_mapping: str = None,
+                      ctx: Ctx = Depends(ctx_dep)):
     """按人工指定的列映射重新解析这一份对账单。
 
     **原件读不回来，所以这一步要用户再传一次同一个文件** —— 宿主把原件
@@ -3838,7 +3872,7 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
             "period_start": _text(result.get("period_start")),
             "period_end": _text(result.get("period_end"))}
 
-def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def delete_statement(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """删除一份对账单（连同它的流水行与归属）。
 
     **账上已经有凭证的不许删**：那些凭证已经在宿主那边了，删掉台账只会
@@ -3864,7 +3898,7 @@ def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     ctx.audit_write("statement_deleted")
     return {"deleted": True}
 
-def statement_detail(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def statement_detail(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """一份对账单的详情：期间、合计、诊断、进度。"""
     _require_caps()
     books = _books(ctx)
@@ -3930,7 +3964,8 @@ def statement_detail(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         "per_book": list(per_book.values()),
     }
 
-def statement_rows(stmt_id: int, offset: int = 0, limit: int = 50, ctx: Ctx = Depends(ctx_dep)):
+def statement_rows(stmt_id: DbPathId, offset: int = 0, limit: int = 50,
+                   ctx: Ctx = Depends(ctx_dep)):
     """流水行（一页），每行带上它的归属。
 
     归属来自 alloc 行 —— 那是**用户手工指定**的结果（1.2.0 起没有规则
@@ -3980,7 +4015,7 @@ def statement_rows(stmt_id: int, offset: int = 0, limit: int = 50, ctx: Ctx = De
     total = ctx.data.count(ROW_TABLE, book_id=stmt["book_id"], where={"stmt_id": int(stmt_id)})
     return {"rows": out, "total": int(total or 0), "offset": offset, "limit": limit}
 
-def allocate_gone(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def allocate_gone(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """**「按规则自动归属」已经下线**（1.2.0 起）。
 
     它存在的唯一理由是「按规则判」，规则没了它就没有意义了 —— 每一行
@@ -3989,7 +4024,7 @@ def allocate_gone(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     _fail("按规则自动归属已经下线了（1.2.0 起）：每一行流水都要人工指定归属。",
           422)
 
-def assign(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def assign(stmt_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """人工指定归属。
 
     **一行整行归属一个账套**：不做按金额拆分。
@@ -4168,7 +4203,7 @@ def _prescreen_candidates(ctx, stmt, books, members, rows):
                                      item["book_id"], item["voucher_no"]))
     return candidates, months, window_applied
 
-def prescreen(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def prescreen(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """**按金额初筛归属**：拿账上已经记过的钱去认领这些流水行。
 
     **为什么这件事做得成**：归属要回答的是「这一行记在哪本账上」，而唯一
@@ -4319,7 +4354,7 @@ def prescreen(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         "note": note,
     }
 
-def prescreen_undo(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def prescreen_undo(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """**撤销这份对账单上的初筛归属**（人工指定的不动）。
 
     **为什么需要**：初筛是机器按证据认领的，认错了用户要有退路 —— 而且
@@ -4341,7 +4376,8 @@ def prescreen_undo(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         ctx.audit_write("prescreen_undone")
     return {"removed": removed}
 
-def update_match_months(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def update_match_months(stmt_id: DbPathId, payload: dict,
+                        ctx: Ctx = Depends(ctx_dep)):
     """**改这份对账单的匹配月份范围**。
 
     「9 月的对账单去对 8 月的账」—— 流水日期是**银行记账日**，记账日期是
@@ -4388,7 +4424,7 @@ def update_match_months(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)
         "match_months_customized": bool(months),
     }
 
-def export_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
+def export_statement(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
     """导出这份对账单的流水行（Excel），供人工复核后**向出纳询问**。
 
     **导出的是「问事的表」，不是「存档的表」**：每一行都带上现在的归属、
@@ -4471,7 +4507,8 @@ def export_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         filename = filename.replace(bad, "_")
     return ctx.export_xlsx(filename, columns, out_rows, sheet_name="流水明细")
 
-def export_ledger(card_id: int, stmt_id: int = None, months: str = None, ctx: Ctx = Depends(ctx_dep)):
+def export_ledger(card_id: DbPathId, stmt_id: DbQueryId = None, months: str = None,
+                  ctx: Ctx = Depends(ctx_dep)):
     """导出**共享卡在账面上的明细账**（Excel）。
 
     **导的是账上那一本**：各成员账套那张现金科目的明细账 —— 但**只导逐笔**
@@ -4696,7 +4733,8 @@ def export_ledger(card_id: int, stmt_id: int = None, months: str = None, ctx: Ct
         result["notes"] = notes
     return result
 
-def export_flow(card_id: int, months: str = None, ctx: Ctx = Depends(ctx_dep)):
+def export_flow(card_id: DbPathId, months: str = None,
+                ctx: Ctx = Depends(ctx_dep)):
     """导出这张卡在指定月份内的**连续银行资金线**（Excel）。
 
     对账单文件会带上月初的重叠行；这里不按文件切开，也不把原始行直出，
@@ -4824,7 +4862,7 @@ def export_flow(card_id: int, months: str = None, ctx: Ctx = Depends(ctx_dep)):
         })
     return ctx.export_xlsx(filename, columns, out_rows, sheet_name="资金流水")
 
-def queue(card_id: int = None, ctx: Ctx = Depends(ctx_dep)):
+def queue(card_id: DbQueryId = None, ctx: Ctx = Depends(ctx_dep)):
     """复核队列：还没归属的行。
 
     「还没归属」= 没有 alloc 行 —— 那些行还没人工指定归属。
@@ -4904,7 +4942,7 @@ def _cached_card_endpoint(
     return cached_response(cache_name, key, producer, request=request)
 
 
-def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep),
+def balance(card_id: DbPathId, stmt_id: DbQueryId = None, ctx: Ctx = Depends(ctx_dep),
             request: Request = None):
     """卡级余额核对：**各账套该科目的本期发生额 vs 归属到该账套的流水**。
 
@@ -5157,7 +5195,7 @@ def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep),
         ctx, "api_sharedcard_balance", card_id, (stmt_id,), _produce_balance, request=request,
     )
 
-def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep), request: Request = None):
+def workspace(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep), request: Request = None):
     _require_caps()
     return _cached_card_endpoint(
         ctx,
@@ -5169,7 +5207,7 @@ def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep), request: Request = None
     )
 
 
-def fund_line(card_id: int, month: str = None, page: int = 1,
+def fund_line(card_id: DbPathId, month: str = None, page: int = 1,
               page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
               *, order: str = "asc", keyword: str = None, direction: str = None,
               min_amount=None, max_amount=None, allow_empty: bool = False,
@@ -5226,7 +5264,7 @@ def fund_line(card_id: int, month: str = None, page: int = 1,
     )
 
 
-def ledger_line(card_id: int, book_id: int = None, month: str = None,
+def ledger_line(card_id: DbPathId, book_id: DbQueryId = None, month: str = None,
                 page: int = 1, page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
                 *, reconciled: bool = None, posted: bool = None, direction: str = None,
                 request: Request = None):
@@ -5272,8 +5310,8 @@ def ledger_line(card_id: int, book_id: int = None, month: str = None,
     )
 
 
-def voucher_links(card_id: int, month: str = None, book_id: int = None,
-                  tx_id: str = None, voucher_id: int = None,
+def voucher_links(card_id: DbPathId, month: str = None, book_id: DbQueryId = None,
+                  tx_id: str = None, voucher_id: DbQueryId = None,
                   voucher_no: str = None, page: int = 1,
                   page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
                   request: Request = None):
@@ -5368,7 +5406,7 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
         ctx, "api_sharedcard_voucher_links", card_id, args_key, _produce_voucher_links, request=request,
     )
 
-def candidates(card_id: int, tx_id: str = None, book_id: int = None,
+def candidates(card_id: DbPathId, tx_id: str = None, book_id: DbQueryId = None,
                month: str = None, page: int = 1,
                page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep)):
     """银行流水 ↔ 账面分录的候选匹配（只读）。
@@ -5487,7 +5525,7 @@ def candidates(card_id: int, tx_id: str = None, book_id: int = None,
         "page": index, "page_size": size, "total": total,
     }
 
-def set_owner(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def set_owner(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     # 指定归属只看银行侧（这笔交易归哪本账），账面侧整段不必算。
@@ -5701,7 +5739,7 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     # （那份 0.9 MB，一次往返一秒多），直接用这份打补丁。
     return {"id": root_id, "ok": True, "group": _group_view(group)}
 
-def confirm(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def confirm(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """页面那条确认路径：页面送自己的快照来，服务器重读一遍再逐字段比。
 
     **签名不许改**（宿主按签名重建路由）：要复用工作台模型的是
@@ -5711,7 +5749,7 @@ def confirm(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _owned_card(ctx, card_id)
     return _confirm(ctx, card_id, payload)
 
-def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def link(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """MCP 建立关联：**快照由服务器自己取**，再走页面那条确认路径。
 
     页面送快照是为了防「页面上的旧数据」；MCP 没有那份旧数据 ——
@@ -6119,7 +6157,8 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         "archived_groups": archived_groups,
     }
 
-def update_reconciliation(card_id: int, group_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def update_reconciliation(card_id: DbPathId, group_id: int, payload: dict,
+                          ctx: Ctx = Depends(ctx_dep)):
     """修改（添加 / 编辑 / 清空）生效核对组的说明。
 
     只更新 HISTORY 快照中的 ``note`` 字段，不改动金额、占用与分录/流水快照；
@@ -6177,7 +6216,7 @@ def update_reconciliation(card_id: int, group_id: int, payload: dict, ctx: Ctx =
     ctx.audit_write("sharedcard_group_note_updated")
     return {"id": int(group_id), "ok": True, "group": _group_view(updated)}
 
-def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
+def revoke(card_id: DbPathId, group_id: int, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     books = _books(ctx)
@@ -6204,7 +6243,7 @@ def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
         revoked = {**dict(history["payload"]), "id": int(group_id), "active": False}
     return {"ok": True, "group": revoked}
 
-def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+def export_view(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """导出**工作台当前那张表里的行**（Excel）。
 
     **「当前那张表」= 页面筛选后的全部行，不是这一页的几行**：
