@@ -652,12 +652,25 @@ function onToSubjectChange() {
  * @returns {Promise<boolean>} 树换好了没有。**换没好就不能发查询** ——
  *   树还是上一本账的时候，树里的科目 id 拿去查新账套，后端 404「科目不存在」。
  */
+/**
+ * 拉树的代次守卫。
+ *
+ * 同账套同年度连点两次「科目表已变」事件（外部变更 + watch 各来一趟）时，
+ * 两趟请求并发：先发的那一趟后到，不仅会把**旧树**写上屏，还会
+ * `writeTree` 进本地副本——下次进页面读到的就是这份旧树，
+ * 筛选栏里新科目又搜不到（用户 2026-11-23 报的那条原样复活）。
+ * 只有最新一趟配落 subjects / subjectsBookId / subjectsYear 与缓存；
+ * 过期那一趟什么都不碰，连缓存也不写。
+ */
+let subjectsSeq = 0
+
 async function loadSubjects(opts = {}) {
   const keepSelection = opts.keepSelection === true
+  const seq = ++subjectsSeq
   const bookId = store.bookId
   const year = store.currentYear
   const cached = ledgerCache.readTree(bookId, year)
-  if (cached) {
+  if (cached && seq === subjectsSeq) {
     subjects.value = cached
     subjectsBookId = bookId
     subjectsYear = Number(year) || 0
@@ -667,8 +680,10 @@ async function loadSubjects(opts = {}) {
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
   const tree = await subjectApi.subjectTree(
     bookId, { include_inactive: true, year })
-  // 拉树这段时间里换了账套：这份树是别的账套的，扔掉（下面的 watch 会重来一次）
-  if (store.bookId !== bookId || store.currentYear !== year) return false
+  // 拉树这段时间里换了账套：这份树是别的账套的，扔掉（下面的 watch 会重来一次）。
+  // 换了年度同样扔——手里那份是上一年的树，落进当年的键就是张冠李戴。
+  // 过期那一趟（同账套同年度的旧请求后到）也扔：不写屏、不写缓存。
+  if (seq !== subjectsSeq || store.bookId !== bookId || store.currentYear !== year) return false
   const flatten = (nodes, parentId = null) => nodes.flatMap((node) => {
     const { children, ...rest } = node
     const item = { ...rest, parent_id: parentId }
