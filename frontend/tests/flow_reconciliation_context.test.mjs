@@ -1,0 +1,363 @@
+/**
+ * 银行流水对账的人工判断上下文。
+ *
+ * 人工确认、排除候选凭证和改挂科目都会直接改变入账判断。等待确认或请求
+ * 返回期间若账套、对账单已经切换，旧操作只能完成原上下文，不能刷新或
+ * 改写当前页面。
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+const SRC = fs.readFileSync(
+  new URL('../src/views/bank/FlowReconciliation.vue', import.meta.url), 'utf8')
+
+function grabFn(name, source) {
+  const match = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(source)
+  assert.ok(match, `源码里找不到 function ${name}(`)
+  const open = source.indexOf('{', source.indexOf('(', match.index))
+  assert.notEqual(open, -1, `${name} 没有函数体`)
+  let depth = 0
+  let quote = null
+  for (let index = open; index < source.length; index++) {
+    const char = source[index]
+    if (quote) {
+      if (char === '\\') { index++; continue }
+      if (char === quote) quote = null
+      continue
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char
+      continue
+    }
+    if (char === '{') depth++
+    if (char === '}' && --depth === 0) return source.slice(match.index, index + 1)
+  }
+  throw new Error(`${name} 的函数体没配平`)
+}
+
+const HELPERS = [
+  'currentBankContext',
+  'sameBankContext',
+].map((name) => grabFn(name, SRC)).join('\n')
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function waitUntil(predicate, message) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (predicate()) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.fail(message)
+}
+
+function makeActionHarness() {
+  const requests = {
+    modal: deferred(),
+    confirmReview: deferred(),
+    dismissReview: deferred(),
+    reclassify: deferred(),
+    reparse: deferred(),
+  }
+  const calls = {
+    modals: [], confirmReviews: [], dismissReviews: [],
+    reclassifies: [], reparses: [], deletes: [],
+    loadsRows: 0, loadsAll: 0, resets: 0,
+    successes: [], warnings: [], errors: [],
+  }
+  const row = { id: 51, review_candidate: { voucher_id: 301 } }
+  const state = {
+    store: { bookId: 7 },
+    activeStatementId: { value: 101 },
+    reviewingRowId: { value: null },
+    reclassifying: { value: false },
+    reclassifyDialog: { row, open: true },
+    reparsing: { value: false },
+    deletingStatementId: { value: null },
+    current: { value: { id: 101 } },
+    statements: { value: [{ id: 101 }] },
+    manualMapping: { date: 0 },
+  }
+  const api = {
+    confirmRowReview(...args) {
+      calls.confirmReviews.push(args)
+      return requests.confirmReview.promise
+    },
+    dismissRowReview(...args) {
+      calls.dismissReviews.push(args)
+      return requests.dismissReview.promise
+    },
+    reclassifyRow(...args) {
+      calls.reclassifies.push(args)
+      return requests.reclassify.promise
+    },
+    reparse(...args) {
+      calls.reparses.push(args)
+      return requests.reparse.promise
+    },
+    deleteStatement(...args) {
+      calls.deletes.push(args)
+      return Promise.resolve()
+    },
+  }
+  const functions = new Function('deps', `
+    const {
+      store, activeStatementId, reviewingRowId, reclassifying,
+      reclassifyDialog, reparsing, deletingStatementId,
+      current, statements, api, ElMessage, ElMessageBox,
+      manualMapping, toColumnMapping,
+      isCrossPeriod, reclassifyCrossPeriodConfirm,
+      reviewDismissConfirm, reviewVoucherLabel,
+      loadRows, loadAll, resetManualMapping,
+    } = deps
+    ${HELPERS}
+    ${[
+      'doReclassify', 'doConfirmReview', 'doDismissReview', 'doReparse',
+      'doDelete', 'applyManualMapping',
+    ].map((name) => grabFn(name, SRC)).join('\n')}
+    return {
+      doReclassify, doConfirmReview, doDismissReview, doReparse,
+      doDelete, applyManualMapping,
+    }
+  `)({
+    ...state,
+    api,
+    ElMessage: {
+      success(message) { calls.successes.push(message) },
+      warning(message) { calls.warnings.push(message) },
+      error(message) { calls.errors.push(message) },
+    },
+    ElMessageBox: {
+      confirm(...args) {
+        calls.modals.push(args)
+        return requests.modal.promise
+      },
+    },
+    isCrossPeriod: () => true,
+    reclassifyCrossPeriodConfirm: () => '跨期改科目确认',
+    reviewDismissConfirm: () => '排除候选凭证确认',
+    reviewVoucherLabel: () => '凭证',
+    toColumnMapping: (mapping) => ({ ...mapping }),
+    async loadRows() { calls.loadsRows++ },
+    async loadAll() { calls.loadsAll++ },
+    resetManualMapping() { calls.resets++ },
+  })
+  return { ...functions, ...state, row, calls, requests }
+}
+
+function makeRowsHarness() {
+  const request = deferred()
+  const calls = { listRows: [] }
+  const rowsLoad = { run: (task) => task(), isStale: () => false }
+  const store = { bookId: 7 }
+  const activeStatementId = { value: 101 }
+  const rows = { value: { marker: 'current' } }
+  const loadRows = new Function('deps', `
+    const {
+      store, activeStatementId, rows, rowsLoad,
+      api, ElMessage, loadPlan,
+    } = deps
+    ${grabFn('loadRows', SRC)}
+    return loadRows
+  `)({
+    store,
+    activeStatementId,
+    rows,
+    rowsLoad,
+    api: {
+      listRows(...args) {
+        calls.listRows.push(args)
+        return request.promise
+      },
+    },
+    ElMessage: { error() {} },
+    loadPlan: async () => {},
+  })
+  return {
+    store, activeStatementId, rows, loadRows, calls,
+    resolveRows: (value) => request.resolve(value),
+  }
+}
+
+let pass = 0
+let fail = 0
+async function test(name, fn) {
+  try {
+    await fn()
+    console.log(`  OK   ${name}`)
+    pass++
+  } catch (error) {
+    console.log(`  FAIL ${name}\n       ${String(error.message).split('\n')[0]}`)
+    fail++
+  }
+}
+
+console.log('== 人工复核 ==')
+
+await test('确认复核请求晚回时不刷新已经切到的另一份对账单', async () => {
+  const harness = makeActionHarness()
+  const confirming = harness.doConfirmReview(harness.row)
+  await waitUntil(
+    () => harness.calls.confirmReviews.length === 1,
+    '没有发出确认复核',
+  )
+  await harness.doConfirmReview(harness.row)
+  assert.equal(harness.calls.confirmReviews.length, 1)
+
+  harness.activeStatementId.value = 102
+  harness.requests.confirmReview.resolve({})
+  await confirming
+
+  assert.deepEqual(harness.calls.confirmReviews[0], [7, 51, 301])
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.match(harness.calls.successes.join('\n'), /原对账单/)
+  assert.equal(harness.reviewingRowId.value, null)
+})
+
+await test('排除复核的确认框期间切对账单，不提交原判断', async () => {
+  const harness = makeActionHarness()
+  const dismissing = harness.doDismissReview(harness.row)
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开排除确认')
+
+  harness.activeStatementId.value = 102
+  harness.requests.modal.resolve()
+  await dismissing
+
+  assert.equal(harness.calls.dismissReviews.length, 0)
+  assert.match(harness.calls.warnings.join('\n'), /未排除原复核/)
+  assert.equal(harness.reviewingRowId.value, null)
+})
+
+console.log('\n== 改挂科目 ==')
+
+await test('跨期改科目的确认框期间切对账单，不改新流水', async () => {
+  const harness = makeActionHarness()
+  const changing = harness.doReclassify({ entry_id: 801 })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开跨期确认')
+
+  harness.activeStatementId.value = 102
+  harness.requests.modal.resolve()
+  await changing
+
+  assert.equal(harness.calls.reclassifies.length, 0)
+  assert.match(harness.calls.warnings.join('\n'), /未改挂/)
+  assert.equal(harness.reclassifying.value, false)
+})
+
+await test('改挂响应晚回时不关闭后来打开的新弹窗', async () => {
+  const harness = makeActionHarness()
+  const changing = harness.doReclassify({ entry_id: 801 })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开跨期确认')
+  harness.requests.modal.resolve()
+  await waitUntil(
+    () => harness.calls.reclassifies.length === 1,
+    '没有发出改挂请求',
+  )
+
+  harness.activeStatementId.value = 102
+  harness.reclassifyDialog.row = { id: 52 }
+  harness.reclassifyDialog.open = true
+  harness.requests.reclassify.resolve({
+    from_subject: { code: '1002' },
+    to_subject: { code: '1122' },
+  })
+  await changing
+
+  assert.deepEqual(harness.calls.reclassifies[0], [7, 51, 801])
+  assert.equal(harness.reclassifyDialog.open, true)
+  assert.equal(harness.reclassifyDialog.row.id, 52)
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.reclassifying.value, false)
+})
+
+console.log('\n== 重新解析与流水加载 ==')
+
+await test('重新解析确认期间切账套，不发请求', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReparse({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开重新解析确认')
+
+  harness.store.bookId = 8
+  harness.requests.modal.resolve()
+  await running
+
+  assert.equal(harness.calls.reparses.length, 0)
+  assert.match(harness.calls.warnings.join('\n'), /未重新解析/)
+  assert.equal(harness.reparsing.value, false)
+})
+
+await test('删除对账单确认期间切账套，不删除原目标', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doDelete({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开删除确认')
+
+  harness.store.bookId = 8
+  harness.requests.modal.resolve()
+  await running
+
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.match(harness.calls.warnings.join('\n'), /未删除原对账单/)
+  assert.equal(harness.deletingStatementId.value, null)
+})
+
+await test('重新解析响应晚回时不刷新已经切到的账套', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReparse({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开重新解析确认')
+  harness.requests.modal.resolve()
+  await waitUntil(
+    () => harness.calls.reparses.length === 1,
+    '没有发出重新解析',
+  )
+
+  harness.store.bookId = 8
+  harness.requests.reparse.resolve({ id: 201 })
+  await running
+
+  assert.deepEqual(harness.calls.reparses[0], [7, 201, {}])
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.match(harness.calls.successes.join('\n'), /原账套/)
+  assert.equal(harness.reparsing.value, false)
+})
+
+await test('手动列映射晚回时不覆盖已经切到的新账套', async () => {
+  const harness = makeActionHarness()
+  const running = harness.applyManualMapping()
+  await waitUntil(
+    () => harness.calls.reparses.length === 1,
+    '没有发出手动映射重新解析',
+  )
+
+  harness.store.bookId = 8
+  harness.requests.reparse.resolve({ id: 101 })
+  await running
+
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.reparsing.value, false)
+  assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('流水加载期间切账套，旧流水不能覆盖新页面', async () => {
+  const harness = makeRowsHarness()
+  const loading = harness.loadRows()
+  await waitUntil(() => harness.calls.listRows.length === 1, '没有发出流水加载')
+
+  harness.store.bookId = 8
+  harness.rows.value = { marker: 'new-page' }
+  harness.resolveRows({ marker: 'old-page' })
+  await loading
+
+  assert.equal(harness.rows.value.marker, 'new-page')
+  assert.deepEqual(harness.calls.listRows[0], [7, 101])
+})
+
+console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  flow_reconciliation_context: ${pass} passed, ${fail} failed`)
+process.exit(fail === 0 ? 0 : 1)
