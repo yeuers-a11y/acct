@@ -94,7 +94,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import * as api from '@/api/voucher'
 import { splitCandidates } from '@/utils/voucherSplit'
 
@@ -119,6 +119,10 @@ const atLine = ref(0)
 /** 「确认拆分」在途：这一趟还没回来之前，不再发第二趟。 */
 const submitting = ref(false)
 let loadSeq = 0
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
 
 /**
  * 候选：服务端给的是权威的，它还没回来时先用本地算的顶上。
@@ -156,6 +160,7 @@ const canConfirm = computed(
 const movedCount = computed(() => (preview.value?.moved || []).length)
 
 async function load() {
+  if (!alive) return
   const seq = ++loadSeq
   error.value = ''
   preview.value = null
@@ -163,13 +168,13 @@ async function load() {
   if (!props.voucherId) return
   try {
     const p = await api.splitPreview(props.bookId, props.voucherId)
-    if (seq !== loadSeq) return
+    if (!alive || seq !== loadSeq) return
     preview.value = p
     // 默认选中第一个能拆的地方
     const firstOk = (p.candidates || []).find((c) => c.valid)
     atLine.value = firstOk ? firstOk.at_line : 0
   } catch (e) {
-    if (seq !== loadSeq) return
+    if (!alive || seq !== loadSeq) return
     error.value = e?.response?.data?.detail || '拿不到拆分的预览，稍后再试'
   }
 }
