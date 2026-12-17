@@ -3,7 +3,8 @@
  *
  * 三类操作共用同一份 SMTP 配置，入口必须互斥；确认或请求在途时不能重复
  * 进入，取消清除口令也要正常返回。保存期间固定表单值与口令，成功后再用
- * 服务端回执回写，并清掉只在内存中流转的口令。
+ * 服务端回执回写，并清掉只在内存中流转的口令。离页后晚到的读取、保存、
+ * 清除确认和测试发送回包都不能再改旧表单或弹提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -90,8 +91,12 @@ function makeHarness(handlers = {}) {
       saving, testing, actionBusy, passwordInput, form, ElMessage, ElMessageBox,
       api, errorText,
     } = deps
+    let alive = true
     ${['load', 'persistConfig', 'save', 'clearPassword', 'sendTest'].map(grabFn).join('\n')}
-    return { load, persistConfig, save, clearPassword, sendTest }
+    return {
+      load, persistConfig, save, clearPassword, sendTest,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -208,6 +213,114 @@ await test('测试发送连点只发一封，失败也会释放测试与入口�
   assert.equal(page.testing.value, false)
   assert.equal(page.actionBusy.value, false)
   assert.match(page.calls.errors.join('\n'), /测试发送失败/)
+})
+
+console.log('== 离页后的读取与写操作 ==')
+
+await test('配置读取在途离页，晚到回包不改旧表单', async () => {
+  const reply = deferred()
+  const page = makeHarness({ load: () => reply.promise })
+  const originalHost = page.form.host
+  const running = page.functions.load()
+  assert.equal(page.actionBusy.value, true)
+
+  page.functions.unmount()
+  reply.resolve({ ...page.form, host: 'late.example.com' })
+  await running
+
+  assert.equal(page.form.host, originalHost)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('保存请求在途离页，不回写表单、清口令或弹成功提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ save: () => reply.promise })
+  const originalHost = page.form.host
+  const running = page.functions.save()
+  assert.equal(page.calls.saves.length, 1)
+
+  page.functions.unmount()
+  reply.resolve({
+    ...page.form,
+    host: 'late.example.com',
+    password_set: true,
+  })
+  await running
+
+  assert.equal(page.form.host, originalHost)
+  assert.equal(page.passwordInput.value, 'smtp-secret')
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.saving.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('清除口令确认期间离页，确认后不再提交保存', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const running = page.functions.clearPassword()
+  assert.equal(page.calls.confirms, 1)
+
+  page.functions.unmount()
+  answer.resolve(true)
+  await running
+
+  assert.equal(page.calls.saves.length, 0)
+  assert.equal(page.passwordInput.value, 'smtp-secret')
+  assert.equal(page.calls.successes.length, 0)
+})
+
+await test('清除口令请求在途离页，不回写表单、清输入或提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({
+    confirm: async () => true,
+    save: () => reply.promise,
+  })
+  const running = page.functions.clearPassword()
+  await Promise.resolve()
+  assert.deepEqual(page.calls.saves, [{ clear_password: true }])
+
+  page.functions.unmount()
+  reply.resolve({ ...page.form, password_set: false })
+  await running
+
+  assert.equal(page.form.password_set, true)
+  assert.equal(page.passwordInput.value, 'smtp-secret')
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.saving.value, false)
+})
+
+await test('测试发送成功在途离页，不再弹成功提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ test: () => reply.promise })
+  const running = page.functions.sendTest()
+  assert.equal(page.calls.tests, 1)
+
+  page.functions.unmount()
+  reply.resolve({ recipients: 2 })
+  await running
+
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.testing.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('测试发送失败在途离页，不再弹诊断提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ test: () => reply.promise })
+  const running = page.functions.sendTest()
+
+  page.functions.unmount()
+  reply.reject(new Error('连接超时'))
+  await running
+
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.testing.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('邮件通知页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('表单控件和三个写按钮在操作期间统一禁用', () => {

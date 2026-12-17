@@ -120,7 +120,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/system'
 import { useSessionStore } from '@/stores/session'
@@ -143,6 +143,11 @@ const form = reactive({
   password_set: false, password_hint: '',
 })
 
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
+
 // 加密方式用**单选**而不是两个开关：两个开关能同时打开，而「同时开」正是
 // 最容易配错、报错现场又最难复现的那个组合。映射到后端的 use_ssl/use_tls
 // 两个字段时只有一个会为真。
@@ -159,10 +164,12 @@ const securityMode = computed({
 })
 
 async function load() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   try {
-    Object.assign(form, await api.getNotifyConfig())
+    const loaded = await api.getNotifyConfig()
+    if (!alive) return false
+    Object.assign(form, loaded)
     return true
   } catch {
     return false
@@ -172,6 +179,7 @@ async function load() {
 }
 
 async function persistConfig() {
+  if (!alive) return
   const payload = {
     host: form.host,
     port: form.port,
@@ -187,17 +195,19 @@ async function persistConfig() {
   // 空值干脆不往上传，天然不会误清。
   if (passwordInput.value) payload.password = passwordInput.value
   const saved = await api.saveNotifyConfig(payload)
+  if (!alive) return saved
   Object.assign(form, saved)
   passwordInput.value = ''
   return saved
 }
 
 async function save() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   saving.value = true
   try {
     await persistConfig()
+    if (!alive) return false
     ElMessage.success('邮件通知配置已保存')
     return true
   } catch {
@@ -209,7 +219,7 @@ async function save() {
 }
 
 async function clearPassword() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   try {
     try {
@@ -220,9 +230,12 @@ async function clearPassword() {
     } catch {
       return
     }
+    if (!alive) return
     saving.value = true
     try {
-      Object.assign(form, await api.saveNotifyConfig({ clear_password: true }))
+      const saved = await api.saveNotifyConfig({ clear_password: true })
+      if (!alive) return
+      Object.assign(form, saved)
       passwordInput.value = ''
       ElMessage.success('登录口令已清除')
     } catch {
@@ -236,13 +249,15 @@ async function clearPassword() {
 }
 
 async function sendTest() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   testing.value = true
   try {
     const result = await api.testNotify()
+    if (!alive) return
     ElMessage.success(`测试邮件已发送给 ${result.recipients} 个收件人`)
   } catch (e) {
+    if (!alive) return
     // 失败原因由后端给出（连接、认证、收件人被拒…），原样透出比
     // 「发送失败」四个字有用得多。
     //
