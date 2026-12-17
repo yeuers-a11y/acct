@@ -101,12 +101,12 @@ def claim(db: Session, *, book_id: int, key: str, request_hash: str
     ).scalar_one_or_none()
     if row is None:      # pragma: no cover - 只可能在对端事务回滚时发生
         # 对端回滚了 → 键应该重新可用。这里再抢一次。
-        db.execute(
+        retry_id = db.execute(
             pg_insert(VoucherIdempotency)
             .values(book_id=book_id, idem_key=key, request_hash=request_hash)
             .on_conflict_do_nothing(index_elements=["book_id", "idem_key"])
             .returning(VoucherIdempotency.id)
-        )
+        ).scalar_one_or_none()
         row = db.execute(
             select(VoucherIdempotency).where(
                 VoucherIdempotency.book_id == book_id,
@@ -115,7 +115,10 @@ def claim(db: Session, *, book_id: int, key: str, request_hash: str
         ).scalar_one_or_none()
         if row is None:      # pragma: no cover
             raise RuntimeError("幂等键占位行既抢不到也读不到 —— 数据层状态异常")
-        return True, row
+        # 重试插入也可能在这条窄窗里输给另一个并发请求；胜负只认
+        # RETURNING 是否给出本事务新建的 id，不能把随后查到的既有行
+        # 一律当成自己刚建的。
+        return retry_id is not None, row
     return False, row
 
 

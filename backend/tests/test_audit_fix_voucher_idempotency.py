@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, text
@@ -83,6 +84,32 @@ def test_不同的账套用同一把键不算冲突(db, book):
     claimed_b, _ = idem.claim(db, book_id=other.id, key="vch-x", request_hash="h1")
     assert claimed_a is True and claimed_b is True
     db.commit()
+
+
+class _Result:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+class _Session:
+    def __init__(self, values):
+        self.values = iter(values)
+
+    def execute(self, _statement):
+        return _Result(next(self.values))
+
+
+def test_二次抢键输给别人时不冒充抢到():
+    """首次插入与复查都落空后，重试插入若又撞上并发赢家，仍应判为未抢到。"""
+    existing = SimpleNamespace(id=7, voucher_id=99)
+    db = _Session([None, None, None, existing])
+    claimed, row = idem.claim(
+        db, book_id=1, key="vch-race", request_hash="h1")
+    assert claimed is False
+    assert row is existing
 
 
 def test_删除凭证级联使用的幂等外键有索引(db):
