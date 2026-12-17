@@ -637,3 +637,19 @@ def test_二次验证的每一步都留审计且不含密钥(client, admin_user,
     )
     assert token not in blob
     assert body["client_secret"] not in blob
+
+
+@pytest.mark.parametrize("mfa_at", ["nan", "NaN", "inf", "-inf", float("nan"), float("inf")])
+def test_非有限的二次验证时间必须拒绝(monkeypatch, mfa_at):
+    """畸形时间不能因为浮点比较为假而绕过近期验证闸门。"""
+    from app.core.deps import require_recent_admin_mfa
+
+    monkeypatch.setattr(mfa_service, "mfa_enabled", lambda db: True)
+    monkeypatch.setattr(mfa_service, "grace_seconds", lambda: 300)
+    with pytest.raises(Exception) as exc:
+        require_recent_admin_mfa(
+            user=SimpleNamespace(is_admin=True),
+            db=object(),
+            request=_FakeRequest({"mfa_at": mfa_at}),
+        )
+    assert getattr(exc.value, "status_code", None) == 403

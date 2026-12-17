@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from datetime import timedelta
 from typing import Optional
@@ -199,7 +200,7 @@ def require_recent_admin_mfa(
         age = time.time() - float(mfa_at)
     except (TypeError, ValueError):
         age = None
-    if age is None or age > grace:
+    if age is None or not math.isfinite(age) or age > grace:
         raise _need_reauth()
     return user
 
