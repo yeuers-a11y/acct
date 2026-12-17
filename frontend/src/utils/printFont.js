@@ -18,8 +18,22 @@
 export function fontsReady(doc, ms = 5000) {
   const fonts = doc?.fonts
   if (!fonts || !fonts.ready) return Promise.resolve()
+  let timer = null
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timer = null
+      resolve()
+    }, ms)
+  })
+  const ready = fonts.ready
+    .catch(() => {})
+    .finally(() => {
+      if (timer === null) return
+      clearTimeout(timer)
+      timer = null
+    })
   return Promise.race([
-    fonts.ready.catch(() => {}),
-    new Promise((resolve) => setTimeout(resolve, ms)),
+    ready,
+    timeout,
   ])
 }
