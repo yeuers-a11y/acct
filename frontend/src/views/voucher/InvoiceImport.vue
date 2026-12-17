@@ -953,6 +953,8 @@ const quickSubjectVisible = ref(false)
 const quickSubjectPreset = ref('')
 // 科目树按需拉：只有点「新建科目」才需要它，平时那一下白拉。
 const subjectTree = ref([])
+let subjectTreeContext = ''
+let quickSubjectSeq = 0
 const periodLabel = computed(() => {
   const period = store.currentPeriod
   return period ? `${period.year} 年 ${period.month} 月` : ''
@@ -1761,19 +1763,35 @@ function switchMatchType(row) {
 }
 
 async function openQuickSubject(target) {
+  const context = rulePageContext()
+  if (!context.bookId || !context.year || context.tab !== 'rules') return
+  const seq = ++quickSubjectSeq
+  const treeContext = `${context.bookId}:${context.year}`
+  if (subjectTreeContext !== treeContext) {
+    const tree = await subjectApi.subjectTree(context.bookId, { year: context.year })
+    if (seq !== quickSubjectSeq || !sameRulePageContext(context)) return
+    subjectTree.value = tree
+    subjectTreeContext = treeContext
+  }
+  if (seq !== quickSubjectSeq || !sameRulePageContext(context)) return
   quickSubjectRow.value = target
   // 科目名照关键词预填：那串字本来就是这张票要入账的东西
   quickSubjectPreset.value = String(target.keyword || '').trim()
-  if (!subjectTree.value.length) {
-    subjectTree.value = await subjectApi.subjectTree(store.bookId, { year: subjectYear.value })
-  }
   quickSubjectVisible.value = true
 }
 
 /** 科目弹窗保存后把新科目填回那一行 —— 不用再回头在下拉里找一遍。 */
 function onQuickSubjectSaved(created) {
+  const target = quickSubjectRow.value
+  const stillPresent = target && quickRows.value.some((group) => (
+    group === target || (Array.isArray(group.items) && group.items.includes(target))
+  ))
+  if (!stillPresent) {
+    quickSubjectVisible.value = false
+    return
+  }
   if (!subjects.value.some((s) => s.id === created.id)) subjects.value.push({ ...created })
-  if (quickSubjectRow.value) quickSubjectRow.value.subject_id = created.id
+  target.subject_id = created.id
   quickSubjectVisible.value = false
 }
 
@@ -1788,6 +1806,9 @@ function onQuickSubjectSaved(created) {
  * 规则是一条条提交的，失败的那几条点名出来，已经建好的不回滚。
  */
 async function saveQuickRules() {
+  if (quickSaving.value) return
+  const context = rulePageContext()
+  if (!context.bookId || !context.year || !context.month || context.tab !== 'rules') return
   const groups = quickRows.value
   if (!groups.length) return
   const incomplete = groups.find((group) => (group.match_type === 'SELLER'
@@ -1828,7 +1849,7 @@ async function saveQuickRules() {
       if (seen.has(key)) continue
       seen.add(key)
       try {
-        await invoiceApi.createRule(store.bookId, {
+        await invoiceApi.createRule(context.bookId, {
           match_type: rule.match_type, invoice_type: rule.invoice_type,
           keyword: rule.keyword, subject_id: rule.subject_id, priority: 0, active: true,
         })
@@ -1838,19 +1859,42 @@ async function saveQuickRules() {
       }
     }
     if (created.length) {
-      rules.value = await invoiceApi.listRules(store.bookId)
+      if (sameRulePageContext(context)) {
+        const ruleRows = await invoiceApi.listRules(context.bookId)
+        if (sameRulePageContext(context)) rules.value = ruleRows
+      }
       // 新规则要**当场生效**：相关批次重算一遍，兜底标记才会消失、
       // 未匹配清单也才会跟着收起来。重算失败不影响规则已经建好。
       for (const id of new Set(created.map((rule) => rule.batch_id))) {
         // 正开着的那个批次带上本地还没落库的人工改动，别让一次重算把它们冲掉
-        const local = batch.value?.id === id ? { ...overrides } : {}
-        try { await invoiceApi.previewBatch(store.bookId, id, local) } catch { /* 规则已保存，重算可以再来一次 */ }
+        const local = sameRulePageContext(context) && batch.value?.id === id
+          ? { ...overrides } : {}
+        try {
+          await invoiceApi.previewBatch(context.bookId, id, local)
+        } catch { /* 规则已保存，重算可以再来一次 */ }
       }
-      await refreshUnmatched()
-      history.value = await invoiceApi.listBatches(store.bookId, periodParams.value)
+      if (sameRulePageContext(context)) {
+        await refreshUnmatched(context)
+        if (sameRulePageContext(context)) {
+          const batches = await invoiceApi.listBatches(context.bookId, {
+            year: context.year,
+            month: context.month,
+          })
+          if (sameRulePageContext(context)) history.value = batches
+        }
+      }
     }
   } finally {
     quickSaving.value = false
+  }
+  if (!sameRulePageContext(context)) {
+    if (failed.length) {
+      ElMessage.error(`原账套有 ${failed.length} 条规则没建成：${failed.slice(0, 3).join('；')}`)
+    } else {
+      const tail = skipped ? `；另有 ${skipped} 条未配科目，仍留在原清单里` : ''
+      ElMessage.success(`原账套已建 ${seen.size} 条规则${tail}`)
+    }
+    return
   }
   quickVisible.value = false
   if (failed.length) {

@@ -116,13 +116,16 @@ t('入账科目可检索已有末级科目，也可快捷新建科目', () => {
 })
 
 t('建科目时科目名预填这一行的关键词', () => {
-  const open = VIEW.slice(VIEW.indexOf('async function openQuickSubject'))
-  assert.match(open.slice(0, 400), /quickSubjectPreset\.value = String\(target\.keyword/,
+  const open = VIEW.slice(
+    VIEW.indexOf('async function openQuickSubject'),
+    VIEW.indexOf('function onQuickSubjectSaved')
+  )
+  assert.match(open, /quickSubjectPreset\.value = String\(target\.keyword/,
     '关键词就是这张票要入账的东西，别再让人抄一遍')
   assert.match(VIEW, /:preset-name="quickSubjectPreset"/, '走只填名称那条路，不当编码/指着已有科目')
   // 科目建好后自动填进这一行的入账科目
   const saved = VIEW.slice(VIEW.indexOf('function onQuickSubjectSaved'))
-  assert.match(saved.slice(0, 300), /quickSubjectRow\.value\.subject_id = created\.id/)
+  assert.match(saved.slice(0, 500), /target\.subject_id = created\.id/)
 })
 
 t('科目落当前会计年度', () => {
@@ -136,7 +139,7 @@ t('同一关键词只建一条规则（同一个供应商的几张票会撞上�
 })
 
 t('规则建好后重算相关批次，兜底标记才会消失', () => {
-  assert.match(VIEW, /invoiceApi\.previewBatch\(store\.bookId, id, local\)/)
+  assert.match(VIEW, /invoiceApi\.previewBatch\(context\.bookId, id, local\)/)
 })
 
 t('科目弹窗：只给 presetName 时预填名称，不接管编码与上级', () => {
