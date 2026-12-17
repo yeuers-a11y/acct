@@ -712,7 +712,8 @@
                         size="small"
                         placeholder="指定方向"
                         class="flow-direction"
-                        :disabled="!store.canWrite"
+                        :loading="directionBusy.has(row.id)"
+                        :disabled="!store.canWrite || directionBusy.has(row.id)"
                         @change="(v) => doSetDirection(row, v)"
                       >
                         <el-option label="收入" value="IN" />
@@ -1340,6 +1341,8 @@ const savingRule = ref(false)
 const deletingRuleId = ref(null)
 const savingProfile = ref(false)
 const deletingProfileId = ref(null)
+/** 正在指定方向的流水行，防止同一行连续选择造成两笔请求乱序覆盖。 */
+const directionBusy = ref(new Set())
 const savingPlan = ref(false)
 const reclassifying = ref(false)
 /** 正在复核的行 id —— 复核中把这一行的两颗按钮置灰。 */
@@ -2232,15 +2235,23 @@ async function doDelete(statement) {
 }
 
 async function doSetDirection(row, direction) {
+  if (directionBusy.value.has(row.id) || !store.canWrite) return false
   const context = currentBankContext()
+  directionBusy.value = new Set(directionBusy.value).add(row.id)
   try {
     await api.setRowDirection(context.bookId, row.id, direction)
-    if (!sameBankContext(context)) return
+    if (!sameBankContext(context)) return false
     await loadRows()
+    return sameBankContext(context)
   } catch (e) {
     if (sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '指定方向失败')
     }
+    return false
+  } finally {
+    const pending = new Set(directionBusy.value)
+    pending.delete(row.id)
+    directionBusy.value = pending
   }
 }
 
