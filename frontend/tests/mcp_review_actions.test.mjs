@@ -727,6 +727,16 @@ await t('确认成功：同浏览器其它标签页收到变更通知（跨标�
   } finally { off(); stub.restore(); review.stop() }
 })
 
+await t('确认保存与结果核实期间，弹窗关闭、取消与密码输入全部冻结', () => {
+  const dialog = (VIEW.match(/<el-dialog(?=\s)[^>]*confirmVisible[^>]*>/) || [''])[0]
+  assert.match(dialog, /:close-on-click-modal="false"/)
+  assert.match(dialog, /:close-on-press-escape="!busy && !verifying"/)
+  assert.match(dialog, /:show-close="!busy && !verifying"/)
+  assert.match(VIEW, /<el-input ref="passwordInputRef"[\s\S]{0,100}:disabled="busy \|\| verifying"/)
+  assert.match(VIEW, /<el-button :disabled="busy \|\| verifying" @click="confirmVisible = false">再想想<\/el-button>/)
+  assert.match(VIEW, /:disabled="!canConfirm \|\| busy \|\| verifying \|\| \(requiresPassword && !password\)"/)
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

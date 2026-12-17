@@ -343,7 +343,10 @@
     </template>
 
     <el-dialog v-model="confirmVisible" :title="confirmDialogTitle" width="440px"
-               :close-on-click-modal="false" @opened="onConfirmOpened" @closed="onConfirmClosed">
+               :close-on-click-modal="false"
+               :close-on-press-escape="!busy && !verifying"
+               :show-close="!busy && !verifying"
+               @opened="onConfirmOpened" @closed="onConfirmClosed">
       <ul class="confirm-list">
         <li>你要确认的改动：{{ confirmSummary }}。</li>
         <li>确认之后：{{ confirmEffect }}，你的账从这一刻才改动。</li>
@@ -355,15 +358,17 @@
       <template v-if="requiresPassword">
         <p class="confirm-password">请输入你的当前密码（只核对这一次，不会保存）</p>
         <el-input ref="passwordInputRef" v-model="password" type="password" show-password
+                  :disabled="busy || verifying"
                   autocomplete="current-password" placeholder="当前密码" @keyup.enter="doConfirm" />
       </template>
       <p v-else class="confirm-password">
         这次不用再输密码 —— 但仍要你本人点「确认保存」才会写进账里。
       </p>
       <template #footer>
-        <el-button :disabled="busy" @click="confirmVisible = false">再想想</el-button>
+        <el-button :disabled="busy || verifying" @click="confirmVisible = false">再想想</el-button>
         <el-button type="primary" :loading="busy"
-                   :disabled="!canConfirm || (requiresPassword && !password)" @click="doConfirm">
+                   :disabled="!canConfirm || busy || verifying || (requiresPassword && !password)"
+                   @click="doConfirm">
           确认保存
         </el-button>
       </template>
