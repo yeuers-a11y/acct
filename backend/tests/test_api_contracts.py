@@ -144,6 +144,31 @@ def test_科目接口的越界年度和编号返回422(client, auth, book):
     assert not failures, "越界科目参数没有在请求层被拒：" + "；".join(failures)
 
 
+def test_期间接口的越界期间编号返回422(client, auth, book):
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/openings", headers=auth,
+            params={"period_id": 2_147_483_648}),
+        lambda: client.get(
+            f"/api/books/{book.id}/periods/2147483648/carry-forward",
+            headers=auth),
+        lambda: client.get(
+            f"/api/books/{book.id}/periods/2147483648/unclose-preview",
+            headers=auth),
+        lambda: client.post(
+            f"/api/books/{book.id}/periods/2147483648/close",
+            headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界期间编号没有在请求层被拒：" + "；".join(failures)
+    ok = client.get(f"/api/books/{book.id}/openings", headers=auth)
+    assert ok.status_code == 200, f"未传期间的期初读取被误拒：{ok.status_code} {ok.text}"
+
+
 def test_超长账套编码规则返回422(client, auth):
     """``book.subject_code_rule varchar(32)``。"""
     r = client.post("/api/books", headers=auth, json={
