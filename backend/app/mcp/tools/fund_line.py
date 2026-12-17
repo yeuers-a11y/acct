@@ -8,6 +8,7 @@ from pydantic import Field
 from sqlalchemy import func, or_, select
 
 from app.bankstatement import fundline
+from app.core.deps import DB_INT_MAX
 from app.mcp.caliber import (
     check_enum,
     clamp_page,
@@ -27,6 +28,7 @@ from app.mcp.schemas import UnifiedFundLineResult
 from app.mcp.tools._detail_common import _money_param
 from app.mcp.tools.base import (
     DateStr,
+    DbId,
     LooseText,
     OptionalBookRef,
     Page,
@@ -211,6 +213,8 @@ def _resolve_fund_target(
 ) -> tuple[str, dict[str, Any]]:
     """解析资金线目标，返回 ``('SHARED_CARD', {'card_id': ...})`` 或 ``('ACCOUNT', {'book': ..., 'subject_id': ..., 'subject_code': ...})``。"""
     if card_id is not None:
+        if not 1 <= int(card_id) <= DB_INT_MAX:
+            raise McpBadRequest("共享卡编号超出数据库整数范围")
         return "SHARED_CARD", {"card_id": int(card_id)}
 
     if source and str(source).strip():
@@ -220,6 +224,8 @@ def _resolve_fund_target(
                 cid = int(raw.removeprefix("shared_card:"))
             except ValueError as exc:
                 raise McpBadRequest("source 无效（期望 shared_card:<数字>）") from exc
+            if not 1 <= cid <= DB_INT_MAX:
+                raise McpBadRequest("共享卡编号超出数据库整数范围")
             return "SHARED_CARD", {"card_id": cid}
         if raw.startswith("account:"):
             try:
@@ -227,6 +233,8 @@ def _resolve_fund_target(
                 bid, sid = int(raw_bid), int(raw_sid)
             except ValueError as exc:
                 raise McpBadRequest("source 无效（期望 account:<book_id>:<subject_id>）") from exc
+            if not 1 <= sid <= DB_INT_MAX:
+                raise McpBadRequest("科目编号超出数据库整数范围")
             book_obj = require_book(tc, bid)
             subj = tc.db.get(Subject, sid)
             s_code = subj.code if (subj is not None and int(subj.book_id) == int(book_obj.id)) else None
@@ -562,7 +570,7 @@ def get_fund_line(
     source: Annotated[Optional[str], Field(description="资金源 id：account:<book_id>:<subject_id> 或 shared_card:<card_id>")] = None,
     book: OptionalBookRef = None,
     subject_code: Annotated[LooseText, Field(description="银行科目编码（与 book 配合免查 source_id，如 '100201'）")] = None,
-    card_id: Annotated[Optional[int], Field(description="共享卡 id（等价 source='shared_card:<id>'）")] = None,
+    card_id: Annotated[Optional[DbId], Field(description="共享卡 id（等价 source='shared_card:<id>'）")] = None,
     side: Annotated[Literal["bank", "book", "both"], Field(
         description="查询侧：bank（银行流水，默认）/ book（账面明细）/ both（双侧并排对照）",
     )] = "bank",

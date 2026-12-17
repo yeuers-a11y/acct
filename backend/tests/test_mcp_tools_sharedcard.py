@@ -1004,3 +1004,40 @@ def test_共享卡账面线默认自动过滤无发生额的完整空期间(shar
 
     auto_res = _call(detail.get_fund_line, ctx=ctx, card_id=1, side="book")
     assert [p["month"] for p in auto_res["book_periods"]] == ["2026-01", "2026-03"]
+
+
+# --------------------------------------------------------------------------- 编号边界
+
+def test_共享卡读取工具拒绝越界编号(核对组素材, ctx):
+    """越界的卡编号或凭证编号都返回结构化入参错误。"""
+    card_id = 核对组素材["card_id"]
+    by_card = _call(sharedcard.get_shared_card_links, ctx=ctx,
+                    card_id=2147483648)
+    by_voucher = _call(sharedcard.get_shared_card_links, ctx=ctx,
+                       card_id=card_id, voucher_id=2147483648)
+    for result in (by_card, by_voucher):
+        assert isinstance(result, CallToolResult) and result.is_error
+        assert error_of(result)["code"] == "bad_request"
+
+
+def test_共享卡管理工具拒绝越界卡编号(写令牌, monkeypatch):
+    """越界卡编号在写入口返回结构化入参错误。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    result = _call(sharedcard.manage_shared_card_links, ctx=写令牌,
+                   card_id=2147483648, action="unlink", group_id=1)
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert error_of(result)["code"] == "bad_request"
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param({"action": "link", "tx_ids": [], "entry_ids": [2147483648]},
+                 id="entry_ids"),
+])
+def test_共享卡管理工具拒绝越界分录编号(
+        核对组素材, 写令牌, monkeypatch, extra):
+    """越界分录编号返回结构化入参错误。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    result = _call(sharedcard.manage_shared_card_links, ctx=写令牌,
+                   card_id=核对组素材["card_id"], **extra)
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert error_of(result)["code"] == "bad_request"

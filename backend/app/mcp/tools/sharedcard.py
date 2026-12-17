@@ -41,6 +41,7 @@ from pydantic import Field
 
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.core.deps import DB_INT_MAX
 from app.core.money import money_str
 from app.mcp.auth import require_write_capability
 from app.mcp.caliber import check_enum, clamp_page, clamp_page_size, money_value, split_keywords_with_overflow
@@ -50,7 +51,7 @@ from app.mcp.schemas import (
     SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
-    LooseText, OptionalBookRef, Page, PageSize, Period, RequiredLooseText,
+    DbId, LooseText, OptionalBookRef, Page, PageSize, Period, RequiredLooseText,
     _apply_statement_timeout, add_readonly_tool, add_write_tool,
     current_tool_context, envelope, mcp_tool, paging_block, resolve_book,
 )
@@ -64,7 +65,7 @@ from app.sharedcard.ctx import Ctx
 
 # --------------------------------------------------------------------------- 参数契约
 
-CardId = Annotated[int, Field(description="共享卡 id，从 get_book_overview(include=['fund_sources']) 获取")]
+CardId = Annotated[DbId, Field(description="共享卡 id，从 get_book_overview(include=['fund_sources']) 获取")]
 TxIdText = RequiredLooseText
 
 
@@ -542,7 +543,7 @@ def get_shared_card_links(
     ctx: Context,
     card_id: CardId,
     tx_id: Annotated[LooseText, Field(description="按银行流水 id（如 tx-2258）筛选")] = None,
-    voucher_id: Annotated[Optional[int], Field(description="按凭证 id 筛选")] = None,
+    voucher_id: Annotated[Optional[DbId], Field(description="按凭证 id 筛选")] = None,
     voucher_no: Annotated[LooseText, Field(description="按凭证号筛选（须同时传 book）")] = None,
     book: OptionalBookRef = None,
     period: Period = None,
@@ -550,6 +551,10 @@ def get_shared_card_links(
     page_size: PageSize = None,
 ) -> SharedCardVoucherLinksResult:
     tc = current_tool_context(ctx)
+    if not 1 <= card_id <= DB_INT_MAX:
+        raise McpBadRequest("共享卡编号超出数据库整数范围")
+    if voucher_id is not None and not 1 <= voucher_id <= DB_INT_MAX:
+        raise McpBadRequest("凭证编号超出数据库整数范围")
     book_id = resolve_book(tc, book).id if book is not None else None
     if voucher_no and book_id is None:
         raise McpBadRequest("按凭证号查必须同时传 book（凭证号在同账套不同期间可重复）。")
@@ -641,7 +646,7 @@ def manage_shared_card_links(
     card_id: CardId,
     action: Annotated[Literal["link", "unlink"], Field(description="操作类型：link（新建/补流水/合并）或 unlink（撤销整组）")],
     tx_ids: Annotated[Optional[list[TxIdText]], Field(description="action=link 时的银行流水 id 列表（账面互抵传 []）")] = None,
-    entry_ids: Annotated[Optional[list[int]], Field(description="action=link 时的账面分录 id 列表")] = None,
+    entry_ids: Annotated[Optional[list[DbId]], Field(description="action=link 时的账面分录 id 列表")] = None,
     note: Annotated[LooseText, Field(description="备注（两侧有差额时必填容缺原因）")] = None,
     group_id: Annotated[Optional[int], Field(description="action=unlink 必填待撤组 id；action=link 容缺补流水时传原组 id")] = None,
     merge_group_ids: Annotated[Optional[list[int]], Field(description="action=link 原子合并多个已有容缺组 id（与 group_id 互斥）")] = None,
@@ -649,6 +654,11 @@ def manage_shared_card_links(
     tc = current_tool_context(ctx)
     _require_writes_enabled()
     act = check_enum(action, ("link", "unlink"), "action")
+    if not 1 <= card_id <= DB_INT_MAX:
+        raise McpBadRequest("共享卡编号超出数据库整数范围")
+    if entry_ids is not None and any(
+            not 1 <= entry_id <= DB_INT_MAX for entry_id in entry_ids):
+        raise McpBadRequest("分录编号超出数据库整数范围")
 
     if act == "unlink":
         if group_id is None:

@@ -165,6 +165,20 @@ def test_get_fund_line无授权是结构化错误(db, book, plain_user):
     assert error_of(result)["code"] == "forbidden"
 
 
+def test_get_fund_line拒绝越界资金源编号(db, book, ctx):
+    """卡、共享卡 source、账户 source 中的科目编号越界都返回入参错误。"""
+    results = [
+        _call(detail.get_fund_line, ctx=ctx, card_id=2147483648),
+        _call(detail.get_fund_line, ctx=ctx,
+              source="shared_card:2147483648"),
+        _call(detail.get_fund_line, ctx=ctx,
+              source=f"account:{book.id}:2147483648"),
+    ]
+    for result in results:
+        assert isinstance(result, CallToolResult) and result.is_error
+        assert error_of(result)["code"] == "bad_request"
+
+
 def test_get_fund_line已注册():
     from app.mcp.server import mcp_server, register_tools
     register_tools(mcp_server)
