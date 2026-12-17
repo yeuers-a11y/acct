@@ -175,8 +175,10 @@ test('批量上传与确认删除固定发起时的账套，中途换账套不�
   assert.match(FOLDER_UPLOAD_SRC, /uploadDeclaration\(bookId, file\)/)
   assert.doesNotMatch(FOLDER_UPLOAD_SRC, /uploadDeclaration\(store\.bookId/)
   assert.match(REMOVE_SRC, /const bookId = store\.bookId/)
+  assert.match(REMOVE_SRC, /const declarationId = row\.id/)
   assert.match(REMOVE_SRC, /if \(store\.bookId !== bookId\) return/)
-  assert.match(REMOVE_SRC, /removeDeclaration\(bookId, row\.id\)/)
+  assert.match(REMOVE_SRC, /removeDeclaration\(bookId, declarationId\)/)
+  assert.doesNotMatch(REMOVE_SRC, /removeDeclaration\(store\.bookId/)
 })
 
 test('科目设置加载期间禁止把上一档草稿保存到新年度', () => {

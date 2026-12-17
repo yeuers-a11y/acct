@@ -176,9 +176,10 @@
           :show-file-list="false"
           accept=".pdf"
           :http-request="doUpload"
-          :disabled="uploading || folderUploading"
+          :disabled="uploading || folderUploading || removingId !== null"
         >
-          <el-button type="primary" :loading="uploading" :disabled="folderUploading">
+          <el-button type="primary" :loading="uploading"
+                      :disabled="folderUploading || removingId !== null">
             <el-icon><Upload /></el-icon>
             上传申报表
           </el-button>
@@ -193,7 +194,8 @@
           class="folder-input"
           @change="onFolderPicked"
         >
-        <el-button :loading="folderUploading" :disabled="uploading" @click="pickFolder">
+        <el-button :loading="folderUploading"
+                   :disabled="uploading || removingId !== null" @click="pickFolder">
           <el-icon><FolderOpened /></el-icon>
           上传文件夹
         </el-button>
@@ -232,6 +234,8 @@
                 link
                 size="small"
                 class="filing-del"
+                :loading="removingId === row.id"
+                :disabled="removingId !== null || uploading || folderUploading"
                 @click="doRemove(row)"
               >删除</el-button>
             </div>
@@ -393,6 +397,7 @@ const exporting = ref(false)
 const folderInput = ref(null)
 const folderUploading = ref(false)
 const folderProgress = ref('')
+const removingId = ref(null)
 // 科目设置抽屉
 const settingsOpen = ref(false)
 const settingsPayload = ref({ year: 0, years: [], items: [] })
@@ -599,12 +604,15 @@ function showWarnings(row) {
 }
 
 async function doUpload({ file }) {
+  if (uploading.value || folderUploading.value || removingId.value !== null) return
+  const bookId = store.bookId
+  if (!bookId) return
   uploading.value = true
   try {
-    await uploadDeclaration(store.bookId, file)
+    await uploadDeclaration(bookId, file)
     // **不弹提示**：上传成没成功，档案列表自己看得见（成功就多一行，
     // 失败就还是原来那些）—— 弹个「已入库」没人看，报错了也没人管。
-    await refresh()
+    if (store.bookId === bookId) await refresh()
   } catch (e) {
     console.error('上传申报表失败', e)
   } finally {
@@ -626,6 +634,7 @@ async function onFolderPicked(event) {
   const input = event.target
   const files = Array.from(input.files || [])
   input.value = '' // 允许连续选同一个文件夹
+  if (uploading.value || folderUploading.value || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId || !pickPdfs(files).length) {
     console.warn('这个文件夹里没有 PDF')
@@ -642,7 +651,7 @@ async function onFolderPicked(event) {
       console.warn(`${failed.length} 份没导入：` +
         failed.map((f) => `${f.name}（${f.error}）`).join('；'))
     }
-    await refresh()
+    if (store.bookId === bookId) await refresh()
   } finally {
     folderUploading.value = false
     folderProgress.value = ''
@@ -650,32 +659,44 @@ async function onFolderPicked(event) {
 }
 
 async function doRemove(row) {
+  if (removingId.value !== null || uploading.value || folderUploading.value) return
   const bookId = store.bookId
   if (!bookId) return
-  const duplicated = declarations.value.some((other) => other.id !== row.id
-    && other.form === row.form && other.year === row.year && other.quarter === row.quarter)
+  const declarationId = row.id
+  removingId.value = declarationId
   try {
-    await ElMessageBox.confirm(
-      `删除「${row.filename}」的存档？已入库的解析结果会一并删掉，可以重新上传。`
-      + (duplicated ? '同一属期同一表型还有另一份，比对只用最近入库的一份。' : ''),
-      '删除申报表', { type: 'warning' })
-  } catch { return }
-  if (store.bookId !== bookId) return
-  try {
-    await removeDeclaration(bookId, row.id)
-    await refresh()
-  } catch (e) {
-    ElMessage.error(errorText(e, '删除失败'))
+    const duplicated = declarations.value.some((other) => other.id !== row.id
+      && other.form === row.form && other.year === row.year && other.quarter === row.quarter)
+    try {
+      await ElMessageBox.confirm(
+        `删除「${row.filename}」的存档？已入库的解析结果会一并删掉，可以重新上传。`
+        + (duplicated ? '同一属期同一表型还有另一份，比对只用最近入库的一份。' : ''),
+        '删除申报表', { type: 'warning' })
+    } catch { return }
+    if (store.bookId !== bookId) return
+    try {
+      await removeDeclaration(bookId, declarationId)
+      if (store.bookId === bookId) await refresh()
+    } catch (e) {
+      const detail = errorText(e, '删除失败')
+      ElMessage.error(store.bookId === bookId ? detail : `原账套：${detail}`)
+    }
+  } finally {
+    if (removingId.value === declarationId) removingId.value = null
   }
 }
 
 async function doExport() {
+  if (exporting.value || !store.bookId) return
+  const bookId = store.bookId
+  const diffOnly = onlyDiff.value
+  const bookName = result.value.book_name || '账套'
   exporting.value = true
   try {
     // 导出跟随当前视图：只看需核对时导差额 + 缺数，看全部时导全部。
     await downloadFile('/taxdecl/export', {
-      book_id: store.bookId, only_diff: onlyDiff.value,
-    }, `${onlyDiff.value ? '税务申报需核对' : '税务申报比对'}_${result.value.book_name || '账套'}.xlsx`)
+      book_id: bookId, only_diff: diffOnly,
+    }, `${diffOnly ? '税务申报需核对' : '税务申报比对'}_${bookName}.xlsx`)
   } finally {
     exporting.value = false
   }
