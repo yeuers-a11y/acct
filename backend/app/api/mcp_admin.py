@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.api.schemas import DbId
 from app.api.system import USERNAME_PATTERN, USERNAME_SHAPE_NOTE
 from app.core.config import settings
 from app.core.db import get_db
@@ -343,7 +344,7 @@ def issue_query_key(payload: QueryKeyIn,
 
 
 @router.delete("")
-def revoke_user_tokens(user_id: int, db: Session = Depends(get_db),
+def revoke_user_tokens(user_id: DbId, db: Session = Depends(get_db),
                        user: SysUser = Depends(get_current_user)):
     """**批量吊销**某个用户的全部令牌。
 
@@ -362,7 +363,7 @@ def revoke_user_tokens(user_id: int, db: Session = Depends(get_db),
 
 
 @router.delete("/{token_id}")
-def revoke_token(token_id: int, db: Session = Depends(get_db),
+def revoke_token(token_id: DbId, db: Session = Depends(get_db),
                  user: SysUser = Depends(get_current_user)):
     """**立即吊销**：下一次调用就失效。
 
@@ -381,7 +382,7 @@ def revoke_token(token_id: int, db: Session = Depends(get_db),
 
 
 @router.post("/{token_id}/rotate")
-def rotate_token(token_id: int, db: Session = Depends(get_db),
+def rotate_token(token_id: DbId, db: Session = Depends(get_db),
                  user: SysUser = Depends(get_current_user),
                  _mfa: SysUser = Depends(require_recent_admin_mfa)):
     """轮换：签发新令牌，旧的进入**宽限期**。**高危动作**。

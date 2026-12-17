@@ -614,3 +614,22 @@ def test_只读账号看不到别人的密钥(client, plain_user, plain_auth, ad
                          headers=plain_auth).status_code == 404
     db.expire_all()
     assert db.get(McpToken, token_id) is not None, "只读账号把别人的密钥删了"
+
+
+def test_MCP令牌管理入口的越界编号返回422(client, auth):
+    requests = (
+        lambda: client.delete("/api/mcp-tokens/2147483648", headers=auth),
+        lambda: client.delete(
+            "/api/system/mcp-tokens/2147483648", headers=auth),
+        lambda: client.post(
+            "/api/system/mcp-tokens/2147483648/rotate", headers=auth),
+        lambda: client.delete(
+            "/api/system/mcp-tokens",
+            headers=auth, params={"user_id": 2_147_483_648}),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界 MCP 令牌编号没有在请求层被拒：" + "；".join(failures)

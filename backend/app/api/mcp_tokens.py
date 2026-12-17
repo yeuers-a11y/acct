@@ -123,6 +123,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.api.schemas import DbId
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.deps import (get_current_user, raise_gate_failure,
@@ -279,7 +280,7 @@ def create_my_token(payload: CreateIn, db: Session = Depends(get_db),
 
 
 @router.delete("/{token_id}")
-def delete_my_token(token_id: int, db: Session = Depends(get_db),
+def delete_my_token(token_id: DbId, db: Session = Depends(get_db),
                     user: SysUser = Depends(get_current_user)):
     """**删掉**本人名下的一枚密钥：那一行从此不存在。
 
