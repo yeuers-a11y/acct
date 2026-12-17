@@ -171,10 +171,8 @@ def _date(value: Any) -> Any:
     """开票日期：能解析成日期就写成日期格（Excel 里能排序），不能就当文本。"""
     if not value:
         return None
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return _text(value)
+    parsed = service._date(value)
+    return parsed if parsed is not None else _text(value)
 
 
 def _sheet_row(row: dict[str, Any]) -> list[Any]:

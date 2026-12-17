@@ -70,6 +70,29 @@ def test_默认入账时间是开票日期(db, book, subjects, admin_user):
     assert vouchers[0].voucher_date.isoformat() == "2026-10-01"
 
 
+def test_开票日期带尾缀不能截成有效日期(db, book, subjects):
+    _config(db, book, subjects)
+    batch = _batch_with(db, book, 1)
+    record = batch.invoices[0]
+    record.payload = {
+        **record.payload,
+        "meta": {**record.payload["meta"], "issue_date": "2026-10-01junk"},
+    }
+    db.flush()
+
+    preview = service.preview_batch(db, batch)
+    row = preview["invoices"][0]
+    assert row["status"] == "REJECTED", row
+    assert any("开票日期" in error for error in row["errors"]), row["errors"]
+
+
+def test_发票导出不把带尾缀日期写成日期格():
+    from app.invoice.export import _date
+
+    assert _date("2026-10-01junk") == "2026-10-01junk"
+    assert _date("2026-10-01").isoformat() == "2026-10-01"
+
+
 def test_改入账时间后凭证记在那一天(db, book, subjects, admin_user):
     _config(db, book, subjects)
     batch = _batch_with(db, book, 1)

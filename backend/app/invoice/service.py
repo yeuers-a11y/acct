@@ -129,8 +129,10 @@ def _date(value: Any) -> date | None:
     text = _text(value)
     if not text:
         return None
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        return None
     try:
-        return date.fromisoformat(text[:10])
+        return date.fromisoformat(text)
     except ValueError:
         return None
 
