@@ -171,6 +171,7 @@ import { afterLoginPath } from '@/utils/reviewRedirect'
 
 const store = useSessionStore()
 const router = useRouter()
+let alive = true
 
 /**
  * 「等邮件」这一屏要人做的那两件事，**按顺序**。
@@ -194,7 +195,10 @@ const gate = computed(() => registrationView(registrationEnabled.value, tab.valu
 
 // 管理员把开关关掉时，正停在「注册」页的人要立刻被拉回登录页，
 // 否则他会看到一张没有页签栏的空白注册表单。
-watch(() => gate.value.tab, (t) => { if (t !== tab.value) tab.value = t })
+watch(() => gate.value.tab, (t) => {
+  if (!alive) return
+  if (t !== tab.value) tab.value = t
+})
 
 // 开发构建才有的便利（预填演示账号 + 显示提示）。
 // 生产构建里 isDev 恒为 false，于是：用户名不预填、口令不预填、提示不渲染。
@@ -246,16 +250,24 @@ let ticker = null
 const mfaLeft = computed(() => store.mfaExpiresIn(now.value))
 const resendWait = computed(() => store.mfaResendWait(now.value))
 
-onMounted(() => { ticker = setInterval(() => { now.value = Date.now() }, 1000) })
-onUnmounted(() => { if (ticker) clearInterval(ticker) })
+onMounted(() => {
+  ticker = setInterval(() => {
+    if (!alive) return
+    now.value = Date.now()
+  }, 1000)
+})
+onUnmounted(() => {
+  alive = false
+  if (ticker) clearInterval(ticker)
+})
 
 async function submitLogin() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   if (!username.value || !password.value) return ElMessage.warning('请填写账号和密码')
   busy.value = true
   try {
     const r = await store.login(username.value, password.value)
-    if (r?.stale) return
+    if (!alive || r?.stale) return
     if (r && r.mfa_required) {
       // 二次验证：**没有令牌**（服务端压根没发），切到「等邮件」那一屏。
       // 口令从内存里清掉 —— 它已经在服务端校验过了，留着没用。
@@ -265,19 +277,19 @@ async function submitLogin() {
     // 审核深链接：登录成功后回到那张提案；没有回跳目标照旧去账套列表。
     router.push(afterLoginPath())
   } catch (e) {
-    ElMessage.error(err(e, '登录失败'))
+    if (alive) ElMessage.error(err(e, '登录失败'))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 /** 点「我已验证」：问一次服务端。**没验证成功不算错误** —— 那只是「还没点链接」。 */
 async function submitPoll() {
-  if (polling.value || resending.value) return
+  if (!alive || polling.value || resending.value) return
   polling.value = true
   try {
     const r = await store.pollMfa()
-    if (r?.stale) return
+    if (!alive || r?.stale) return
     if (r.status === 'VERIFIED') {
       ElMessage.success('二次验证已完成')
       // 二次验证通过同样要回到审核深链接（如果是从那儿来的）。
@@ -286,35 +298,36 @@ async function submitPoll() {
       ElMessage.info('还没验证成功，请先点开邮件里的链接')
     }
   } catch (e) {
-    ElMessage.error(err(e, '读取验证状态失败'))
+    if (alive) ElMessage.error(err(e, '读取验证状态失败'))
   } finally {
-    polling.value = false
+    if (alive) polling.value = false
   }
 }
 
 async function submitResend() {
-  if (resending.value || polling.value) return
+  if (!alive || resending.value || polling.value) return
   resending.value = true
   try {
     const r = await store.resendMfa()
-    if (r?.reason === 'stale') return
+    if (!alive || r?.reason === 'stale') return
     if (r.ok) ElMessage.success('验证邮件已重新发送')
     else if (r.reason === 'too_soon') ElMessage.warning(`请 ${r.wait} 秒后再试`)
   } catch (e) {
-    ElMessage.error(err(e, '重新发送失败'))
+    if (alive) ElMessage.error(err(e, '重新发送失败'))
   } finally {
-    resending.value = false
+    if (alive) resending.value = false
   }
 }
 
 /** 退出等待，回到登录表单。**不清令牌** —— 此刻本来就没有令牌。 */
 function backToLogin() {
+  if (!alive) return
   store.cancelMfa()
   password.value = ''
 }
 
 async function submitRegister() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   // 前端先拦一道：当场提示比等一次往返舒服
   const phone = reg.username.trim()
   if (!PHONE_RE.test(phone))
@@ -332,6 +345,7 @@ async function submitRegister() {
       username: phone,
       password: reg.password
     })
+    if (!alive) return
     ElMessage.success(
       '注册请求已提交，请登录；登录后联系管理员分配账套。' +
       '若您此前已用该号码注册过，请直接用原密码登录。')
@@ -347,19 +361,20 @@ async function submitRegister() {
     Object.assign(reg, { username: '', password: '', confirm: '' })
     tab.value = 'login'
   } catch (e) {
-    ElMessage.error(err(e, '注册失败'))
+    if (alive) ElMessage.error(err(e, '注册失败'))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 onMounted(async () => {
   try {
     const cfg = await authApi.publicConfig()
+    if (!alive) return
     registrationEnabled.value = !!cfg?.registration_enabled
   } catch {
     // 保持 false。登录不受影响 —— 注册入口少一个，总比在没确认过状态时
     // 把一个匿名入口亮出来要好。
-    registrationEnabled.value = false
+    if (alive) registrationEnabled.value = false
   }
 })
 </script>

@@ -48,23 +48,23 @@ function test(name, fn) {
 }
 
 test('登录与注册在途再次触发不重复提交，按钮同步禁用', () => {
-  assert.match(submitLogin, /\{\s*if \(busy\.value\) return\b/)
-  assert.match(submitRegister, /\{\s*if \(busy\.value\) return\b/)
+  assert.match(submitLogin, /\{\s*if \(!alive \|\| busy\.value\) return\b/)
+  assert.match(submitRegister, /\{\s*if \(!alive \|\| busy\.value\) return\b/)
   assert.match(LOGIN, /class="submit-btn"\s+:loading="busy" :disabled="busy" @click="submitLogin"/)
   assert.match(LOGIN, /class="submit-btn"\s+:loading="busy" :disabled="busy" @click="submitRegister"/)
 })
 
 test('等待邮件时验证与重发互斥，按钮同步禁用', () => {
-  assert.match(submitPoll, /\{\s*if \(polling\.value \|\| resending\.value\) return\b/)
-  assert.match(submitResend, /\{\s*if \(resending\.value \|\| polling\.value\) return\b/)
+  assert.match(submitPoll, /\{\s*if \(!alive \|\| polling\.value \|\| resending\.value\) return\b/)
+  assert.match(submitResend, /\{\s*if \(!alive \|\| resending\.value \|\| polling\.value\) return\b/)
   assert.match(LOGIN, /:loading="polling" :disabled="polling \|\| resending" @click="submitPoll"/)
   assert.match(LOGIN, /:disabled="resendWait > 0 \|\| polling \|\| resending"/)
 })
 
 test('作废的登录/轮询/重发回包不再跳转、提示成功或报错', () => {
-  assert.match(submitLogin, /const r = await store\.login\([^)]*\)\s+if \(r\?\.stale\) return/)
-  assert.match(submitPoll, /const r = await store\.pollMfa\(\)\s+if \(r\?\.stale\) return/)
-  assert.match(submitResend, /const r = await store\.resendMfa\(\)\s+if \(r\?\.reason === 'stale'\) return/)
+  assert.match(submitLogin, /const r = await store\.login\([^)]*\)\s+if \(!alive \|\| r\?\.stale\) return/)
+  assert.match(submitPoll, /const r = await store\.pollMfa\(\)\s+if \(!alive \|\| r\?\.stale\) return/)
+  assert.match(submitResend, /const r = await store\.resendMfa\(\)\s+if \(!alive \|\| r\?\.reason === 'stale'\) return/)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  login_action_context: ${pass} passed, ${fail} failed`)
