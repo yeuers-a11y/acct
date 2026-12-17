@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -67,7 +68,7 @@ def lock_left_seconds(user: Any) -> int:
     locked_until = getattr(user, "locked_until", None)
     if locked_until is None:
         return 0
-    return max(0, int((locked_until - utcnow()).total_seconds()))
+    return max(0, math.ceil((locked_until - utcnow()).total_seconds()))
 
 
 def is_locked(user: Any) -> bool:
