@@ -97,7 +97,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/system'
 import { useSessionStore } from '@/stores/session'
@@ -119,17 +119,23 @@ const config = ref({
   channel_error: '',
 })
 
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
+
 async function load() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   loading.value = true
   try {
     const data = await api.getMfaConfig()
+    if (!alive) return false
     config.value = { ...config.value, ...data }
     enabled.value = !!data.enabled
     return true
   } catch (e) {
-    ElMessage.error(errorText(e, '加载二次验证配置失败'))
+    if (alive) ElMessage.error(errorText(e, '加载二次验证配置失败'))
     return false
   } finally {
     loading.value = false
@@ -138,18 +144,21 @@ async function load() {
 }
 
 async function persistEnabled(nextEnabled, successText) {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   saving.value = true
   try {
     const data = await api.setMfaConfig({ enabled: !!nextEnabled })
+    if (!alive) return false
     config.value = { ...config.value, ...data }
     enabled.value = !!data.enabled
     ElMessage.success(successText)
     return true
   } catch (e) {
-    enabled.value = !!config.value.enabled
-    ElMessage.error(errorText(e, '保存失败'))
+    if (alive) {
+      enabled.value = !!config.value.enabled
+      ElMessage.error(errorText(e, '保存失败'))
+    }
     return false
   } finally {
     saving.value = false
@@ -158,6 +167,7 @@ async function persistEnabled(nextEnabled, successText) {
 }
 
 async function toggle(value) {
+  if (!alive) return false
   if (actionBusy.value) {
     enabled.value = !!config.value.enabled
     return false
@@ -166,6 +176,7 @@ async function toggle(value) {
 }
 
 async function save() {
+  if (!alive) return false
   return persistEnabled(enabled.value, '已保存')
 }
 

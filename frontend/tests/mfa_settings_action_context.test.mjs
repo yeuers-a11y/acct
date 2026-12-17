@@ -3,6 +3,7 @@
  *
  * 刷新、开关与保存作用于同一份配置，入口必须同步互斥；读取失败不能清空
  * 已确认配置，写入失败要回滚开关并释放状态，所有拒绝都必须由函数内部收口。
+ * 离页后晚到的读取、保存成功与失败回包都不能再改旧页或弹提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -75,8 +76,12 @@ function makeHarness(handlers = {}) {
   }
   const functions = new Function('deps', `
     const { actionBusy, loading, saving, enabled, config, ElMessage, api, errorText } = deps
+    let alive = true
     ${['load', 'persistEnabled', 'toggle', 'save'].map(grabFn).join('\n')}
-    return { load, persistEnabled, toggle, save }
+    return {
+      load, persistEnabled, toggle, save,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -176,6 +181,79 @@ await test('保存期间不能刷新；保存失败回滚到服务端确认值�
   assert.equal(page.saving.value, false)
   assert.equal(page.actionBusy.value, false)
   assert.equal(page.calls.errors.includes('保存失败'), true)
+})
+
+console.log('== 离页后的读取与保存 ==')
+
+await test('配置读取成功或失败在离页后都不回填、不提示', async () => {
+  const success = deferred()
+  const page = makeHarness({ load: () => success.promise })
+  const running = page.functions.load()
+  page.functions.unmount()
+  success.resolve({ ...page.config.value, enabled: true, recipient_count: 9 })
+  await running
+
+  assert.equal(page.config.value.enabled, false)
+  assert.equal(page.config.value.recipient_count, 1)
+  assert.equal(page.enabled.value, false)
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.loading.value, false)
+
+  const failure = deferred()
+  const failing = makeHarness({ load: () => failure.promise })
+  const failingRun = failing.functions.load()
+  failing.functions.unmount()
+  failure.reject(new Error('加载失败'))
+  await failingRun
+
+  assert.equal(failing.config.value.smtp_ready, true)
+  assert.deepEqual(failing.calls.successes, [])
+  assert.deepEqual(failing.calls.errors, [])
+  assert.equal(failing.loading.value, false)
+})
+
+await test('开关保存成功在途离页，不改旧配置也不弹成功提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ save: () => reply.promise })
+  page.enabled.value = true
+  const running = page.functions.toggle(true)
+  assert.deepEqual(page.calls.saves, [{ enabled: true }])
+
+  page.functions.unmount()
+  reply.resolve({ ...page.config.value, enabled: true, active: true })
+  await running
+
+  assert.equal(page.config.value.enabled, false)
+  assert.equal(page.config.value.active, false)
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.saving.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('保存失败在离页后不回滚旧开关也不弹错误提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ save: () => reply.promise })
+  page.config.value.enabled = true
+  page.config.value.active = true
+  page.enabled.value = false
+  const running = page.functions.save()
+
+  page.functions.unmount()
+  reply.reject(new Error('需要重新验证'))
+  await running
+
+  assert.equal(page.enabled.value, false)
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.saving.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('二次验证设置页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('刷新、开关与保存按钮在统一入口锁下禁用并显示各自加载态', () => {
