@@ -158,11 +158,14 @@ function backTop() {
 
 // 滚动高亮当前章节：目录一长，读者需要知道自己在哪。
 let observer = null
+let alive = true
 onMounted(async () => {
   await nextTick()
+  if (!alive) return
   const root = document.querySelector('.content')
   observer = new IntersectionObserver(
     (entries) => {
+      if (!alive) return
       const visible = entries.filter((e) => e.isIntersecting)
       if (visible.length) activeId.value = visible[0].target.id
     },
@@ -173,7 +176,11 @@ onMounted(async () => {
     if (el) observer.observe(el)
   })
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  alive = false
+  observer?.disconnect()
+  observer = null
+})
 </script>
 
 <style scoped>
