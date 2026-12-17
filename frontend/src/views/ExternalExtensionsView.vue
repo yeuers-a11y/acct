@@ -40,7 +40,9 @@
       <el-empty v-else-if="!loadError" description="还没有 MCP 密钥" :image-size="64" />
     </div>
 
-    <el-dialog v-model="createVisible" title="生成 MCP 密钥" width="460px">
+    <el-dialog v-model="createVisible" title="生成 MCP 密钥" width="460px"
+               :close-on-click-modal="!creating" :close-on-press-escape="!creating"
+               :show-close="!creating">
       <el-form :model="mcpForm" label-width="88px">
         <el-form-item label="用途">
           <el-input

@@ -231,5 +231,13 @@ await test('生成与删除入口在操作期间禁用', () => {
   assert.match(PAGE, /:disabled="creating"[\s\S]{0,80}@click="createToken"/)
 })
 
+await test('生成密钥提交期间冻结遮罩、Esc、右上角与取消入口', () => {
+  const dialog = (PAGE.match(/<el-dialog(?=\s)[^>]*createVisible[^>]*>/) || [''])[0]
+  assert.match(dialog, /:close-on-click-modal="!creating"/)
+  assert.match(dialog, /:close-on-press-escape="!creating"/)
+  assert.match(dialog, /:show-close="!creating"/)
+  assert.match(PAGE, /<el-button :disabled="creating" @click="createVisible = false">取消<\/el-button>/)
+})
+
 console.log(`\n${pass} 通过，${fail} 失败`)
 if (fail) process.exit(1)
