@@ -1016,7 +1016,9 @@
     </el-dialog>
 
     <!-- ======================================================== 对方科目 -->
-    <el-dialog v-model="planDialog.open" title="对方科目" width="640px">
+    <el-dialog v-model="planDialog.open" title="对方科目" width="640px"
+               :close-on-click-modal="!savingPlan" :close-on-press-escape="!savingPlan"
+               :show-close="!savingPlan">
       <div class="muted small">
         一笔流水可能对应好几个科目（房租 + 押金、货款 + 运费）。
         各个科目的金额加起来要等于流水金额
@@ -1031,6 +1033,7 @@
           <el-select
             v-model="item.subject_id"
             filterable clearable :persistent="false"
+            :disabled="savingPlan"
             placeholder="选科目"
             class="flow-plan-select"
             @change="onPlanSubjectChange(item)"
@@ -1044,13 +1047,15 @@
           </el-select>
           <el-input-number
             v-model="item.amount"
+            :disabled="savingPlan"
             :min="0"
             :step="100"
             :precision="2"
             :controls="false"
             class="flow-plan-amount"
           />
-          <el-button link type="danger" @click="removePlanItem(index)">删</el-button>
+          <el-button link type="danger" :disabled="savingPlan"
+                     @click="removePlanItem(index)">删</el-button>
         </div>
         <!-- **摘要跟着这个科目走** —— 不是整张凭证一句。
              一笔拆成「业务招待费 + 房屋租赁费」时，这两个科目该写的话
@@ -1059,6 +1064,7 @@
           <span class="flow-extra-label">凭证摘要</span>
           <el-input
             v-model="item.summary"
+            :disabled="savingPlan"
             placeholder="留空 = 按规则/模板自动生成"
             clearable
             @input="item.summaryTouched = true"
@@ -1074,16 +1080,17 @@
           </el-tag>
         </div>
       </div>
-      <el-button link type="primary" @click="addPlanItem">+ 再加一个科目</el-button>
+      <el-button link type="primary" :disabled="savingPlan"
+                 @click="addPlanItem">+ 再加一个科目</el-button>
       <div class="flow-plan-total" :class="planTotalOk ? 'is-ok' : 'is-bad'">
         合计 {{ planTotalText }} / 流水金额 {{ money(planDialog.row?.amount) }}
         <span v-if="!planTotalOk"> —— 差 {{ planTotalDiffText }}</span>
       </div>
       <template #footer>
-        <el-button @click="planDialog.open = false">取消</el-button>
+        <el-button :disabled="savingPlan" @click="planDialog.open = false">取消</el-button>
         <el-button
           type="primary"
-          :disabled="!planTotalOk"
+          :disabled="!planTotalOk || savingPlan"
           :loading="savingPlan"
           @click="savePlan"
         >
@@ -1093,7 +1100,9 @@
     </el-dialog>
 
     <!-- ======================================================== 改科目 -->
-    <el-dialog v-model="reclassifyDialog.open" title="账上已有同一笔分录" width="640px">
+    <el-dialog v-model="reclassifyDialog.open" title="账上已有同一笔分录" width="640px"
+               :close-on-click-modal="!reclassifying"
+               :close-on-press-escape="!reclassifying" :show-close="!reclassifying">
       <div class="muted small">
         账上已经有一笔记在别的账户上的分录，可能就是这一笔钱。
         确认后把它的**账户那一侧**改成这个账户（{{ accountLabel }}），
@@ -1119,7 +1128,7 @@
         <el-button
           type="primary"
           size="small"
-          :disabled="!item.changeable || !store.canWrite"
+          :disabled="!item.changeable || !store.canWrite || reclassifying"
           :loading="reclassifying"
           @click="doReclassify(item)"
         >

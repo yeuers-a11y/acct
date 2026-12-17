@@ -339,6 +339,23 @@ await test('改挂响应晚回时不关闭后来打开的新弹窗', async () =>
   assert.equal(harness.reclassifying.value, false)
 })
 
+await test('对方科目保存与改挂请求期间冻结弹窗关闭和重复入口', () => {
+  const plan = (SRC.match(/<el-dialog(?=\s)[^>]*planDialog\.open[^>]*>/) || [''])[0]
+  assert.match(plan, /:close-on-click-modal="!savingPlan"/)
+  assert.match(plan, /:close-on-press-escape="!savingPlan"/)
+  assert.match(plan, /:show-close="!savingPlan"/)
+  assert.match(SRC, /<el-button :disabled="savingPlan" @click="planDialog\.open = false">取消<\/el-button>/)
+  assert.match(SRC, /:disabled="!planTotalOk \|\| savingPlan"/)
+  assert.match(SRC, /:disabled="savingPlan"[\s\S]{0,100}@click="removePlanItem\(index\)"/)
+  assert.match(SRC, /<el-button link type="primary" :disabled="savingPlan"[\s\S]{0,100}@click="addPlanItem"/)
+
+  const reclassify = (SRC.match(/<el-dialog(?=\s)[^>]*reclassifyDialog\.open[^>]*>/) || [''])[0]
+  assert.match(reclassify, /:close-on-click-modal="!reclassifying"/)
+  assert.match(reclassify, /:close-on-press-escape="!reclassifying"/)
+  assert.match(reclassify, /:show-close="!reclassifying"/)
+  assert.match(SRC, /:disabled="!item\.changeable \|\| !store\.canWrite \|\| reclassifying"/)
+})
+
 console.log('\n== 重新解析与流水加载 ==')
 
 await test('重新解析确认期间切账套，不发请求', async () => {

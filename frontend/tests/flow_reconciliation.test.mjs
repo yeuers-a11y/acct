@@ -520,7 +520,7 @@ t('页面上能增删多个对方科目', () => {
   assert.match(VIEW, /removePlanItem/)
   assert.match(VIEW, /addPlanItem/)
   // 合计与流水金额不一致时不让保存
-  assert.match(VIEW, /:disabled="!planTotalOk"/)
+  assert.match(VIEW, /:disabled="!planTotalOk \|\| savingPlan"/)
 })
 
 console.log('== 改科目：账上已有同一笔分录 ==')
