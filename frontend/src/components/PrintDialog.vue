@@ -2,12 +2,13 @@
   <el-dialog
     v-model="visible" :title="title" width="min(1120px, 92vw)" top="5vh"
     :close-on-click-modal="false" destroy-on-close append-to-body
+    :close-on-press-escape="!printing" :show-close="!printing"
     class="print-dialog"
   >
     <div class="body">
       <!-- 左：这次打印怎么打。右：打出来长什么样。 -->
       <div class="side">
-        <el-form label-position="top" size="default">
+        <el-form label-position="top" size="default" :disabled="printing">
           <el-form-item label="打印模板">
             <el-select v-model="templateId" style="width: 100%" placeholder="使用默认模板"
                        @change="onTemplateChange">
@@ -127,8 +128,8 @@
         <el-tag v-if="loading" size="small" type="info" effect="plain">生成预览中…</el-tag>
         <el-tag v-else-if="printing" size="small" type="info" effect="plain">正在准备打印…</el-tag>
       </span>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="printing" :disabled="loading || !!error || !html" @click="doPrint">
+      <el-button :disabled="printing" @click="visible = false">取消</el-button>
+      <el-button type="primary" :loading="printing" :disabled="printing || loading || !!error || !html" @click="doPrint">
         <el-icon><Printer /></el-icon>&nbsp;打印
       </el-button>
     </template>
@@ -458,7 +459,7 @@ async function refreshPreview() {
 }
 
 async function doPrint() {
-  if (loading.value || error.value || !html.value) return
+  if (printing.value || loading.value || error.value || !html.value) return
   printing.value = true
   try {
     // 直接打印已确认的预览，避免同一批原票再次下载、解码。
