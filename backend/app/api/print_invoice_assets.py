@@ -46,6 +46,8 @@ log = logging.getLogger("cwq.print.invoice_assets")
 
 router = APIRouter(prefix="/api/print", tags=["打印资源"])
 
+_DB_ID_MAX = 2_147_483_647
+
 #: 批次主键 → 原件相对路径。**一次打印会上百个图片请求同时打进来**
 #: （2026-11-22 实测星悦荟一个月 162 个），每个都查一次库就把每进程
 #: 7 条连接池占满 —— 生产上真的撞出过「remaining connection slots are
@@ -150,6 +152,8 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     page_index = int(matched.group(1))
     digest = matched.group(2)
 
+    if batch_id < 1 or batch_id > _DB_ID_MAX:
+        return _not_found()
     file_path = _batch_file_path(db, batch_id)
     # **渲染之前就把连接还回去**（2026-11-12）。
     #

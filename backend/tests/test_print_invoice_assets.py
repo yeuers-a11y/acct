@@ -142,6 +142,13 @@ def test_批次不存在或页码越界都404且不可缓存(client, db, book, s
     assert out_of_range.headers["cache-control"] == "no-store"
 
 
+def test_批次编号越界仍404且不可缓存(client):
+    r = client.get(
+        "/api/print/invoices/2147483648/0.0123456789abcdef.webp")
+    assert r.status_code == 404, f"返回 {r.status_code}：{r.text}"
+    assert r.headers["cache-control"] == "no-store"
+
+
 def test_文件名形状不对就404(client, db, book, store):
     """**白名单而不是「过滤非法字符」**：形状不对的根本进不来。"""
     batch = _batch(db, book, store)
