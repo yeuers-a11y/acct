@@ -7,24 +7,25 @@
         <span class="toolbar-context">{{ store.currentBook?.name }} · {{ data.period || '未选择期间' }}</span>
       </div>
       <div class="report-toolbar-actions">
-        <el-select v-model="templateId" class="template-select" @change="onTemplateChange">
+        <el-select v-model="templateId" class="template-select" :disabled="reportWriteBusy"
+                   @change="onTemplateChange">
           <el-option v-for="t in allTemplates" :key="t.id" :label="t.name" :value="t.id" />
         </el-select>
         <el-button class="toolbar-button" :type="designMode ? 'primary' : 'default'" @click="toggleDesignMode">
           <el-icon><Tools /></el-icon>{{ designMode ? '退出设计' : '设计报表' }}
         </el-button>
-        <el-button class="toolbar-button" :disabled="!store.canWrite" @click="renameTemplate">
+        <el-button class="toolbar-button" :disabled="!store.canWrite || reportWriteBusy" @click="renameTemplate">
           <el-icon><EditPen /></el-icon>重命名
         </el-button>
         <el-button class="toolbar-button" type="danger" plain
-                   :disabled="!store.canWrite || template?.is_builtin"
+                   :disabled="!store.canWrite || reportWriteBusy || template?.is_builtin"
                    :title="template?.is_builtin ? '内置报表不能删除' : '删除报表'"
                    @click="deleteCurrentTemplate">
           <el-icon><Delete /></el-icon>删除
         </el-button>
         <el-button
           v-if="designMode" type="success" class="toolbar-button save-button"
-          :loading="savingCells" :disabled="!dirtyCount || savingCells" @click="saveAll"
+          :loading="savingCells" :disabled="!dirtyCount || reportWriteBusy" @click="saveAll"
         >
           <el-icon><CircleCheckFilled /></el-icon>保存<template v-if="dirtyCount"> {{ dirtyCount }}</template>
         </el-button>
@@ -140,8 +141,8 @@
                    去改模板。它们是设计工具，不是报表的一部分，所以要看它们
                    就得先开设计模式。 -->
               <div v-if="designMode" class="head-edit no-print">
-                <el-button link size="small" :disabled="structureBusy" :title="`在 ${c.letter} 列左侧插入`" @click="insertCol(c.col_no)">⊕</el-button>
-                <el-button link size="small" :disabled="structureBusy" :title="`删除 ${c.letter} 列`" @click="removeCol(c)">✕</el-button>
+                <el-button link size="small" :disabled="reportWriteBusy" :title="`在 ${c.letter} 列左侧插入`" @click="insertCol(c.col_no)">⊕</el-button>
+                <el-button link size="small" :disabled="reportWriteBusy" :title="`删除 ${c.letter} 列`" @click="removeCol(c)">✕</el-button>
               </div>
               <!-- 必须是 v-model，不能退成 :model-value。el-input 每次 input
                    之后都会用 props.modelValue 回填输入框（Element Plus
@@ -150,6 +151,7 @@
                    字」。而 v-model 会先把新值写回 c.label，所以 renameCol 那边
                    不能再拿入参跟 c.label 比相等。 -->
               <el-input v-if="designMode" v-model="c.label" size="small" class="col-label"
+                        :disabled="reportWriteBusy"
                         @change="renameCol(c, $event)" />
               <template v-else>{{ c.label }}</template>
               <!-- 口径说明不再挂角标（用户批注：表头上不要「不含结转」这个标签）。
@@ -164,6 +166,7 @@
               <div v-if="designMode" class="addr no-print">{{ c.letter }}</div>
               <div v-if="designMode" class="col-meta no-print">
                 <el-select v-if="designMode" :model-value="c.kind" size="small" :title="colKindHint(c)"
+                           :disabled="reportWriteBusy"
                            @change="changeColKind(c, $event)">
                   <el-option v-for="o in colKindOptions(c)" :key="o.k" :label="o.v" :value="o.k"
                              :disabled="o.disabled" />
@@ -171,7 +174,7 @@
               </div>
             </th>
             <th class="c-gutter no-print" v-if="designMode">
-              <el-button link size="small" title="在末尾加一行" :disabled="structureBusy" @click="insertRow(lastRowNo + 1)">＋行</el-button>
+              <el-button link size="small" title="在末尾加一行" :disabled="reportWriteBusy" @click="insertRow(lastRowNo + 1)">＋行</el-button>
             </th>
           </tr>
         </thead>
@@ -181,15 +184,15 @@
             <td v-if="designMode" class="c-gutter no-print">
               <div class="gutter">
                 <span class="addr">{{ row.row_no }}</span>
-                <el-button link size="small" title="在上面插入一行" :disabled="structureBusy" @click="insertRow(row.row_no)">⊕</el-button>
-                <el-button link size="small" title="删除本行" :disabled="structureBusy" @click="removeRow(row)">✕</el-button>
-                <el-button link size="small" :title="row.bold ? '取消加粗' : '加粗'"
+                <el-button link size="small" title="在上面插入一行" :disabled="reportWriteBusy" @click="insertRow(row.row_no)">⊕</el-button>
+                <el-button link size="small" title="删除本行" :disabled="reportWriteBusy" @click="removeRow(row)">✕</el-button>
+                <el-button link size="small" :title="row.bold ? '取消加粗' : '加粗'" :disabled="reportWriteBusy"
                            :type="row.bold ? 'primary' : ''" @click="toggleRow(row, 'bold')">B</el-button>
-                <el-button link size="small" :title="row.hidden ? '取消隐藏' : '隐藏（不参与打印）'"
+                <el-button link size="small" :title="row.hidden ? '取消隐藏' : '隐藏（不参与打印）'" :disabled="reportWriteBusy"
                            :type="row.hidden ? 'warning' : ''" @click="toggleRow(row, 'hidden')">◉</el-button>
-                <el-button link size="small" title="减少缩进" :disabled="row.indent === 0"
+                <el-button link size="small" title="减少缩进" :disabled="reportWriteBusy || row.indent === 0"
                            @click="toggleRow(row, 'indent', -1)">⇤</el-button>
-                <el-button link size="small" title="增加缩进" @click="toggleRow(row, 'indent', +1)">⇥</el-button>
+                <el-button link size="small" title="增加缩进" :disabled="reportWriteBusy" @click="toggleRow(row, 'indent', +1)">⇥</el-button>
               </div>
             </td>
             <template v-for="it in rowCells(row)" :key="it.col.col_no">
@@ -205,7 +208,7 @@
                      所以拆成「input 时写回本地、change 时落库」两步 —— 少了
                      第一步，el-input 会用旧 modelValue 把新字还原掉。 -->
                 <el-input v-if="designMode" :model-value="labelText(row, it.side)"
-                          size="small" class="row-label"
+                          size="small" class="row-label" :disabled="reportWriteBusy"
                           @update:model-value="draftSideLabel(row, it.side, $event)"
                           @change="saveSideLabel(row, it.side, $event)" />
                 <!-- 右栏标题存在 row.style 里，保存时只更新 label_right，保留行次、缩进、加粗等配置。 -->
@@ -918,10 +921,22 @@ function loadBuilderFromFormula(formula) {
   builderType.value = 'advanced'; builder.advancedFormula = src
 }
 
+function currentReportSelection() {
+  return {
+    templateId: templateId.value,
+    bookId: store.bookId,
+  }
+}
+
+function sameReportSelection(context) {
+  return templateId.value === context.templateId && store.bookId === context.bookId
+}
+
 async function saveAll() {
-  if (savingCells.value) return
-  const bookId = store.bookId
-  const savedTemplateId = templateId.value
+  if (reportWriteBusy.value) return
+  const context = currentReportSelection()
+  const bookId = context.bookId
+  const savedTemplateId = context.templateId
   const sent = Object.entries(dirty).map(([key, formula]) => ({
     key,
     formula,
@@ -983,10 +998,14 @@ function dirtyKeysReset() {
  */
 const structureBusy = ref(false)
 const savingCells = ref(false)
+const templateMetaBusy = ref(false)
+const reportWriteBusy = computed(() => (
+  structureBusy.value || savingCells.value || templateMetaBusy.value
+))
 
 /** 结构操作的统一入口：同一时刻只允许一段在途。 */
 async function withStructureBusy(fn) {
-  if (structureBusy.value) return
+  if (reportWriteBusy.value) return
   structureBusy.value = true
   try {
     await fn()
@@ -997,7 +1016,12 @@ async function withStructureBusy(fn) {
 
 async function insertRow(at) {
   await withStructureBusy(async () => {
-    await api.addRow(templateId.value, { row_no: at, label: '新项目' }, store.bookId)
+    const context = currentReportSelection()
+    await api.addRow(context.templateId, { row_no: at, label: '新项目' }, context.bookId)
+    if (!sameReportSelection(context)) {
+      ElMessage.success('已在原报表插入，当前页面已切换')
+      return
+    }
     await load()
     ElMessage.success(`已在第 ${at} 行插入，下方公式引用已自动顺延`)
   })
@@ -1005,11 +1029,21 @@ async function insertRow(at) {
 
 async function removeRow(row) {
   await withStructureBusy(async () => {
-    await ElMessageBox.confirm(
+    const context = currentReportSelection()
+    const confirmed = await ElMessageBox.confirm(
       `删除「${row.label}」这一行？下方行的公式引用会自动上收，相关单元格公式也会一起删除。`,
       '删除行', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-    ).catch(() => Promise.reject())
-    const r = await api.deleteRow(templateId.value, row.row_no, store.bookId)
+    ).then(() => true).catch(() => false)
+    if (!confirmed) return
+    if (!sameReportSelection(context)) {
+      ElMessage.warning('报表已切换，未删除原报表的行')
+      return
+    }
+    const r = await api.deleteRow(context.templateId, row.row_no, context.bookId)
+    if (!sameReportSelection(context)) {
+      ElMessage.success('已删除原报表的行，当前页面已切换')
+      return
+    }
     await load()
     ElMessage.success(`已删除，${r.formulas_shifted} 处引用已同步修正`)
   })
@@ -1037,10 +1071,12 @@ async function saveSideLabel(row, side, label) {
 }
 
 async function toggleRow(row, field, delta = null) {
+  const context = currentReportSelection()
   const payload = {}
   if (field === 'indent') payload.indent = Math.max(0, (row.indent || 0) + delta)
   else payload[field] = !row[field]
-  await api.updateRow(templateId.value, row.row_no, payload, store.bookId)
+  await api.updateRow(context.templateId, row.row_no, payload, context.bookId)
+  if (!sameReportSelection(context)) return
   await load()
 }
 
@@ -1048,7 +1084,12 @@ async function toggleRow(row, field, delta = null) {
 
 async function insertCol(at) {
   await withStructureBusy(async () => {
-    const r = await api.addCol(templateId.value, { col_no: at, label: '新列' }, store.bookId)
+    const context = currentReportSelection()
+    const r = await api.addCol(context.templateId, { col_no: at, label: '新列' }, context.bookId)
+    if (!sameReportSelection(context)) {
+      ElMessage.success('已在原报表插入，当前页面已切换')
+      return
+    }
     await load()
     ElMessage.success(`已插入 ${r.letter} 列，${r.formulas_shifted} 处引用已自动改写`)
   })
@@ -1056,11 +1097,21 @@ async function insertCol(at) {
 
 async function removeCol(col) {
   await withStructureBusy(async () => {
-    await ElMessageBox.confirm(
+    const context = currentReportSelection()
+    const confirmed = await ElMessageBox.confirm(
       `删除「${col.label}」(${col.letter}) 整列？本列所有单元格公式会一并删除，引用它的公式会自动前移。`,
       '删除列', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-    ).catch(() => Promise.reject())
-    const r = await api.deleteCol(templateId.value, col.col_no, store.bookId)
+    ).then(() => true).catch(() => false)
+    if (!confirmed) return
+    if (!sameReportSelection(context)) {
+      ElMessage.warning('报表已切换，未删除原报表的列')
+      return
+    }
+    const r = await api.deleteCol(context.templateId, col.col_no, context.bookId)
+    if (!sameReportSelection(context)) {
+      ElMessage.success('已删除原报表的列，当前页面已切换')
+      return
+    }
     await load()
     ElMessage.success(`已删除，${r.formulas_shifted} 处引用已同步修正`)
   })
@@ -1075,9 +1126,11 @@ async function renameCol(col, label) {
 
 async function changeColKind(col, kind) {
   if (kind === col.kind) return
+  const context = currentReportSelection()
   try {
-    await api.updateCol(templateId.value, col.col_no, { kind }, store.bookId)
+    await api.updateCol(context.templateId, col.col_no, { kind }, context.bookId)
   } catch (e) {
+    if (!sameReportSelection(context)) return
     // 后端会拒绝「口径声明与这一列公式实际取数口径不一致」的修改（审计 F07）。
     // 整条 PATCH 没写库，界面上必须把原因说清并保持原口径 —— 悄悄弹个红字
     // 就走，用户会以为改成功了，而列头提示与数字仍然对不上。
@@ -1089,52 +1142,99 @@ async function changeColKind(col, kind) {
     return
   }
   col.kind = kind
+  if (!sameReportSelection(context)) return
   await load()
 }
 
 async function renameTemplate() {
-  if (!template.value || !store.canWrite) return
-  const result = await ElMessageBox.prompt('输入新的报表名称', '重命名报表', {
-    inputValue: template.value.name,
-    confirmButtonText: '保存',
-    cancelButtonText: '取消',
-    inputValidator: (value) => value.trim() ? true : '报表名称不能为空',
-  }).catch(() => null)
-  const name = result?.value?.trim()
-  if (!name || name === template.value.name) return
-  await api.updateTemplate(templateId.value, { name }, store.bookId)
-  template.value.name = name
-  const item = allTemplates.value.find((t) => t.id === templateId.value)
-  if (item) item.name = name
-  ElMessage.success('报表名称已更新')
+  if (!template.value || !store.canWrite || reportWriteBusy.value) return
+  const context = currentReportSelection()
+  const target = template.value
+  const originalName = target.name
+  templateMetaBusy.value = true
+  try {
+    const result = await ElMessageBox.prompt('输入新的报表名称', '重命名报表', {
+      inputValue: originalName,
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValidator: (value) => value.trim() ? true : '报表名称不能为空',
+    }).catch(() => null)
+    const name = result?.value?.trim()
+    if (!name || name === originalName) return
+    if (!sameReportSelection(context)) {
+      ElMessage.warning('报表已切换，未重命名原报表')
+      return
+    }
+    await api.updateTemplate(context.templateId, { name }, context.bookId)
+    target.name = name
+    const item = allTemplates.value.find((t) => t.id === context.templateId)
+    if (item) item.name = name
+    ElMessage.success(sameReportSelection(context) ? '报表名称已更新' : '已重命名原报表')
+  } finally {
+    templateMetaBusy.value = false
+  }
 }
 
 async function deleteCurrentTemplate() {
-  if (!template.value || !store.canWrite) return
+  if (!template.value || !store.canWrite || reportWriteBusy.value) return
   if (template.value.is_builtin) {
     ElMessage.warning('内置报表不能删除')
     return
   }
-  const confirmed = await ElMessageBox.confirm(
-    `确定删除「${template.value.name}」？删除后该报表的行、列和公式都会一并删除。`,
-    '删除报表', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-  ).then(() => true).catch(() => false)
-  if (!confirmed) return
-  await api.deleteTemplate(templateId.value, store.bookId)
-  // 重新算可见性：删掉的若是该类型唯一一张自有模板，内置模板会重新露出来，
-  // 直接拿接口原样跳转就可能跳到一张已经被藏起来的表。
-  allTemplates.value = visibleTemplates(await api.templates(store.bookId))
-  ElMessage.success('报表已删除')
-  if (!allTemplates.value.length) {
-    router.replace('/reports')
-    return
+  const context = currentReportSelection()
+  const target = template.value
+  templateMetaBusy.value = true
+  try {
+    const confirmed = await ElMessageBox.confirm(
+      `确定删除「${target.name}」？删除后该报表的行、列和公式都会一并删除。`,
+      '删除报表', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    ).then(() => true).catch(() => false)
+    if (!confirmed) return
+    if (!sameReportSelection(context)) {
+      ElMessage.warning('报表已切换，未删除原报表')
+      return
+    }
+    await api.deleteTemplate(context.templateId, context.bookId)
+    if (store.bookId === context.bookId) {
+      allTemplates.value = allTemplates.value.filter((t) => t.id !== context.templateId)
+    }
+    if (store.bookId !== context.bookId) {
+      ElMessage.success('已删除原报表')
+      return
+    }
+
+    // 重新算可见性：删掉的若是该类型唯一一张自有模板，内置模板会重新露出来，
+    // 直接拿接口原样跳转就可能跳到一张已经被藏起来的表。
+    let visible
+    try {
+      visible = visibleTemplates(await api.templates(context.bookId))
+    } catch {
+      if (templateId.value === context.templateId) router.replace('/reports')
+      ElMessage.success('报表已删除，列表刷新失败，请重新进入')
+      return
+    }
+    if (store.bookId !== context.bookId) {
+      ElMessage.success('已删除原报表')
+      return
+    }
+    allTemplates.value = visible
+    ElMessage.success('报表已删除')
+    if (!visible.length) {
+      router.replace('/reports')
+      return
+    }
+    if (templateId.value !== context.templateId && visible.some((t) => t.id === templateId.value)) {
+      return
+    }
+    // 光换 URL 不够：/reports/:id 是同一个路由，router-view 不会重新挂载，
+    // templateId 会停在已删掉的那张上，页面一直显示一张后端已经删了的报表。
+    templateId.value = visible[0].id
+    router.replace(`/reports/${templateId.value}`)
+    dirtyKeysReset()
+    load()
+  } finally {
+    templateMetaBusy.value = false
   }
-  // 光换 URL 不够：/reports/:id 是同一个路由，router-view 不会重新挂载，
-  // templateId 会停在已删掉的那张上，页面一直显示一张后端已经删了的报表。
-  templateId.value = allTemplates.value[0].id
-  router.replace(`/reports/${templateId.value}`)
-  dirtyKeysReset()
-  load()
 }
 
 // ------------------------------------------------------------------ 数据

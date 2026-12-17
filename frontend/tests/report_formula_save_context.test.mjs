@@ -37,14 +37,16 @@ function grabFn(name, source) {
 const SAVE_ALL_SRC = grabFn('saveAll', SRC)
 const LOAD_SRC = grabFn('load', SRC)
 const DIRTY_RESET_SRC = grabFn('dirtyKeysReset', SRC)
+const CONTEXT_SRC = grabFn('currentReportSelection', SRC)
 
 function buildSaveAll(deps) {
   return new Function('deps', `
     const {
-      savingCells, store, templateId, dirty, api,
+      savingCells, reportWriteBusy, store, templateId, dirty, api,
       ElMessage, ElMessageBox, load,
     } = deps
     ${DIRTY_RESET_SRC}
+    ${CONTEXT_SRC}
     ${SAVE_ALL_SRC}
     return saveAll
   `)(deps)
@@ -71,6 +73,7 @@ function makeSaveHarness({
     : Promise.resolve()
   const calls = { saves: [], alerts: [], successes: [], loads: [] }
   const savingCells = { value: false }
+  const reportWriteBusy = { get value() { return savingCells.value } }
   const store = { bookId: initialBookId }
   const templateId = { value: initialTemplateId }
   const api = {
@@ -94,7 +97,7 @@ function makeSaveHarness({
     await reloadGate
   }
   const saveAll = buildSaveAll({
-    savingCells, store, templateId, dirty, api,
+    savingCells, reportWriteBusy, store, templateId, dirty, api,
     ElMessage, ElMessageBox, load,
   })
   return {
