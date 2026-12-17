@@ -632,7 +632,13 @@ async function submit() {
   if (saving.value) return
   saving.value = true
   try {
-    const book = await api.createBook({ ...form })
+    let book
+    try {
+      book = await api.createBook({ ...form })
+    } catch (e) {
+      if (viewAlive) ElMessage.error(e?.response?.data?.detail || '创建失败')
+      return
+    }
     // 账套已经建好，列表仍要更新；但用户已经离开页面时，
     // 不能在后台替他把当前账套切走，更不能去改旧组件的向导状态。
     if (!viewAlive) {
@@ -642,22 +648,37 @@ async function submit() {
     // 建第一个账套时 bookId 从 0 变过来，页面会整个重挂载，
     // 这里先把 id 存到 store，挂载后好把向导接回来
     store.setLastCreatedBook(book.id)
-    await store.loadBooks()
+    const label = `账套《${book.company_name} · ${book.name}》`
+    try {
+      await store.loadBooks()
+    } catch {
+      if (viewAlive) {
+        visible.value = false
+        ElMessage.warning(`${label}已创建，但列表刷新失败；请刷新后继续初始化`)
+      }
+      return
+    }
     if (!viewAlive) return
     // **切到刚建的这本账**。不切的话顶栏停在旧账套：用户看着向导以为在初始化
     // 新账套，实际上当前账套是旧的 —— 任何走「当前账套」的入口
     // （比如科目表导入弹窗）都会作用到旧账上，初始化表现为「怎么都做不完」。
-    await store.setBook(book.id)
+    try {
+      await store.setBook(book.id)
+    } catch {
+      if (viewAlive) {
+        visible.value = false
+        ElMessage.warning(`${label}已创建，但切换到新账套失败；请刷新后继续初始化`)
+      }
+      return
+    }
     // 选择新账套可能让外层重挂页面；新实例会按 lastCreatedBook 接回向导。
     if (!viewAlive) return
-    ElMessage.success(`账套《${book.company_name} · ${book.name}》已创建，标准科目表已装载`)
+    ElMessage.success(`${label}已创建，标准科目表已装载`)
     // 关掉创建弹窗、直接弹向导：初始化得当场看见，
     // 放在创建弹窗里一条提示条的位置上等于没有（原来就是这么写的，用户直接关了）
     visible.value = false
     initBookId.value = book.id
     initVisible.value = true
-  } catch (e) {
-    if (viewAlive) ElMessage.error(e?.response?.data?.detail || '创建失败')
   } finally {
     saving.value = false
   }
