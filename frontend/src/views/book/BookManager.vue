@@ -11,7 +11,7 @@
       </div>
       <div class="book-page-ops">
         <!-- 分组是**布局**：任何人都能建，建出来的组只在自己这一屏生效 -->
-        <el-button class="create-group-button" @click="openCreateGroup">新建分组</el-button>
+        <el-button class="create-group-button" :disabled="groupMutating" @click="openCreateGroup">新建分组</el-button>
         <!-- 谁都能建账套，建完自己就是 OWNER；管理员授权管的是别人的账套 -->
         <el-button type="primary" class="create-book-button" @click="openCreate">
           <el-icon><Plus /></el-icon>
@@ -32,8 +32,10 @@
                只是它是系统的、不是用户自己建的 —— 所以不给「改名」与「移除」。 -->
           <span class="book-group-count">{{ sec.books.length }} 个账套</span>
           <div class="book-group-ops">
-            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text @click="renameGroup(sec)">改名</el-button>
-            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text @click="removeGroup(sec)">移除分组</el-button>
+            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text
+                       :disabled="groupMutating" @click="renameGroup(sec)">改名</el-button>
+            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text
+                       :disabled="groupMutating" @click="removeGroup(sec)">移除分组</el-button>
           </div>
         </header>
         <section
@@ -118,7 +120,7 @@
                 :model-value="groupValueOf(row)"
                 class="book-group-select"
                 size="small"
-                :disabled="row.internal_group && !store.canWriteRole(row.role)"
+                :disabled="groupMutating || (row.internal_group && !store.canWriteRole(row.role))"
                 @change="(v) => onPickGroup(row, v)"
                 @click.stop
                 @mousedown.stop
@@ -433,47 +435,67 @@ async function onTileKeydown(row, event) {
  * 两个撞上的话选「内部账套」会弹出新建分组的框。
  */
 const NEW_GROUP = 'new'
+/** 分组的新建、改名、删除与单本换组会共同改写同一份布局，一次只做一件。 */
+const groupMutating = ref(false)
 
 /** 下拉框当前显示哪一项：在内部账套里就是它，否则是个人分组（未分组 = 0）。 */
 const groupValueOf = (row) => (row.internal_group ? INTERNAL_GROUP_ID : (row.group_id ?? UNGROUPED))
 
 /** 新建一个分组。 */
 async function openCreateGroup() {
-  const name = await askGroupName('给这一组起个名字', '新建分组')
-  if (!name) return
+  if (groupMutating.value) return
+  groupMutating.value = true
   try {
-    await store.createBookGroup(name)
-    ElMessage.success('分组建好了')
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '分组没建成')
+    const name = await askGroupName('给这一组起个名字', '新建分组')
+    if (!name) return
+    try {
+      await store.createBookGroup(name)
+      ElMessage.success('分组建好了')
+    } catch (e) {
+      ElMessage.error(e?.response?.data?.detail || '分组没建成')
+    }
+  } finally {
+    groupMutating.value = false
   }
 }
 
 /** 改组名。组里的账套与组内先后都不动。 */
 async function renameGroup(sec) {
-  const name = await askGroupName('改这一组的名字', '分组改名', sec.name)
-  if (!name) return
+  if (groupMutating.value) return
+  groupMutating.value = true
   try {
-    await store.renameBookGroup(sec.id, name)
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '改名没成')
+    const name = await askGroupName('改这一组的名字', '分组改名', sec.name)
+    if (!name) return
+    try {
+      await store.renameBookGroup(sec.id, name)
+    } catch (e) {
+      ElMessage.error(e?.response?.data?.detail || '改名没成')
+    }
+  } finally {
+    groupMutating.value = false
   }
 }
 
 /** 删掉一个分组。**组里的账套回到「未分组」，一本都不少。 */
 async function removeGroup(sec) {
+  if (groupMutating.value) return
+  groupMutating.value = true
   try {
-    await ElMessageBox.confirm(
-      `移除「${sec.name}」这一组？组里的 ${sec.books.length} 个账套会回到「未分组」，一本都不会少。`,
-      '移除分组',
-      { type: 'warning', confirmButtonText: '移除', cancelButtonText: '算了' }
-    )
-  } catch { return }          // 点了「算了」不算错误
-  try {
-    await store.deleteBookGroup(sec.id)
-    ElMessage.success('分组已删除')
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '分组没删掉')
+    try {
+      await ElMessageBox.confirm(
+        `移除「${sec.name}」这一组？组里的 ${sec.books.length} 个账套会回到「未分组」，一本都不会少。`,
+        '移除分组',
+        { type: 'warning', confirmButtonText: '移除', cancelButtonText: '算了' }
+      )
+    } catch { return }          // 点了「算了」不算错误
+    try {
+      await store.deleteBookGroup(sec.id)
+      ElMessage.success('分组已删除')
+    } catch (e) {
+      ElMessage.error(e?.response?.data?.detail || '分组没删掉')
+    }
+  } finally {
+    groupMutating.value = false
   }
 }
 
@@ -490,6 +512,8 @@ async function removeGroup(sec) {
  * - 一本在内部账套里的账选了别的组 → 先从内部账套里取出来，再换个人分组。
  */
 async function onPickGroup(row, v) {
+  if (groupMutating.value) return
+  groupMutating.value = true
   try {
     if (v === INTERNAL_GROUP_ID) {
       if (row.internal_group) return
@@ -513,6 +537,8 @@ async function onPickGroup(row, v) {
     await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
   } catch (e) {
     ElMessage.error(errorText(e, '换组没成'))
+  } finally {
+    groupMutating.value = false
   }
 }
 
