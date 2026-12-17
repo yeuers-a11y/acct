@@ -116,7 +116,8 @@
     </el-card>
 
     <!-- 新建用户 -->
-    <el-dialog v-model="dlgUser" title="新建用户" width="520px">
+    <el-dialog v-model="dlgUser" title="新建用户" width="520px"
+               :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
       <el-form :model="userForm" label-width="86px">
         <el-form-item label="账号">
           <el-input v-model="userForm.username" :maxlength="USERNAME_MAX" show-word-limit
@@ -155,7 +156,8 @@
     </el-dialog>
 
     <!-- 调整授权 -->
-    <el-dialog v-model="dlgBooks" :title="`调整授权 · ${target?.real_name || target?.username || ''}`" width="520px">
+    <el-dialog v-model="dlgBooks" :title="`调整授权 · ${target?.real_name || target?.username || ''}`" width="520px"
+               :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
       <el-table :data="bookRows" size="small" border max-height="320">
         <el-table-column prop="label" label="账套" min-width="230" />
         <el-table-column label="角色" width="180">
@@ -179,7 +181,8 @@
     </el-dialog>
 
     <!-- 重置密码 -->
-    <el-dialog v-model="dlgReset" title="重置密码" width="420px">
+    <el-dialog v-model="dlgReset" title="重置密码" width="420px"
+               :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
       <el-form label-width="80px">
         <el-form-item label="用户">
           <span>{{ target?.real_name || target?.username }}</span>

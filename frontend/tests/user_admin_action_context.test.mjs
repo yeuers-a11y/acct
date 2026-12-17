@@ -296,6 +296,13 @@ await test('页面与三个账号弹窗的写入口都绑定统一忙碌态', ()
   assert.match(PAGE, /:disabled="!isAdmin \|\| busy \|\| regBusy"[\s\S]{0,80}@click="openBooks\(row\)"/)
   assert.match(PAGE, /:disabled="!isAdmin \|\| !row\.locked \|\| busy \|\| regBusy"/)
   assert.match(PAGE, /:disabled="!isAdmin \|\| row\.username === 'admin' \|\| busy \|\| regBusy \|\| extBusy\.has\(row\.id\)"/)
+  const dialogs = PAGE.match(/<el-dialog(?=\s)[^>]*>/g) || []
+  assert.equal(dialogs.length, 3)
+  for (const dialog of dialogs) {
+    assert.match(dialog, /:close-on-click-modal="!busy"/)
+    assert.match(dialog, /:close-on-press-escape="!busy"/)
+    assert.match(dialog, /:show-close="!busy"/)
+  }
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
