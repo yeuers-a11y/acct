@@ -166,7 +166,10 @@
             <el-button link type="primary" @click="open(row)">
               {{ row.status === 'POSTED' ? '查看' : '查看/改' }}
             </el-button>
-            <el-button link type="danger" :disabled="isLocked(row)" @click="removeOne(row)">删除</el-button>
+            <el-button
+              link type="danger" :disabled="isLocked(row) || deletingId !== null"
+              @click="removeOne(row)"
+            >删除</el-button>
           </template>
         </el-table-column>
         <template #empty><span class="muted">当前条件下没有凭证</span></template>
@@ -226,6 +229,7 @@ const total = ref(0)
  */
 const { loading, error: loadError, run, isStale } = useLatestLoad('voucher/list')
 const selection = ref([])
+const deletingId = ref(null)
 /** 顶栏那个期间的「整理就绪」体检结果。干净就是 null，不占地方。 */
 const check = ref(null)
 /** 这张凭证能不能改/删：**它自己所属的期间**已结账、或本身已记账，都锁死。
@@ -486,19 +490,43 @@ function open(row) {
  * 取消本来就是一个正常的决定，不该当异常。
  */
 async function removeOne(row) {
+  if (deletingId.value !== null) return
   if (isLocked(row)) {
     return ElMessage.warning(
       row.status === 'POSTED'
         ? `凭证 ${row.voucher_no} 已记账，不能删除；请到「期末结账」反结账后再删`
         : `${row.voucher_no} 所在期间已结账，不能删除`)
   }
-  const ok = await ElMessageBox.confirm(`确认删除凭证 ${row.voucher_no}？`, '删除凭证', { type: 'warning' })
-    .then(() => true)
-    .catch(() => false)
-  if (!ok) return
-  await api.deleteVoucher(store.bookId, row.id)
-  ElMessage.success('已删除')
-  load()
+  const bookId = store.bookId
+  const voucherId = row.id
+  const voucherNo = row.voucher_no
+  deletingId.value = voucherId
+  try {
+    const ok = await ElMessageBox.confirm(`确认删除凭证 ${voucherNo}？`, '删除凭证', { type: 'warning' })
+      .then(() => true)
+      .catch(() => false)
+    if (!ok) return
+    // 确认框打开期间换账套后，旧行 id 不能被拿去请求新账套。
+    if (store.bookId !== bookId) {
+      ElMessage.warning('账套已切换，未删除凭证')
+      return
+    }
+    await api.deleteVoucher(bookId, voucherId)
+    if (store.bookId !== bookId) {
+      ElMessage.success(`已在原账套删除凭证 ${voucherNo}`)
+      return
+    }
+    ElMessage.success('已删除')
+    // 服务端已删就先关掉这一行的重复提交窗口，刷新慢或失败也不能留着旧行再点。
+    selection.value = selection.value.filter((item) => item.id !== voucherId)
+    if (rows.value.some((item) => item.id === voucherId)) {
+      rows.value = rows.value.filter((item) => item.id !== voucherId)
+      total.value = Math.max(0, total.value - 1)
+    }
+    await load()
+  } finally {
+    deletingId.value = null
+  }
 }
 onMounted(() => {
   query.page = 1
