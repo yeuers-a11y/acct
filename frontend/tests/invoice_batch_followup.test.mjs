@@ -89,6 +89,24 @@ t('作废批次在 COMMITTED 批次上是禁用的', () => {
   assert.match(m[0], /batch\.status === 'COMMITTED'/)
 })
 
+t('同一批次的确认生成、作废与行写入共用互斥锁', () => {
+  assert.match(VIEW, /const discarding = ref\(false\)/)
+  assert.match(VIEW, /const batchMutationBusy = computed\(\(\) => ([\s\S]*?)ignoringId\.value !== null/)
+  for (const name of [
+    'commit', 'discard', 'recalculate', 'toggleIgnored', 'reparse', 'saveBookDate',
+  ]) {
+    assert.match(
+      VIEW,
+      new RegExp(`async function ${name}\\([^)]*\\) \\{[\\s\\S]{0,260}batchMutationBusy\\.value`),
+      `${name} 没有接入批次写锁`)
+  }
+  assert.match(VIEW, /:loading="discarding" @click="discard"/)
+  assert.ok(
+    (VIEW.match(/:disabled="!store\.canWrite \|\| batchMutationBusy"/g) || []).length >= 8,
+    '批次表单与操作按钮没有统一受 batchMutationBusy 控制',
+  )
+})
+
 console.log('== 概要要讲清已入账的张数 ==')
 
 t('概要里有「已入账」', () => {

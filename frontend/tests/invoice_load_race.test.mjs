@@ -136,10 +136,24 @@ test('标签切换前发出的旧回填不覆盖新标签的未匹配清单', ()
 
 function commitHarness({ confirm, commitBatch, loadAll }) {
   const said = { success: [], warning: [], error: [] }
+  const committing = { value: false }
+  const discarding = { value: false }
+  const previewing = { value: false }
+  const ignoringId = { value: null }
+  const reparsingId = { value: null }
+  const savingDateId = { value: null }
+  const batchMutationBusy = {
+    get value() {
+      return committing.value || discarding.value || previewing.value
+        || ignoringId.value !== null || reparsingId.value !== null
+        || savingDateId.value !== null
+    },
+  }
   const deps = {
     store: { bookId: 1 },
     batch: { value: { id: 10, ready_count: 2 } },
-    committing: { value: false },
+    committing,
+    batchMutationBusy,
     invoiceApi: { commitBatch },
     loadAll,
     ElMessageBox: { confirm },
@@ -150,7 +164,10 @@ function commitHarness({ confirm, commitBatch, loadAll }) {
     },
   }
   const commit = new Function('deps', `
-    const { store, batch, committing, invoiceApi, loadAll, ElMessageBox, ElMessage } = deps
+    const {
+      store, batch, committing, batchMutationBusy, invoiceApi, loadAll,
+      ElMessageBox, ElMessage,
+    } = deps
     ${COMMIT_SRC}
     return commit
   `)(deps)
@@ -172,6 +189,30 @@ test('确认生成期间换账套，点确认后不再提交旧批次', async ()
   await request
 
   assert.equal(calls, 0)
+  assert.equal(page.committing.value, false)
+})
+
+test('确认框打开时再点确认不重复弹窗，也不重复提交', async () => {
+  const answer = deferred()
+  let confirms = 0
+  let calls = 0
+  const page = commitHarness({
+    confirm: () => {
+      confirms++
+      return answer.promise
+    },
+    commitBatch: async () => { calls++ },
+    loadAll: async () => {},
+  })
+
+  const first = page.commit()
+  const second = page.commit()
+  assert.equal(confirms, 1)
+  assert.equal(page.committing.value, true)
+
+  answer.resolve()
+  await Promise.all([first, second])
+  assert.equal(calls, 1)
   assert.equal(page.committing.value, false)
 })
 

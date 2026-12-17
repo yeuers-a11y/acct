@@ -301,14 +301,16 @@
                 留着它们的坏处是：两段灰字挤在按钮中间，占掉的是
                 「确认生成 N 张凭证」那个主操作的位置，而那才是正事。
               -->
-              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" :disabled="!store.canWrite" :loading="previewing" @click="recalculate">重新计算预览</el-button>
+              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" :disabled="!store.canWrite || batchMutationBusy" :loading="previewing" @click="recalculate">重新计算预览</el-button>
               <!--
                 已生成过的批次不能作废：凭证已经在账上了，作废批次删记录、
                 删原件，却不会把那几张凭证撤下来 —— 账上留着、记录没了，
                 更难查。所以这里直接不让点。
               -->
-              <el-button v-if="batch.status !== 'PARSING'" type="danger" plain :disabled="!store.canWrite || batch.status === 'COMMITTED'" @click="discard">作废批次</el-button>
-              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" type="primary" :disabled="!store.canWrite || batch.error_count > 0 || !batch.ready_count" :loading="committing" @click="commit">
+              <el-button v-if="batch.status !== 'PARSING'" type="danger" plain
+                         :disabled="!store.canWrite || batch.status === 'COMMITTED' || batchMutationBusy"
+                         :loading="discarding" @click="discard">作废批次</el-button>
+              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" type="primary" :disabled="!store.canWrite || batch.error_count > 0 || !batch.ready_count || batchMutationBusy" :loading="committing" @click="commit">
                 确认生成 {{ batch.ready_count || 0 }} 张凭证
               </el-button>
             </div>
@@ -378,7 +380,7 @@
                 -->
                 <div v-if="isIgnored(row)" class="ignored-note">
                   <span>已忽略：这一页不参与生成凭证，也不计为异常；确认时自动跳过。</span>
-                  <el-button size="small" :disabled="!store.canWrite || ignoringId !== null"
+                  <el-button size="small" :disabled="!store.canWrite || batchMutationBusy"
                              :loading="ignoringId === row.id" @click="toggleIgnored(row)">取消忽略</el-button>
                 </div>
                 <!--
@@ -433,7 +435,7 @@
                 <div v-if="!isCommitted(row)" class="detail-toolbar">
                   <el-form inline size="small" class="detail-toolbar-form">
                     <el-form-item label="发票类型">
-                      <el-select :model-value="invoiceTypeFor(row)" :disabled="!store.canWrite" style="width: 74px" @update:model-value="(v) => setInvoiceType(row, v)">
+                      <el-select :model-value="invoiceTypeFor(row)" :disabled="!store.canWrite || batchMutationBusy" style="width: 74px" @update:model-value="(v) => setInvoiceType(row, v)">
                         <el-option label="进项" value="INPUT" /><el-option label="销项" value="OUTPUT" />
                       </el-select>
                       <!--
@@ -459,7 +461,7 @@
                         「科目下拉数 × 科目表行数」个组件一次性堆出来，
                         就是这个页面卡成这样的原因。
                       -->
-                      <el-select :model-value="taxSubjectFor(row)" :disabled="!store.canWrite" filterable :persistent="false" style="width: 128px" @update:model-value="(v) => setTaxSubject(row, v)">
+                      <el-select :model-value="taxSubjectFor(row)" :disabled="!store.canWrite || batchMutationBusy" filterable :persistent="false" style="width: 128px" @update:model-value="(v) => setTaxSubject(row, v)">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
@@ -475,7 +477,7 @@
                       <span class="muted">并入第一条明细行</span>
                     </el-form-item>
                     <el-form-item label="结算科目">
-                      <el-select :model-value="settlementSubjectFor(row)" :disabled="!store.canWrite" filterable :persistent="false" style="width: 142px" @update:model-value="(v) => setSettlementSubject(row, v)">
+                      <el-select :model-value="settlementSubjectFor(row)" :disabled="!store.canWrite || batchMutationBusy" filterable :persistent="false" style="width: 142px" @update:model-value="(v) => setSettlementSubject(row, v)">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                       <!--
@@ -509,7 +511,7 @@
                       <el-select
                         v-if="bookDateMode(row) !== 'CUSTOM'"
                         :model-value="bookDateMode(row)"
-                        :disabled="!store.canWrite || savingDateId !== null"
+                        :disabled="!store.canWrite || batchMutationBusy"
                         :persistent="false" style="width: 92px"
                         @update:model-value="(v) => setBookDateMode(row, v)"
                       >
@@ -529,7 +531,7 @@
                         v-else
                         :model-value="bookDateValue(row)"
                         type="date" value-format="YYYY-MM-DD" clearable
-                        :disabled="!store.canWrite || savingDateId !== null"
+                        :disabled="!store.canWrite || batchMutationBusy"
                         style="width: 120px"
                         @update:model-value="(v) => setBookDate(row, v)"
                       />
@@ -541,7 +543,7 @@
                       去掉标签后按钮组自己右对齐，位置比原来更靠边。
                     -->
                     <el-form-item class="row-actions">
-                      <el-button size="small" :disabled="!store.canWrite || ignoringId !== null"
+                      <el-button size="small" :disabled="!store.canWrite || batchMutationBusy"
                                  :loading="ignoringId === row.id" @click="toggleIgnored(row)">忽略这张</el-button>
                       <!--
                         只有**有问题**的发票才给这个按钮：解析成功的发票重跑一遍
@@ -550,7 +552,7 @@
                       <el-button
                         v-if="row.errors?.length"
                         size="small" type="warning" plain
-                        :loading="reparsingId === row.id" :disabled="!store.canWrite || reparsingId !== null"
+                        :loading="reparsingId === row.id" :disabled="!store.canWrite || batchMutationBusy"
                         @click="reparse(row)"
                       >重新解析</el-button>
                     </el-form-item>
@@ -826,6 +828,7 @@ const uploadLimits = ref({ ...DEFAULT_UPLOAD_LIMITS })
 const totalBytes = computed(() => files.value.reduce((sum, file) => sum + (file.size || 0), 0))
 const uploading = ref(false)
 const committing = ref(false)
+const discarding = ref(false)
 const previewing = ref(false)
 // 正在导出异常明细（按钮上的转圈）。导出会下载一个文件，
 // 用户等的是文件，所以按钮得给个「在动」的反馈。按账套和批次记，
@@ -844,6 +847,14 @@ const reparsingId = ref(null)
 const ignoringId = ref(null)
 // 正在保存「入账时间」的那一行。用来挡重复点击（一行只让改一次）。
 const savingDateId = ref(null)
+const batchMutationBusy = computed(() => (
+  committing.value
+  || discarding.value
+  || previewing.value
+  || ignoringId.value !== null
+  || reparsingId.value !== null
+  || savingDateId.value !== null
+))
 const savingRule = ref(false)
 // 兜底科目也在这里：saveConfig 整个 config 提交，少一个字段就等于把那一项清空。
 const config = reactive({
@@ -1145,7 +1156,7 @@ const bookDateMode = (row) => overrides[row.id]?.book_date_mode || row.resolutio
 const bookDateValue = (row) => overrides[row.id]?.book_date ?? row.resolution?.book_date ?? row.issue_date ?? ''
 
 async function setBookDateMode(row, mode) {
-  if (savingDateId.value !== null || !store.canWrite) return
+  if (batchMutationBusy.value || !store.canWrite) return
   const override = ensureOverride(row)
   override.book_date_mode = mode
   if (mode === 'ISSUE') override.book_date = ''
@@ -1153,7 +1164,7 @@ async function setBookDateMode(row, mode) {
   await saveBookDate(row)
 }
 async function setBookDate(row, value) {
-  if (savingDateId.value !== null || !store.canWrite) return
+  if (batchMutationBusy.value || !store.canWrite) return
   const override = ensureOverride(row)
   if (!value) {
     // 清空了就是回到「开票时间」—— 那个下拉会重新出现。
@@ -1173,7 +1184,7 @@ async function setBookDate(row, value) {
  * 服务端只重算这一张（别的记录上还没确认的改动不跟着落库）。
  */
 async function saveBookDate(row) {
-  if (savingDateId.value !== null || !store.bookId || !batch.value?.id) return
+  if (batchMutationBusy.value || !store.bookId || !batch.value?.id) return
   const bookId = store.bookId
   const batchId = batch.value.id
   const payload = overridePayload()
@@ -1193,9 +1204,18 @@ async function saveBookDate(row) {
     if (savingDateId.value === row.id) savingDateId.value = null
   }
 }
-function setInvoiceType(row, value) { ensureOverride(row).invoice_type = value }
-function setTaxSubject(row, value) { ensureOverride(row).tax_subject_id = value }
-function setSettlementSubject(row, value) { ensureOverride(row).settlement_subject_id = value }
+function setInvoiceType(row, value) {
+  if (batchMutationBusy.value) return
+  ensureOverride(row).invoice_type = value
+}
+function setTaxSubject(row, value) {
+  if (batchMutationBusy.value) return
+  ensureOverride(row).tax_subject_id = value
+}
+function setSettlementSubject(row, value) {
+  if (batchMutationBusy.value) return
+  ensureOverride(row).settlement_subject_id = value
+}
 function setLineSubject(row, index, value) { ensureOverride(row).line_subjects[String(index)] = value }
 function invoiceRowClass({ row }) { return row.status === 'REJECTED' ? 'invoice-row-bad' : '' }
 // 发票上印的项目名：display_name 是干净的（规格型号/数量没粘进来），没有就退回 name。
@@ -1492,7 +1512,7 @@ function mergeBatchPayload(payload) {
  * 落库失败要把本地意图收回来：界面显示的状态不能和库里对不上。
  */
 async function toggleIgnored(row) {
-  if (ignoringId.value !== null || !store.bookId || !batch.value?.id) return
+  if (batchMutationBusy.value || !store.bookId || !batch.value?.id) return
   const bookId = store.bookId
   const batchId = batch.value.id
   const next = !isIgnored(row)
@@ -1523,7 +1543,7 @@ async function toggleIgnored(row) {
   }
 }
 async function recalculate() {
-  if (previewing.value || !store.bookId || !batch.value?.id) return
+  if (batchMutationBusy.value || !store.bookId || !batch.value?.id) return
   const seq = ++previewSeq
   const bookId = store.bookId
   const batchId = batch.value.id
@@ -1559,7 +1579,7 @@ async function exportExceptionDetail() {
   }
 }
 async function reparse(row) {
-  if (reparsingId.value !== null || !store.bookId || !batch.value?.id) return
+  if (batchMutationBusy.value || !store.bookId || !batch.value?.id) return
   const bookId = store.bookId
   const batchId = batch.value.id
   const payload = overridePayload()
@@ -1585,19 +1605,19 @@ async function reparse(row) {
 async function commit() {
   const bookId = store.bookId
   const current = batch.value
-  if (!bookId || !current) return
+  if (!bookId || !current || batchMutationBusy.value) return
   const batchId = current.id
-  try {
-    await ElMessageBox.confirm(
-      `确认根据 ${current.ready_count} 张发票生成未记账凭证吗？生成后仍可在凭证页面修改。`,
-      '确认生成凭证', { type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  if (store.bookId !== bookId || batch.value?.id !== batchId) return
   committing.value = true
   try {
+    try {
+      await ElMessageBox.confirm(
+        `确认根据 ${current.ready_count} 张发票生成未记账凭证吗？生成后仍可在凭证页面修改。`,
+        '确认生成凭证', { type: 'warning' },
+      )
+    } catch {
+      return
+    }
+    if (store.bookId !== bookId || batch.value?.id !== batchId) return
     try {
       await invoiceApi.commitBatch(bookId, batchId)
     } catch {
@@ -1619,30 +1639,35 @@ async function commit() {
 async function discard() {
   const bookId = store.bookId
   const current = batch.value
-  if (!bookId || !current) return
+  if (!bookId || !current || batchMutationBusy.value) return
   const batchId = current.id
+  discarding.value = true
   try {
-    await ElMessageBox.confirm(
-      '作废后本批次不会生成凭证，<strong>发票记录与原始 PDF 会一并删除</strong>（不保留原文件），省下磁盘空间。历史里仍能看到这批曾经传过。确认作废吗？',
-      '作废批次', { type: 'warning', dangerouslyUseHTMLString: true })
-  } catch {
-    return
-  }
-  if (store.bookId !== bookId || batch.value?.id !== batchId) return
-  stopBatchPolling()
-  try {
-    await invoiceApi.discardBatch(bookId, batchId)
-  } catch {
-    return
-  }
-  ElMessage.success('批次已作废')
-  if (store.bookId === bookId && batch.value?.id === batchId) newBatch()
-  if (store.bookId === bookId) {
     try {
-      await loadAll()
+      await ElMessageBox.confirm(
+        '作废后本批次不会生成凭证，<strong>发票记录与原始 PDF 会一并删除</strong>（不保留原文件），省下磁盘空间。历史里仍能看到这批曾经传过。确认作废吗？',
+        '作废批次', { type: 'warning', dangerouslyUseHTMLString: true })
     } catch {
-      ElMessage.warning('批次已作废，但列表刷新失败；请刷新页面后查看最新状态')
+      return
     }
+    if (store.bookId !== bookId || batch.value?.id !== batchId) return
+    stopBatchPolling()
+    try {
+      await invoiceApi.discardBatch(bookId, batchId)
+    } catch {
+      return
+    }
+    ElMessage.success('批次已作废')
+    if (store.bookId === bookId && batch.value?.id === batchId) newBatch()
+    if (store.bookId === bookId) {
+      try {
+        await loadAll()
+      } catch {
+        ElMessage.warning('批次已作废，但列表刷新失败；请刷新页面后查看最新状态')
+      }
+    }
+  } finally {
+    discarding.value = false
   }
 }
 /**
