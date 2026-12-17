@@ -176,10 +176,17 @@ t('**行为**：改动没存上就不开弹窗，存上了才开（不再只查�
   const splitVisible = { value: false }
   const build = (flushResult) => {
     const factory = new Function('deps', `
+      let viewAlive = true
+      let openingSplit = false
       const canSplit = deps.canSplit
       const flushIfDirty = deps.flushIfDirty
       const splitVisible = deps.splitVisible
+      const store = deps.store
+      const voucherId = deps.voucherId
+      const pageTarget = deps.pageTarget
       const ElMessage = deps.ElMessage
+      ${grabFn('pageContext')}
+      ${grabFn('samePageContext')}
       ${src}
       return openSplit
     `)
@@ -187,6 +194,9 @@ t('**行为**：改动没存上就不开弹窗，存上了才开（不再只查�
       canSplit: { value: true },
       flushIfDirty: async () => flushResult,
       splitVisible,
+      store: { bookId: 1, periodId: 5, currentYear: 2026 },
+      voucherId: { value: 7 },
+      pageTarget: { value: 'voucher-edit|7||' },
       ElMessage: { warning: (m) => said.push(m) },
     })
   }
@@ -208,10 +218,17 @@ t('**行为**：改动没存上就不开弹窗，存上了才开（不再只查�
   // ③ 这张压根不能拆 → 连问都不问
   said.length = 0
   const factory = new Function('deps', `
+    let viewAlive = true
+    let openingSplit = false
     const canSplit = deps.canSplit
     const flushIfDirty = deps.flushIfDirty
     const splitVisible = deps.splitVisible
+    const store = deps.store
+    const voucherId = deps.voucherId
+    const pageTarget = deps.pageTarget
     const ElMessage = deps.ElMessage
+    ${grabFn('pageContext')}
+    ${grabFn('samePageContext')}
     ${src}
     return openSplit
   `)
@@ -219,6 +236,9 @@ t('**行为**：改动没存上就不开弹窗，存上了才开（不再只查�
     canSplit: { value: false },
     flushIfDirty: async () => { throw new Error('不该走到 flushIfDirty') },
     splitVisible,
+    store: { bookId: 1, periodId: 5, currentYear: 2026 },
+    voucherId: { value: 7 },
+    pageTarget: { value: 'voucher-edit|7||' },
     ElMessage: { warning: (m) => said.push(m) },
   })
   await cant()

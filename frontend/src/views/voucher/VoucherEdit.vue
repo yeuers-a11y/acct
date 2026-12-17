@@ -318,6 +318,7 @@ const store = useSessionStore()
 const tabs = useTabsStore()
 const route = useRoute()
 const router = useRouter()
+let viewAlive = true
 
 // 这张表单属于**哪个账套**。切账套时 store.bookId 先变成新的，
 // 此刻任何拿 store.bookId 发的请求，都是把上一个账套的凭证写进新账套 ——
@@ -478,6 +479,9 @@ const badSubject = (row) => {
 /** 在凭证里当场加一个科目：加完自动选中，接着就能填金额 */
 const subjectCreateOpen = ref(false)
 const subjectCreateRow = ref(0)
+const subjectCreateTarget = ref(null)
+const subjectCreateContext = ref(null)
+const subjectCreateYear = ref(0)
 /** 人刚在格子里敲的那串字（填了查不到的编码再点添加）。带进弹窗去自动铺，
  *  不用人把同一串号在两个地方各敲一遍。 */
 const subjectPreset = ref('')
@@ -494,15 +498,27 @@ function openSubjectCreate(i, ctx) {
   // 科目格本身在只读时是关着的，这里再挡一道：新增科目是个**写**动作，
   // VIEWER 走到这一步只会被服务端 403 拒一次，白等一趟。
   if (readonly.value) return
+  const row = form.entries[i]
+  if (!row) return
   subjectCreateRow.value = i
+  subjectCreateTarget.value = row
+  subjectCreateContext.value = pageContext()
+  subjectCreateYear.value = subjectYear.value
   subjectPreset.value = String(ctx?.keyword ?? '').trim()
   subjectContextCode.value = String(ctx?.code ?? '').trim()
   subjectCreateOpen.value = true
 }
 async function onSubjectCreated(s) {
-  await loadSubjects(subjectYear.value)
-  form.entries[subjectCreateRow.value].subject_id = s.id
-  activeRow.value = form.entries[subjectCreateRow.value]
+  const row = subjectCreateTarget.value
+  const context = subjectCreateContext.value
+  const year = subjectCreateYear.value
+  subjectCreateTarget.value = null
+  subjectCreateContext.value = null
+  if (!row || !samePageContext(context) || !form.entries.includes(row)) return
+  await loadSubjects(year)
+  if (!samePageContext(context) || !form.entries.includes(row)) return
+  row.subject_id = s.id
+  activeRow.value = row
 }
 
 /**
@@ -1572,6 +1588,26 @@ function addRow(row) {
 const pageTarget = computed(() =>
   `${route.name}|${route.params.id || ''}|${route.query.after || ''}|${route.query.position || ''}`)
 
+function pageContext() {
+  return {
+    alive: viewAlive,
+    bookId: store.bookId,
+    periodId: store.periodId,
+    currentYear: store.currentYear,
+    voucherId: voucherId.value,
+    target: pageTarget.value,
+  }
+}
+
+function samePageContext(context) {
+  return !!context && context.alive && viewAlive
+    && store.bookId === context.bookId
+    && store.periodId === context.periodId
+    && store.currentYear === context.currentYear
+    && voucherId.value === context.voucherId
+    && pageTarget.value === context.target
+}
+
 /**
  * 从列表带过来的筛选条件（kw / min / max）。
  * 凭证页自己不知道账是怎么筛的，全靠列表页把条件写在 URL 上带过来 ——
@@ -1744,13 +1780,21 @@ const splitRows = computed(() => filledRows.value.map((e, i) => {
  * **先把没存上的改动冲掉再开**：这一页是自动保存的，而拆的是**库里**那张凭证 ——
  * 屏幕上的改动还没落库就拆，拆走的是旧内容，人却以为是刚改的那版。
  */
+let openingSplit = false
 async function openSplit() {
-  if (!canSplit.value) return
-  if (!(await flushIfDirty())) {
-    ElMessage.warning('还有改动没存上，先存好再拆')
-    return
+  if (!canSplit.value || openingSplit) return
+  const context = pageContext()
+  openingSplit = true
+  try {
+    if (!(await flushIfDirty())) {
+      if (samePageContext(context)) ElMessage.warning('还有改动没存上，先存好再拆')
+      return
+    }
+    if (!samePageContext(context)) return
+    splitVisible.value = true
+  } finally {
+    openingSplit = false
   }
-  splitVisible.value = true
 }
 
 /**
@@ -1762,19 +1806,26 @@ async function openSplit() {
 let splitting = false
 
 async function onSplit({ at_line, done }) {
-  // 用 store.bookId（与弹窗的预览、后面的重载同一个账套）：
-  // 拆的是当前账套里的这张凭证 —— 账套不对时后端会 404，不会写到别家账套去。
-  const bookId = store.bookId
   if (splitting) { done?.(); return }
+  const context = pageContext()
+  if (!context.bookId || !context.voucherId || !samePageContext(context)) {
+    done?.()
+    return
+  }
   splitting = true
   try {
-    const r = await api.splitVoucher(bookId, voucherId.value, { at_line })
+    const r = await api.splitVoucher(context.bookId, context.voucherId, { at_line })
+    const text = `已拆成两张：${r.original.voucher_no}（保留前 ${at_line} 行）`
+      + ` 和 ${r.created.voucher_no}（带走后 ${r.created.entries.length} 行）`
+    if (!samePageContext(context)) {
+      ElMessage.success(`原凭证已拆分：${r.original.voucher_no} 和 ${r.created.voucher_no}`)
+      return
+    }
     splitVisible.value = false
     await load()
+    if (!samePageContext(context)) return
     await loadNeighbour()
-    ElMessage.success(
-      `已拆成两张：${r.original.voucher_no}（保留前 ${at_line} 行）`
-      + ` 和 ${r.created.voucher_no}（带走后 ${r.created.entries.length} 行）`)
+    ElMessage.success(text)
   } catch (e) {
     // 错误文案已经由 http 拦截器弹过了，这里不再重复报一遍
   } finally {
@@ -1783,6 +1834,11 @@ async function onSplit({ at_line, done }) {
     done?.()
   }
 }
+
+watch(() => [store.bookId, store.periodId, store.currentYear, voucherId.value, pageTarget.value], () => {
+  splitVisible.value = false
+  subjectCreateOpen.value = false
+})
 
 // 打印不直接出纸：先弹窗选模板和纸型、看预览，确认了才打。
 const printVisible = ref(false)
@@ -2425,6 +2481,7 @@ function flushBeforeUnmount() {
  *  这一条路没有路由跳转，`onBeforeRouteLeave` 根本不触发，只能在这儿补一趟。
  *  切账套时也不能只看当前顶栏，否则原账套还没补交的改动会跟着组件一起丢。 */
 onBeforeUnmount(() => {
+  viewAlive = false
   clearTimeout(autoSaveTimer)
   onWindowResize.cancel()          // 还挂着的那一帧别再对着已卸载的 DOM 跑
   gridResizeObserver?.disconnect()  // 别让观察器替已卸载的 DOM 记着尺寸
