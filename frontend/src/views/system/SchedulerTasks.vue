@@ -51,7 +51,7 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
 import * as api from '@/api/system'
-import { formatDateTime } from '@/utils/datetime'
+import { dateTimeMs, formatDateTime, formatDurationMs } from '@/utils/datetime'
 
 const tasks = ref([]), runs = ref([])
 const loading = ref(false), runsLoading = ref(false)
@@ -139,10 +139,10 @@ function timeText(iso) {
 }
 
 function durationText(row) {
-  if (!row.finished_at || !row.started_at) return '—'
-  const ms = new Date(row.finished_at) - new Date(row.started_at)
-  if (!Number.isFinite(ms) || ms < 0) return '—'
-  return ms < 60000 ? `${(ms / 1000).toFixed(1)} 秒` : `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`
+  if (!row?.finished_at || !row?.started_at) return '—'
+  const started = dateTimeMs(row.started_at)
+  const finished = dateTimeMs(row.finished_at)
+  return started === null || finished === null ? '—' : formatDurationMs(finished - started)
 }
 
 const taskNameOf = key => String(key || '').split(':').pop() || key || '—'

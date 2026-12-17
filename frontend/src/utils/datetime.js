@@ -84,6 +84,15 @@ export function formatDate(value) {
   return text.length >= 10 ? text.slice(0, 10) : text
 }
 
+/** 毫秒耗时 → 「59.9 秒」/「2 分 0 秒」；无效或负数显示占位符。 */
+export function formatDurationMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const tenths = Math.round(ms / 100)
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)} 秒`
+  const totalSeconds = Math.round(ms / 1000)
+  return `${Math.floor(totalSeconds / 60)} 分 ${totalSeconds % 60} 秒`
+}
+
 /**
  * 今天的**本地日期**（`YYYY-MM-DD`）。
  *
