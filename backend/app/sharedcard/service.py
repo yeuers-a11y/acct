@@ -54,7 +54,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.core.business_time import business_today
 from app.core.db import begin_repeatable_read
-from app.core.money import MONEY_ROUNDING
+from app.core.money import money_str
 from app.core.version_cache import cached_response
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.sharedcard.ctx import Ctx, ctx_dep
@@ -143,7 +143,7 @@ def _money(value) -> str:
         value = _decimal(value)
         if value is None:
             return ""
-    return str(value.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING))
+    return money_str(value)
 
 
 def _decimal(value):
@@ -821,7 +821,7 @@ def _amount_key(value):
     number = _decimal(value)
     if number is None:
         return ""
-    return str(number.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING))
+    return _money(number)
 
 
 def _row_signature(row):
