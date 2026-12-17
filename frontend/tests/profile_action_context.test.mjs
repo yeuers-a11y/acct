@@ -3,7 +3,9 @@
  *
  * 两个入口都要防止连点重复提交；密码请求提交时固定三项输入。请求在途若已
  * 切换账号/退出，旧响应不得改新会话资料，也不得弹出旧账号的提示、登出或
- * 跳转。保存期间对应表单控件同步禁用，避免响应覆盖刚输入的新值。
+ * 跳转。离页后姓名只更新共享会话、不改旧页输入或提示；密码仍须清本地会话
+ * 并回登录页，但不再弹旧页提醒。保存期间对应表单控件同步禁用，避免响应
+ * 覆盖刚输入的新值。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -92,8 +94,12 @@ function makeHarness(handlers = {}) {
       profile, pwd, savingName, savingPwd, store, authApi, ElMessage,
       ElMessageBox, router,
     } = deps
+    let alive = true
     ${['saveName', 'savePassword'].map(grabFn).join('\n')}
-    return { saveName, savePassword }
+    return {
+      saveName, savePassword,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -203,6 +209,84 @@ await test('密码请求晚回时已换账号，不弹提示、不登出当前�
   assert.deepEqual(page.calls.pushes, [])
   assert.deepEqual(page.calls.errors, [])
   assert.equal(page.savingPwd.value, false)
+})
+
+console.log('== 离页后的资料保存 ==')
+
+await test('姓名请求在途离页，只更新共享会话不改旧页输入或提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ profile: () => reply.promise })
+  page.profile.real_name = '  新名  '
+  const running = page.functions.saveName()
+  page.profile.real_name = '离页时的页面值'
+
+  page.functions.unmount()
+  reply.resolve({ real_name: '新名' })
+  await running
+
+  assert.deepEqual(page.calls.applies, [{ real_name: '新名' }])
+  assert.equal(page.profile.real_name, '离页时的页面值')
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.savingName.value, false)
+})
+
+await test('姓名请求离页后才失败，不向新页面弹错误提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ profile: () => reply.promise })
+  page.profile.real_name = '新名'
+  const running = page.functions.saveName()
+
+  page.functions.unmount()
+  reply.reject(new Error('保存失败'))
+  await running
+
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.savingName.value, false)
+})
+
+await test('修改密码成功时已离页，不弹旧页提醒但仍退出并回登录页', async () => {
+  const reply = deferred()
+  const page = makeHarness({ password: () => reply.promise })
+  Object.assign(page.pwd, {
+    current_password: 'old-pass', new_password: 'new-pass', confirm: 'new-pass',
+  })
+  const running = page.functions.savePassword()
+
+  page.functions.unmount()
+  reply.resolve({})
+  await running
+
+  assert.equal(page.calls.alerts, 0)
+  assert.deepEqual(page.calls.logouts, [{ remote: false }])
+  assert.deepEqual(page.calls.pushes, ['/login'])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.savingPwd.value, false)
+})
+
+await test('修改密码请求离页后才失败，不再弹旧密码错误提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ password: () => reply.promise })
+  Object.assign(page.pwd, {
+    current_password: 'old-pass', new_password: 'new-pass', confirm: 'new-pass',
+  })
+  const running = page.functions.savePassword()
+
+  page.functions.unmount()
+  reply.reject(new Error('修改失败'))
+  await running
+
+  assert.equal(page.calls.alerts, 0)
+  assert.deepEqual(page.calls.logouts, [])
+  assert.deepEqual(page.calls.pushes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.savingPwd.value, false)
+})
+
+await test('个人资料页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('保存期间对应输入框和按钮同步禁用', () => {

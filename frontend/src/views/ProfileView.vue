@@ -87,7 +87,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, watch } from 'vue'
+import { onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as authApi from '@/api/auth'
@@ -101,12 +101,17 @@ const pwd = reactive({ current_password: '', new_password: '', confirm: '' })
 const savingName = ref(false)
 const savingPwd = ref(false)
 
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
+
 watch(() => store.user?.real_name,
   (v) => { if (v != null) profile.real_name = v },
   { immediate: true })
 
 async function saveName() {
-  if (savingName.value) return
+  if (!alive || savingName.value) return
   const userId = store.user?.id
   if (!userId) return
   const name = (profile.real_name || '').trim()
@@ -115,10 +120,11 @@ async function saveName() {
     const data = await authApi.updateProfile({ real_name: name })
     if (store.user?.id !== userId) return
     store.applyProfile(data)
+    if (!alive) return
     profile.real_name = data?.real_name ?? name
     ElMessage.success('姓名已保存')
   } catch (e) {
-    if (store.user?.id === userId) {
+    if (alive && store.user?.id === userId) {
       ElMessage.error(e?.response?.data?.detail || '保存失败')
     }
   } finally {
@@ -127,7 +133,7 @@ async function saveName() {
 }
 
 async function savePassword() {
-  if (savingPwd.value) return
+  if (!alive || savingPwd.value) return
   if (pwd.new_password !== pwd.confirm) {
     ElMessage.error('两次输入的新密码不一致')
     return
@@ -143,16 +149,18 @@ async function savePassword() {
       new_password: newPassword
     })
     if (store.user?.id !== userId) return
-    await ElMessageBox.alert(
-      '密码已修改。这个账号所有在用令牌都已作废（包括这一次的），请用新密码重新登录。',
-      '请重新登录',
-      { confirmButtonText: '去登录' }
-    ).catch(() => {})
+    if (alive) {
+      await ElMessageBox.alert(
+        '密码已修改。这个账号所有在用令牌都已作废（包括这一次的），请用新密码重新登录。',
+        '请重新登录',
+        { confirmButtonText: '去登录' }
+      ).catch(() => {})
+    }
     if (store.user?.id !== userId) return
     store.logout({ remote: false })
     router.push('/login')
   } catch (e) {
-    if (store.user?.id === userId) {
+    if (alive && store.user?.id === userId) {
       ElMessage.error(e?.response?.data?.detail || '修改失败')
     }
   } finally {
