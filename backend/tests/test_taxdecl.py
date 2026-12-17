@@ -734,6 +734,22 @@ def test_接口_删除存档(client, auth, book, admin_user, db):
                      .where(TaxDeclaration.id == row.id)) is None
 
 
+def test_接口_越界存档编号在请求层拒绝(client, auth, book):
+    resp = client.delete("/api/taxdecl/declarations/2147483648",
+                         params={"book_id": book.id}, headers=auth)
+    assert resp.status_code == 422
+
+
+@pytest.mark.parametrize("method", ["get", "put"])
+def test_接口_越界设置年度在请求层拒绝(client, auth, book, method):
+    kwargs = {"json": {"items": {"vat": ["222102"]}}} if method == "put" else {}
+    resp = getattr(client, method)(
+        "/api/taxdecl/settings",
+        params={"book_id": book.id, "year": 2147483648},
+        headers=auth, **kwargs)
+    assert resp.status_code == 422
+
+
 def test_接口_不是申报表的文件被明确拒掉(client, auth, book):
     resp = client.post("/api/taxdecl/declarations", params={"book_id": book.id},
                        headers=auth,

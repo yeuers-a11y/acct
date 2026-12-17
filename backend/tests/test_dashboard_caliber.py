@@ -243,6 +243,12 @@ def _get(client, auth, book, **params):
     return r.json()
 
 
+def test_工作台接口越界年度在请求层拒绝(client, auth, book):
+    r = client.get(f"/api/books/{book.id}/dashboard", headers=auth,
+                   params={"year": 2147483648})
+    assert r.status_code == 422
+
+
 def test_工作台整屏固定同一数据库快照(db, book, monkeypatch):
     from sqlalchemy import select, update
 

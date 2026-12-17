@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import (APIRouter, Depends, File, HTTPException, Query, Response,
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.accounting.capabilities import upload_read
+from app.api.schemas import DbId, DbInt
 from app.core.db import get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.uploads import UploadTooLarge
@@ -55,7 +57,7 @@ def upload(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
 
 
 @router.delete("/declarations/{declaration_id}")
-def remove(declaration_id: int, book: Book = Depends(get_my_book),
+def remove(declaration_id: DbId, book: Book = Depends(get_my_book),
            db: Session = Depends(get_db),
            _write=Depends(require_book_write)) -> dict:
     service.remove(db, book.id, declaration_id)
@@ -69,7 +71,7 @@ def compare(book: Book = Depends(get_my_book), db: Session = Depends(get_db)) ->
 
 @router.get("/settings")
 def get_settings(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-                 year: int | None = Query(
+                 year: DbInt | None = Query(
                      None, description="会计年度；不传取账套当前在记的那一年")) -> dict:
     """科目设置：哪一项比对该看哪个科目。
 
@@ -81,9 +83,10 @@ def get_settings(book: Book = Depends(get_my_book), db: Session = Depends(get_db
 
 
 @router.put("/settings")
-def put_settings(payload: AccountSettingsIn, book: Book = Depends(get_my_book),
+def put_settings(payload: AccountSettingsIn,
+                 year: Annotated[DbInt, Query(description="会计年度；0 = 所有年度通用")],
+                 book: Book = Depends(get_my_book),
                  db: Session = Depends(get_db),
-                 year: int = Query(..., description="会计年度；0 = 所有年度通用"),
                  _write=Depends(require_book_write)) -> dict:
     """改科目设置（覆盖式：给了哪几项就改哪几项）。
 

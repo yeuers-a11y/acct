@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import dashboard as svc
 from app.accounting.years import resolve_year
+from app.api.schemas import DbInt
 from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_my_book
 from app.core.money import MONEY_ROUNDING, money_str
@@ -181,7 +182,7 @@ def _mom_base(months: list[dict], idx: int, prior: Optional[list[dict]] = None) 
 def overview(book_id: int,
               book: Book = Depends(get_my_book),
               db: Session = Depends(get_db),
-              year: Optional[int] = Query(None),
+              year: Optional[DbInt] = Query(None),
               period: Optional[str] = Query(None),
               level: int = Query(2, ge=1, le=3),
               request: Request = None):
