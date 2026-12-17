@@ -26,8 +26,10 @@ _HTML_TABLE = re.compile(r"<table[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 _HTML_ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 #: 一行里的一个格子（``th`` 是表头格）。
 _HTML_CELL = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
-#: 其余标签（``span`` / ``br`` / ``sup`` 之类）—— 只取里面的文字。
+#: 其余标签（``span`` / ``sup`` 之类）—— 只取里面的文字。
 _HTML_TAG = re.compile(r"<[^>]+>")
+#: HTML 里的格内换行。它表示同一格里的排版折行，不是词间空格。
+_HTML_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
 
 
 def find_tables(markdown: str) -> list[str]:
@@ -40,7 +42,8 @@ def cell_text(cell_html: str) -> str:
 
     **格内换行不加分隔符** —— 见模块开头的坑 3。
     """
-    text = _HTML_TAG.sub(" ", cell_html)
+    text = _HTML_BREAK.sub("", cell_html)
+    text = _HTML_TAG.sub(" ", text)
     text = html.unescape(text)
     # OCR 用**字面的两个字符** ``\n`` 表示格内换行（不是真换行），
     # 两者都要处理 —— 只当真换行的话，格子里会留下「1805\n0.00」这么
