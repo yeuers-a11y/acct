@@ -34,8 +34,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.mcp.errors import McpForbiddenError
+from app.mcp import audit as audit_mod
 from app.mcp.tools import base as base_mod
-from app.mcp import audit as mcp_audit
+
 from app.models import AuditLog
 from tests.mcp_helpers import make_ctx, make_principal
 
@@ -161,8 +162,9 @@ def test_audit_retries_with_null_book_id_in_row(monkeypatch):
     factory = _FakeSessionFactory(first_audit_fails=True)
     calls: list[dict] = []
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
     monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", True)
-    monkeypatch.setattr(base_mod, "log_read",
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: calls.append(kwargs))
 
     principal = make_principal(user_id=7, username="mcp_tester")
@@ -188,8 +190,9 @@ def test_audit_does_not_retry_when_write_succeeds(monkeypatch):
     factory = _FakeSessionFactory(first_audit_fails=False)
     calls: list[dict] = []
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
     monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", True)
-    monkeypatch.setattr(base_mod, "log_read",
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: calls.append(kwargs))
 
     principal = make_principal(user_id=7, username="mcp_tester")
@@ -208,8 +211,9 @@ def test_audit_does_not_swallow_unrelated_integrity_error(monkeypatch):
         first_audit_fails=True, constraint_name="ck_audit_other")
     calls: list[dict] = []
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
     monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", True)
-    monkeypatch.setattr(base_mod, "log_read",
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: calls.append(kwargs))
 
     principal = make_principal(user_id=7, username="mcp_tester")
@@ -227,8 +231,8 @@ def test_audit_batch_does_not_split_for_unrelated_integrity_error(monkeypatch):
     factory = _FakeSessionFactory(
         first_audit_fails=True, constraint_name="ck_audit_other")
     calls: list[dict] = []
-    monkeypatch.setattr(mcp_audit, "SessionLocal", factory)
-    monkeypatch.setattr(mcp_audit, "log_read",
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: calls.append(kwargs))
     principal = make_principal(user_id=7, username="mcp_tester")
     item = {
@@ -239,7 +243,7 @@ def test_audit_batch_does_not_split_for_unrelated_integrity_error(monkeypatch):
         "args": {},
     }
 
-    mcp_audit._flush_batch([item, dict(item, request_id="batch-2")])
+    audit_mod._flush_batch([item, dict(item, request_id="batch-2")])
 
     assert len(calls) == 2
     assert len(factory.audit_sessions) == 1
@@ -250,8 +254,9 @@ def test_audit_skipped_when_switch_off(monkeypatch):
     factory = _FakeSessionFactory(first_audit_fails=False)
     calls: list[dict] = []
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
     monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", False)
-    monkeypatch.setattr(base_mod, "log_read",
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: calls.append(kwargs))
 
     principal = make_principal(user_id=7, username="mcp_tester")

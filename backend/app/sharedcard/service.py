@@ -3093,7 +3093,7 @@ def catalog(ctx: Ctx = Depends(ctx_dep), request: Request = None):
         })
     return {"books": books}
 
-def _cards_snapshot(ctx: Ctx, *, review_counts: bool):
+def _cards_snapshot(ctx: Ctx, *, review_counts: bool, statements: bool = True):
     """卡列表。
 
     每张卡带上：成员数、最近一份对账单的收支与待复核数。
@@ -3105,6 +3105,10 @@ def _cards_snapshot(ctx: Ctx, *, review_counts: bool):
 
     ``review_counts=False`` 时**不读归属表**：工作台要的「已归属 / 待复核」
     角标对 MCP 的资金卡清单没有意义，而归属行往往比卡本身多两个数量级。
+
+    ``statements=False`` 时**连对账单表也不读**，``summary`` 恒为空：只要卡与
+    成员的调用方（MCP 全局检索按卡名/成员定位资金卡）用不上「最近一份对账单」，
+    而为了挑出那一份要把每张卡的**全部**对账单行读回来。
     """
     _require_caps()
     books = _books(ctx)
@@ -3114,8 +3118,8 @@ def _cards_snapshot(ctx: Ctx, *, review_counts: bool):
     stmts_by_card = {}
     for row in _read_across(ctx, MEMBER_TABLE, books=books):
         members_by_card.setdefault(int(row.get("card_id") or 0), []).append(row)
-    for row in _read_across(ctx, STMT_TABLE, books=books, order_by="period_end desc",
-                            sort_key=_book_only_key(books)):
+    for row in (_read_across(ctx, STMT_TABLE, books=books, order_by="period_end desc",
+                             sort_key=_book_only_key(books)) if statements else ()):
         stmts_by_card.setdefault(int(row.get("card_id") or 0), []).append(row)
     # 每张卡最近的一份对账单（**跨账套**按 period_end 取最大 —— 不是取
     # 第一本账的那一份）。
@@ -3248,13 +3252,14 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
     return _cards_snapshot(ctx, review_counts=True)
 
 
-def list_cards_for_mcp(ctx: Ctx):
+def list_cards_for_mcp(ctx: Ctx, *, statements: bool = True):
     """卡列表（MCP 用：只要卡、启用成员与「有没有对账单」）。
 
     MCP 的 ``list_fund_sources`` 每次会话都会调一次；它不展示待复核角标，
-    所以不必读归属表（那是这个查询里最大的一组行）。
+    所以不必读归属表（那是这个查询里最大的一组行）。``statements=False``
+    连「最近一份对账单」也不要（见 ``_cards_snapshot``）。
     """
-    return _cards_snapshot(ctx, review_counts=False)
+    return _cards_snapshot(ctx, review_counts=False, statements=statements)
 
 
 def create_card(payload: dict, ctx: Ctx = Depends(ctx_dep)):

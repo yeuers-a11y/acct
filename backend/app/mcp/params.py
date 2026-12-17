@@ -17,7 +17,8 @@ from typing import Any, Iterable, Optional, Union
 
 from sqlalchemy.orm import Session
 
-from app.mcp.auth import McpPrincipal, accessible_books, require_book
+from app.mcp.auth import (McpPrincipal, accessible_books, require_book,
+                          require_book_with_link)
 from app.mcp.errors import McpBadRequest, McpNotFoundError
 
 _ALIAS_SPLIT_RE = re.compile(r"[,，;；、\r\n\t]+")
@@ -176,15 +177,10 @@ def resolve_book_ref(
       「精确名/公司名/别名 → 唯一子串」解析；
       多命中或零命中均返回带候选清单的结构化错误，供 agent 一步纠偏。
     """
-    if isinstance(book, bool):
-        raise McpBadRequest("book 必须是账套 id（整数）或账套名称关键词")
-    if isinstance(book, int):
-        return require_book(db, principal, book)
-    raw = str(book or "").strip()
-    if not raw:
-        raise McpBadRequest("book 不能为空：请传账套 id 或账套名称关键词")
-    if raw.isascii() and raw.isdigit():
-        return require_book(db, principal, int(raw))
+    book_id = _book_id_literal(book)
+    if book_id is not None:
+        return require_book(db, principal, book_id)
+    raw = str(book).strip()
 
     # **不按归档过滤**：归档只管界面显示，数据侧一律纳入。
     rows = accessible_books(db, principal)
@@ -228,6 +224,39 @@ def resolve_book_ref(
     )
 
 
+def _book_id_literal(book: Union[int, str]) -> Optional[int]:
+    """``book`` 是账套 id（整数或纯 ASCII 数字串）时返回它，是名称关键词时返回 ``None``。
+
+    ``bool`` 与空值直接报 400：``True`` 在 Python 里是 ``1``，不能被当成账套 1。
+    """
+    if isinstance(book, bool):
+        raise McpBadRequest("book 必须是账套 id（整数）或账套名称关键词")
+    if isinstance(book, int):
+        return int(book)
+    raw = str(book or "").strip()
+    if not raw:
+        raise McpBadRequest("book 不能为空：请传账套 id 或账套名称关键词")
+    if raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def resolve_book_ref_with_link(
+    db: Session,
+    principal: McpPrincipal,
+    book: Union[int, str],
+) -> tuple[Any, Any]:
+    """同 :func:`resolve_book_ref`，但把授权行（``role``）一并带回：``(book, link)``。
+
+    按 id 引用时**一条 JOIN** 同时拿到账套与授权行（``require_book_with_link``）；
+    按名称引用时先在已授权账套里解析出 id，再取授权行。
+    """
+    book_id = _book_id_literal(book)
+    if book_id is None:
+        book_id = int(resolve_book_ref(db, principal, book).id)
+    return require_book_with_link(db, principal, book_id)
+
+
 def resolve_book_refs(
     db: Session,
     principal: McpPrincipal,
@@ -249,6 +278,7 @@ def resolve_book_refs(
 __all__ = [
     "normalize_tool_arguments",
     "resolve_book_ref",
+    "resolve_book_ref_with_link",
     "resolve_book_refs",
     "unwrap_item",
     "unwrap_item_list",

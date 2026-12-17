@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Optional
 
@@ -244,14 +245,20 @@ class AcctMCPServer(MCPServer):
         if cached is not None:
             return cached
         tools = await super().list_tools()
+        compact = pipeline.compact_enabled()
         visible = []
         for tool in tools:
             if hidden and tool.name in hidden:
                 continue
             tool.output_schema = None
             if isinstance(tool.input_schema, dict):
+                # **先深拷贝再裁剪。** SDK 构造 ``MCPTool`` 时只浅拷贝了顶层：
+                # 嵌套的属性字典仍是工具注册表里 ``Tool.parameters`` 的同一批对象，
+                # 原地裁剪会顺手改掉注册表（``allowed_arguments``、``batch_query``
+                # 的校验都读它）。每个缓存键只做一次，代价可以忽略。
+                tool.input_schema = copy.deepcopy(tool.input_schema)
                 _strip_schema_titles(tool.input_schema)
-            if pipeline.compact_enabled() and tool.description:
+            if compact and tool.description:
                 # 说明是按出参模型字段名写的；默认发出去的是紧凑格式，名字跟着换
                 # （与 notes 同一张表，见 ``compact._NOTE_FIELD_NAMES``）。
                 from app.mcp.compact import rename_output_fields

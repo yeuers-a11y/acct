@@ -139,16 +139,18 @@ def _shared_chain_issues(issues: list[dict], rows: list[dict]) -> tuple[list[dic
     return views, broken, unverifiable
 
 
-def _shared_card_of_subject(tc, book_id: int, subject_id: int) -> Optional[dict]:
+def _shared_card_of_subject(tc, book_id: int, subject_code: Optional[str]) -> Optional[dict]:
+    """这个科目是否登记在某张共享卡上。
+
+    ``subject_code`` 由 ``_resolve_fund_target`` 带回（科目不属于该账套时为 ``None``）
+    —— 那一步已经把科目行读出来了，这里不再按 id 回库查一遍编码。
+    """
+    if not subject_code:
+        return None
     try:
         from app.mcp.tools.sharedcard import card_for_subject
 
-        subj_code = tc.db.scalar(
-            select(Subject.code).where(Subject.id == subject_id, Subject.book_id == book_id)
-        )
-        if not subj_code:
-            return None
-        return card_for_subject(tc, book_id, subj_code)
+        return card_for_subject(tc, book_id, subject_code)
     except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
         return None
 
@@ -633,7 +635,7 @@ def get_fund_line(
     redirected = False
     redirected_card_name: Optional[str] = None
     if kind == "ACCOUNT":
-        card = _shared_card_of_subject(tc, target["book"].id, target["subject_id"])
+        card = _shared_card_of_subject(tc, target["book"].id, target.get("subject_code"))
         if card is not None:
             if statuses is not None:
                 raise McpBadRequest("该科目属于共享卡，整张卡不支持 row_status 筛选，请省略该参数。")

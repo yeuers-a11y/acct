@@ -12,25 +12,26 @@
   - ``cwq://artifacts/{artifact_id}``      —— 溢出大结果文件原文（强校验当前用户归属）
 
 **权限守卫**：所有读取业务数据的资源均从 ``current_request_capability()`` 取当前 HTTP
-已鉴权主体 ``principal``，并走与工具完全一致的 ``resolve_book_ref`` / ``require_book_access``
+已鉴权主体 ``principal``，并走与工具完全一致的 ``resolve_book_ref`` / ``require_book_with_link``
 与 artifact 归属校验；未鉴权上下文直接拒绝。
 """
 from __future__ import annotations
 
 import json
-import os
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
-from app.core.config import settings
+from mcp.server.mcpserver.exceptions import ResourceError
+
 from app.core.db import SessionLocal
 from app.mcp import artifacts
 from app.mcp.asgi import current_request_capability
-from app.mcp.audit import Timer, enqueue_read_audit, write_read_audit_sync
-from app.mcp.auth import McpPrincipal, require_book_access
+from app.mcp.audit import Timer, record_read_audit
+from app.mcp.auth import McpPrincipal
 from app.mcp.compact import render_compact
-from app.mcp.errors import McpAuthError, McpError
-from app.mcp.params import resolve_book_ref
+from app.mcp.errors import McpAuthError, McpError, to_mcp_error
+from app.mcp.params import resolve_book_ref, resolve_book_ref_with_link
 from app.mcp.tools.base import _apply_statement_timeout
 from app.mcp.tools.books import (
     build_book_overview_payload,
@@ -124,11 +125,25 @@ class _ResourceToolContext:
     request: Any = None
 
 
+@dataclass
+class _ResourceRead:
+    """一次资源读取的运行状态：读取函数往里填账套与条数，审计从这里取。"""
+
+    principal: McpPrincipal
+    db: Any = None
+    book_id: Optional[int] = None
+    result_count: Optional[int] = None
+
+    @property
+    def tc(self) -> _ResourceToolContext:
+        return _ResourceToolContext(db=self.db, principal=self.principal)
+
+
 def _require_principal() -> McpPrincipal:
     cap = current_request_capability()
     principal = cap.get("principal") if isinstance(cap, dict) else None
     if not isinstance(principal, McpPrincipal):
-        raise McpAuthError("读取 MCP 资源需要有效的 Bearer 令牌鉴权上下文")
+        raise _resource_error(McpAuthError("读取 MCP 资源需要有效的 Bearer 令牌鉴权上下文"))
     return principal
 
 
@@ -142,69 +157,70 @@ def _open_readonly_db():
     return db
 
 
-def _audit_resource_read(
-    principal: McpPrincipal,
-    *,
-    resource_name: str,
-    book_id: Optional[int] = None,
-    args: Optional[dict[str, Any]] = None,
-    result_count: Optional[int] = None,
-    elapsed_ms: int = 0,
-    error_code: Optional[str] = None,
-) -> None:
-    """将 MCP Resource 读取写入与工具同一套的 ``audit_log``。"""
-    if not settings.mcp_audit_reads:
-        return
-    payload = {
-        "request_id": "-",
-        "principal": principal,
-        "tool": f"resource:{resource_name}",
-        "book_id": book_id,
-        "args": dict(args or {}),
-        "result_count": result_count,
-        "elapsed_ms": elapsed_ms,
-        "error_code": error_code,
-    }
-    use_async = (
-        bool(getattr(settings, "mcp_audit_reads_async", True))
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-    )
-    if use_async:
-        enqueue_read_audit(payload)
-    else:
-        write_read_audit_sync(payload)
+def _resource_error(err: McpError) -> ResourceError:
+    """资源读取失败一律以 ``ResourceError("[code] message")`` 抛给 SDK。
+
+    **为什么必须是 ``ResourceError``。** SDK 只把 ``ResourceError`` 的文案转给客户端
+    （``-32603`` + 原文，服务端按 INFO 记一行）；其它异常一律当崩溃：客户端只拿到
+    「Error creating resource from template cwq://…」，服务端打 ERROR 栈。从前这里
+    抛 ``ValueError`` —— 「账套不存在 / 无权读取」这类 agent 能据以纠偏的话一句都
+    到不了客户端，正常的拒绝还在日志里冒充崩溃。
+    """
+    return ResourceError(f"[{err.code}] {err.message}")
+
+
+@contextmanager
+def _resource_read(resource_name: str, *, args: Optional[dict[str, Any]] = None,
+                   with_db: bool = True) -> Iterator[_ResourceRead]:
+    """一次资源读取的公共骨架：取主体 → 开只读会话 → 读 → 关会话 → 写审计。
+
+    **任何失败都在审计里看得出来。** 从前五个读取函数各写一遍 try/finally，只认
+    ``McpError``：语句超时、库错误这类异常落审计时 ``error_code`` 是空的、有两处
+    还把 ``result_count`` 记成 1 —— 一次失败的读取在审计里长得和成功一样。现在
+    非 ``McpError`` 按 ``to_mcp_error`` 翻成错误码（内部错误只给请求号，不漏库原文），
+    客户端中途断开记 ``cancelled``（与工具的 ``tool_context`` 同一口径）。
+    """
+    principal = _require_principal()
+    timer = Timer()
+    read = _ResourceRead(principal=principal)
+    error_code: Optional[str] = None
+    try:
+        # 开会话也在 try 里：取不到连接（池满超时）同样要翻成错误码、进审计。
+        if with_db:
+            read.db = _open_readonly_db()
+        yield read
+    except Exception as exc:
+        err = to_mcp_error(exc)
+        error_code = err.code
+        raise _resource_error(err) from exc
+    except BaseException:
+        error_code = "cancelled"
+        raise
+    finally:
+        if read.db is not None:
+            read.db.close()
+        record_read_audit({
+            "request_id": "-",
+            "principal": principal,
+            "tool": f"resource:{resource_name}",
+            "book_id": read.book_id,
+            "args": dict(args or {}),
+            "result_count": read.result_count if error_code is None else None,
+            "elapsed_ms": timer.elapsed_ms,
+            "error_code": error_code,
+        })
 
 
 def _read_book_resource(book_id: str, sections: list[str], *, resource_name: str = "book_overview") -> str:
-    principal = _require_principal()
-    timer = Timer()
-    db = _open_readonly_db()
-    resolved_book_id: Optional[int] = None
-    result_count: Optional[int] = None
-    error_code: Optional[str] = None
-    try:
-        book = resolve_book_ref(db, principal, book_id)
-        resolved_book_id = int(book.id)
-        link = require_book_access(db, principal, book.id)
-        tc = _ResourceToolContext(db=db, principal=principal)
-        payload = build_book_overview_payload(tc, book, link=link, include=sections)
+    with _resource_read(resource_name, args={"book": book_id, "include": sections}) as read:
+        book, link = resolve_book_ref_with_link(read.db, read.principal, book_id)
+        read.book_id = int(book.id)
+        payload = build_book_overview_payload(read.tc, book, link=link, include=sections)
         payload["caliber"] = "book_overview"
-        result_count = len(payload.get("periods") or []) or len(payload.get("fund_sources") or []) or len(payload.get("years") or [])
+        read.result_count = (len(payload.get("periods") or [])
+                             or len(payload.get("fund_sources") or [])
+                             or len(payload.get("years") or []))
         return render_compact(payload, tool_name="get_book_overview")
-    except McpError as exc:
-        error_code = exc.code
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    finally:
-        db.close()
-        _audit_resource_read(
-            principal,
-            resource_name=resource_name,
-            book_id=resolved_book_id,
-            args={"book": book_id, "include": sections},
-            result_count=result_count,
-            elapsed_ms=timer.elapsed_ms,
-            error_code=error_code,
-        )
 
 
 def read_caliber_guide() -> str:
@@ -214,34 +230,17 @@ def read_caliber_guide() -> str:
 
 def read_books_directory() -> str:
     """读取当前账号已授权账套的紧凑清单。"""
-    principal = _require_principal()
-    timer = Timer()
-    db = _open_readonly_db()
-    result_count: Optional[int] = None
-    error_code: Optional[str] = None
-    try:
+    with _resource_read("books_directory") as read:
         items, notes = build_books_list_payload(
-            db, principal, keyword=None, brief=True,
+            read.db, read.principal, keyword=None, brief=True,
         )
-        result_count = len(items)
+        read.result_count = len(items)
         return render_compact({
             "caliber": "navigation",
             "notes": notes,
             "items": items,
             "total": len(items),
         }, tool_name="list_books")
-    except McpError as exc:
-        error_code = exc.code
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    finally:
-        db.close()
-        _audit_resource_read(
-            principal,
-            resource_name="books_directory",
-            result_count=result_count,
-            elapsed_ms=timer.elapsed_ms,
-            error_code=error_code,
-        )
 
 
 def read_book_overview_resource(book_id: str) -> str:
@@ -251,33 +250,15 @@ def read_book_overview_resource(book_id: str) -> str:
 
 def read_book_notes_resource(book_id: str) -> str:
     """读取指定账套的长期口径备忘原文（Markdown）。"""
-    principal = _require_principal()
-    timer = Timer()
-    db = _open_readonly_db()
-    resolved_book_id: Optional[int] = None
-    error_code: Optional[str] = None
-    try:
-        book = resolve_book_ref(db, principal, book_id)
-        resolved_book_id = int(book.id)
+    with _resource_read("book_notes", args={"book": book_id}) as read:
+        book = resolve_book_ref(read.db, read.principal, book_id)
+        read.book_id = int(book.id)
+        read.result_count = 1
         notes_text = (getattr(book, "accounting_notes", "") or "").strip()
         header = f"# 账套口径备忘：{book.name}（book_id={book.id}）\n\n"
         if not notes_text:
             return header + "（当前尚未记录账套口径备忘）\n"
         return header + notes_text + "\n"
-    except McpError as exc:
-        error_code = exc.code
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    finally:
-        db.close()
-        _audit_resource_read(
-            principal,
-            resource_name="book_notes",
-            book_id=resolved_book_id,
-            args={"book": book_id},
-            result_count=1 if error_code is None else None,
-            elapsed_ms=timer.elapsed_ms,
-            error_code=error_code,
-        )
 
 
 def read_book_periods_resource(book_id: str) -> str:
@@ -287,18 +268,11 @@ def read_book_periods_resource(book_id: str) -> str:
 
 def read_book_fund_sources_resource(book_id: str) -> str:
     """读取指定账套的资金源清单（1002 普通账户 + 所属跨账套共享卡）。"""
-    principal = _require_principal()
-    timer = Timer()
-    db = _open_readonly_db()
-    resolved_book_id: Optional[int] = None
-    result_count: Optional[int] = None
-    error_code: Optional[str] = None
-    try:
-        book = resolve_book_ref(db, principal, book_id)
-        resolved_book_id = int(book.id)
-        tc = _ResourceToolContext(db=db, principal=principal)
-        sources, cov, notes = build_fund_sources_section(tc, book)
-        result_count = len(sources)
+    with _resource_read("book_fund_sources", args={"book": book_id}) as read:
+        book = resolve_book_ref(read.db, read.principal, book_id)
+        read.book_id = int(book.id)
+        sources, cov, notes = build_fund_sources_section(read.tc, book)
+        read.result_count = len(sources)
         return render_compact({
             "caliber": "fund_sources",
             "book_id": book.id,
@@ -307,42 +281,15 @@ def read_book_fund_sources_resource(book_id: str) -> str:
             "fund_sources": sources,
             "fund_coverage": cov,
         }, tool_name="fund_sources")
-    except McpError as exc:
-        error_code = exc.code
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    finally:
-        db.close()
-        _audit_resource_read(
-            principal,
-            resource_name="book_fund_sources",
-            book_id=resolved_book_id,
-            args={"book": book_id},
-            result_count=result_count,
-            elapsed_ms=timer.elapsed_ms,
-            error_code=error_code,
-        )
 
 
 def read_artifact_resource(artifact_id: str) -> str:
     """按归属权限读取已落盘的大结果 JSON 原文。"""
-    principal = _require_principal()
-    timer = Timer()
-    error_code: Optional[str] = None
-    try:
-        payload = artifacts.read_artifact_raw(artifact_id, owner_user_id=principal.user_id)
+    with _resource_read("artifact_payload", args={"artifact_id": artifact_id},
+                        with_db=False) as read:
+        payload = artifacts.read_artifact_raw(artifact_id, owner_user_id=read.principal.user_id)
+        read.result_count = 1
         return json.dumps(payload, ensure_ascii=False)
-    except McpError as exc:
-        error_code = exc.code
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    finally:
-        _audit_resource_read(
-            principal,
-            resource_name="artifact_payload",
-            args={"artifact_id": artifact_id},
-            result_count=1 if error_code is None else None,
-            elapsed_ms=timer.elapsed_ms,
-            error_code=error_code,
-        )
 
 
 def register(server) -> None:

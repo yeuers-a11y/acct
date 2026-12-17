@@ -25,13 +25,11 @@
 from __future__ import annotations
 
 import re
-import threading
-import weakref
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, NamedTuple, Optional
 
-from sqlalchemy import Text, cast, literal, or_, select, tuple_
+from sqlalchemy import Text, cast, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from app.accounting.organize import CASH_SUBJECT_PREFIXES, cash_flow_kind
@@ -39,6 +37,7 @@ from app.core.config import settings
 from app.core.money import money_str as _money_str
 from app.ledger.cache import cache_for
 from app.ledger.engine import orient as _orient
+from app.mcp.memo import SESSION_MEMO_KEY, session_memo
 from app.models import Book, Period, Subject, Voucher
 
 #: 科目类别的中文映射。**以 ``api/subjects.py`` 为准** —— 那是界面上显示的
@@ -115,11 +114,13 @@ def resolve_year(db: Session, book: Book, year: Optional[int]) -> int:
     每年 1 月 1 日的 8 小时窗口里北京时间已经跨年、UTC 还没跨年；而一本
     2026 年建的账补录 2025 年的分录时，「本年」算的也应该是 2026。
     """
-    from app.accounting.periods import current_accounting_year
-
     if year is not None:
         return int(year)
-    return int(current_accounting_year(db, book))
+    # 「最近一期有凭证的期间」的年度 —— 与 ``current_accounting_year`` 的
+    # ``max(period.year) JOIN voucher`` 同一个答案（``ord`` 与年月同序），
+    # 但与 :func:`current_period` 共用同一次查询（会话内只查一次）。
+    latest = latest_voucher_period(db, book.id)
+    return int(latest.year) if latest is not None else int(book.start_year)
 
 
 def known_years(db: Session, book_id: int) -> list[int]:
@@ -129,75 +130,66 @@ def known_years(db: Session, book_id: int) -> list[int]:
     自动铺的，而科目表可能还没有（初始化没做完）。agent 问「有哪些年」时
     拿到的是「哪些年的账能查」。
     """
-    rows = db.scalars(
-        select(Subject.year).where(Subject.book_id == book_id).distinct()
-    ).all()
-    return sorted({int(y) for y in rows}, reverse=True)
+    return sorted(subject_counts_by_year(db, book_id), reverse=True)
+
+
+def subject_counts_by_year(db: Session, book_id: int) -> dict[int, int]:
+    """各年度科目表的科目数（``{year: n}``）。**同一次请求内只查一次。**
+
+    「有哪些年度」（:func:`known_years`）与「每年多少科目」本是同一次分组，
+    账套总览两样都要。
+    """
+    rows = session_memo(db, ("subject_counts_by_year", int(book_id)), lambda: db.execute(
+        select(Subject.year, func.count(Subject.id))
+        .where(Subject.book_id == book_id)
+        .group_by(Subject.year)
+    ).all())
+    return {int(y): int(n) for y, n in rows}
 
 
 # --------------------------------------------------------------------- 期间
 
-#: **单次请求内**的「这个账套的全部期间」结果。键是 ``(会话 id, book_id)``，
-#: 值里存着会话的**弱引用**。
-#:
-#: **为什么是弱引用而不是会话本身。** 值里存会话本身会**持有强引用**，于是
-#: 那个会话永远不会被 GC：MCP 每次调用开一个会话、用完就关，可缓存把它攥在
-#: 手里不放，``_session_alive`` 于是恒为真、清理逻辑一次都不生效 —— 实测连着
-#: 调 120 次 ``ledger_balance``，这个字典从 0 条涨到 120 条，**一个都没清掉**。
-#: 换成弱引用之后，会话一关就被回收，条目随之失效，清理才真的起作用。
-#:
-#: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
-#: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
-#: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
-#:
-#: **为什么只缓存一次请求、不跨请求。** 期间表会被加年度、结账、反结账改；
-#: 跨请求缓存会让 agent 拿到一份「上个月还存在」的期间清单。所以绝不能做带
-#: TTL 的跨请求缓存。
-#:
-#: **为什么要缓存。** 一次工具调用里「这个账套有哪些期间」会被问好几遍：
-#: ``ledger_balance`` 先 ``all_periods`` 拿年度范围、算结转窗口时又要一次；
-#: ``accounting_context`` 同样两遍。实测 ``ledger_balance`` 一次调用发 19 条
-#: SQL，其中 3 条是 ``SELECT period.*``，而期间表**在同一个事务快照里不可能
-#: 变**。缓存的作用域是**会话**而不是时间，所以不引入任何「读到旧值」的窗口。
-#:
-#: **为什么返回副本。** 调用方拿到的是 list，缓存里那一份不能被谁原地改掉
-#: （``periods.sort()`` / ``periods.pop()`` 会让后面每一次调用看到被改过的
-#: 顺序）。复制 12~60 个对象引用的代价远小于重查一遍库。
-_ALL_PERIODS_CACHE: dict[tuple[int, int],
-                         tuple["weakref.ref[Session]", list[Period]]] = {}
-_ALL_PERIODS_LOCK = threading.Lock()
-
-
-def _prune_periods_cache() -> None:
-    """把已经失效的条目（会话被回收了）清掉。**调用方已持锁。**"""
-    for key in [k for k, (ref, _rows) in _ALL_PERIODS_CACHE.items()
-                if ref() is None]:
-        _ALL_PERIODS_CACHE.pop(key, None)
-
-
 def all_periods(db: Session, book_id: int) -> list[Period]:
-    """这个账套的全部期间，按 ``ord`` 升序。**同一次请求内只查一次库。**"""
-    key = (id(db), int(book_id))
-    with _ALL_PERIODS_LOCK:
-        hit = _ALL_PERIODS_CACHE.get(key)
-        if hit is not None and hit[0]() is db:
-            return list(hit[1])
-    rows = list(
-        db.scalars(
-            select(Period).where(Period.book_id == book_id).order_by(Period.ord)
+    """这个账套的全部期间，按 ``ord`` 升序。**同一次请求内只查一次库。**
+
+    **为什么要记。** 一次工具调用里「这个账套有哪些期间」会被问好几遍：
+    ``ledger_balance`` 先拿年度范围、算结转窗口时又要一次；``accounting_context``
+    同样两遍。实测 ``ledger_balance`` 一次调用发 19 条 SQL，其中 3 条是
+    ``SELECT period.*``。
+
+    **只记一个会话、不跨请求**（``app/mcp/memo.py``）：期间表会被加年度、结账、
+    反结账改，跨请求缓存会让 agent 拿到一份「上个月还存在」的期间清单。
+
+    **为什么返回副本。** 调用方拿到的是 list，记住的那一份不能被谁原地改掉
+    （``periods.sort()`` / ``periods.pop()`` 会让后面每一次调用看到被改过的
+    顺序）。复制 12~60 个对象引用的代价远小于重查一遍库。
+    """
+    return list(_period_index(db, book_id)[0])
+
+
+def _period_index(db: Session, book_id: int) -> tuple[tuple[Period, ...], frozenset[int]]:
+    """``(全部期间按 ord 升序, 有凭证的期间 id)``。**同一次请求内只查一次。**
+
+    「有没有凭证」用一条按期 ``EXISTS``（走 ``uq_voucher_period_no`` 的前缀，每期
+    一次索引探测）随期间清单一起带回：「最近一期有凭证的期间」
+    （:func:`latest_voucher_period`）从前单独一条 ``period JOIN voucher ORDER BY
+    ord DESC LIMIT 1``，要扫这本账的凭证再排序，实测比这条合并查询还慢一倍。
+    """
+    def load():
+        has_voucher = (
+            select(Voucher.id).where(Voucher.period_id == Period.id).exists()
+        )
+        rows = db.execute(
+            select(Period, has_voucher)
+            .where(Period.book_id == book_id)
+            .order_by(Period.ord)
         ).all()
-    )
-    with _ALL_PERIODS_LOCK:
-        _ALL_PERIODS_CACHE[key] = (weakref.ref(db), rows)
-        # 超过上限就清一遍失效条目。MCP 每次调用开一个会话、用完就关，
-        # 不清理的话这个字典会随着调用次数一直涨。
-        if len(_ALL_PERIODS_CACHE) > 64:
-            _prune_periods_cache()
-        # 失效条目一条都清不掉（会话还活着）也不能让它无限涨：硬上限兜底。
-        if len(_ALL_PERIODS_CACHE) > 512:
-            for stale in list(_ALL_PERIODS_CACHE)[:len(_ALL_PERIODS_CACHE) - 256]:
-                _ALL_PERIODS_CACHE.pop(stale, None)
-    return list(rows)
+        return (
+            tuple(p for p, _ in rows),
+            frozenset(int(p.id) for p, flag in rows if flag),
+        )
+
+    return session_memo(db, ("period_index", int(book_id)), load)
 
 
 def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
@@ -269,19 +261,25 @@ def current_period(db: Session, book_id: int) -> Optional[Period]:
     （账套刚建好、还没记第一张凭证时，agent 问「现在到哪个月了」，
     答「最后一个月」比答「没有」有用）。
     """
-    period = db.scalar(
-        select(Period)
-        .join(Voucher, Period.id == Voucher.period_id)
-        .where(Voucher.book_id == book_id)
-        .order_by(Period.ord.desc())
-        .limit(1)
-    )
+    period = latest_voucher_period(db, book_id)
     if period is not None:
         return period
-    return db.scalar(
-        select(Period).where(Period.book_id == book_id)
-        .order_by(Period.ord.desc()).limit(1)
-    )
+    rows = all_periods(db, book_id)
+    return rows[-1] if rows else None
+
+
+def latest_voucher_period(db: Session, book_id: int) -> Optional[Period]:
+    """最近一期**有凭证**的期间；一张凭证都没有时为 ``None``。**同一次请求内只查一次。**
+
+    「当前期间」（:func:`current_period`）与「当前年度」（:func:`resolve_year`）
+    问的都是它：一次工具调用里两者常常都要。与期间清单同出一条查询
+    （:func:`_period_index`），不再单独查库。
+    """
+    periods, with_voucher = _period_index(db, book_id)
+    for period in reversed(periods):
+        if period.id in with_voucher:
+            return period
+    return None
 
 
 def latest_closed_period(db: Session, book_id: int) -> Optional[Period]:
@@ -472,6 +470,30 @@ def _subject_catalog_cache():
     )
 
 
+#: 会话内记忆里「这本账不存在」的标记（与「版本号是 0」区分开）。
+_NO_BOOK = object()
+
+
+def _book_data_versions(db: Session, book_ids: set[int]) -> dict[int, int]:
+    """各账套的 ``data_version``（不存在的账套不出现）。**同一次请求内每本账只读一次。**
+
+    一次工具调用里科目目录会被取好几回（``income_expense_trend`` 先取损益科目、
+    再取科目分组，各读一遍版本号）。同一次请求内沿用第一次读到的版本号，前后
+    几次取到的就是**同一版**科目树 —— 比每次重读更一致；跨请求照旧每次现读，
+    科目增删改之后的下一次调用立即可见。
+    """
+    memo: dict[int, object] = (
+        db.info.setdefault(SESSION_MEMO_KEY, {}).setdefault(("book_data_version",), {})
+        if isinstance(db, Session) else {})
+    missing = sorted(int(b) for b in book_ids if int(b) not in memo)
+    if missing:
+        found = {int(bid): int(dv or 0) for bid, dv in db.execute(
+            select(Book.id, Book.data_version).where(Book.id.in_(missing))).all()}
+        for bid in missing:
+            memo[bid] = found.get(bid, _NO_BOOK)
+    return {int(b): memo[int(b)] for b in book_ids if memo.get(int(b), _NO_BOOK) is not _NO_BOOK}
+
+
 def get_subject_catalogs(
     db: Session, pairs: Iterable[tuple[int, int]]
 ) -> dict[tuple[int, int], SubjectCatalog]:
@@ -490,13 +512,7 @@ def get_subject_catalogs(
     if not unique_pairs:
         return {}
 
-    book_ids = sorted({bid for bid, _yr in unique_pairs})
-    dv_map: dict[int, int] = {
-        int(bid): int(dv or 0)
-        for bid, dv in db.execute(
-            select(Book.id, Book.data_version).where(Book.id.in_(book_ids))
-        ).all()
-    }
+    dv_map = _book_data_versions(db, {bid for bid, _yr in unique_pairs})
 
     cache = _subject_catalog_cache()
     result: dict[tuple[int, int], SubjectCatalog] = {}
@@ -1115,6 +1131,7 @@ __all__ = [
     "current_period", "decompose_search_clauses", "expand_catalog_subtree",
     "find_period_by_code", "get_subject_catalogs",
     "is_cash_code", "iso", "known_years", "latest_closed_period",
+    "latest_voucher_period", "subject_counts_by_year",
     "match_keyword", "money_str", "money_value", "months_between",
     "normalize_subject_path", "orient", "parse_date", "parse_loose_amount",
     "parse_year", "path_prefix_matches", "path_prefix_sql_clause",

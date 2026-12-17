@@ -133,28 +133,19 @@ def test_换账套不能命中别人的缓存(member_book, db, admin_user):
 
 
 def test_缓存不会随调用次数一直涨(member_book):
-    """会话关掉之后它留下的条目必须被清掉 —— 否则这就是一个内存泄漏。
+    """会话关掉之后它的记忆必须跟着走 —— 否则这就是一个内存泄漏。
 
-    **曾经的真缺陷。** 值里存的是会话本身（强引用），于是那个会话永远不会被
-    GC：``_session_alive`` 恒为真、清理逻辑一次都不生效。实测连着调 120 次
-    ``ledger_balance``，这个字典从 0 条涨到 120 条、**一个都没清掉**。
-    改成弱引用之后会话一关就被回收，条目随之失效。
+    **曾经的真缺陷。** 从前是模块级字典、按 ``id(db)`` 做键，值里一度存的是
+    会话本身（强引用），实测连着调 120 次 ``ledger_balance``，字典从 0 条涨到
+    120 条、**一个都没清掉**；改成弱引用后又得靠「超 64 条清一遍、超 512 条硬砍」
+    兜底。现在记忆挂在 ``Session.info`` 上（``app/mcp/memo.py``）：没有模块级
+    状态可涨，新会话一定是空的。
     """
-    import gc
+    from app.mcp.memo import SESSION_MEMO_KEY
 
-    caliber._ALL_PERIODS_CACHE.clear()
-    for index in range(200):
+    assert not hasattr(caliber, "_ALL_PERIODS_CACHE")
+    for _ in range(3):
         with SessionLocal() as s:
+            assert SESSION_MEMO_KEY not in s.info, "新会话不能带着别的会话的记忆"
             caliber.all_periods(s, member_book.id)
-        # 周期性回收：这条用例验的是「缓存不持有强引用」，不该依赖 CPython
-        # 恰好在某一次 collect 里把几百个会话一起收掉。
-        if index % 25 == 24:
-            gc.collect()
-    gc.collect()
-    # 触发一次写入，让清理逻辑有机会跑（条目数超阈值才清）。
-    with SessionLocal() as s:
-        caliber.all_periods(s, member_book.id)
-    gc.collect()
-    left = len(caliber._ALL_PERIODS_CACHE)
-    assert left < 64, (
-        f"200 次调用之后还留着 {left} 条：会话关了却不清理，等于内存泄漏")
+            assert ("period_index", member_book.id) in s.info[SESSION_MEMO_KEY]

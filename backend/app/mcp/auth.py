@@ -50,6 +50,7 @@ from app.core.config import settings
 from app.models import Book, McpToken, SysUser, UserBook
 
 from app.mcp.errors import McpAuthError, McpForbiddenError, McpRateLimited
+from app.mcp.memo import SESSION_MEMO_KEY, session_memo
 
 #: 明文令牌前缀。只用于识别与防呆 —— 避免把登录 JWT 当成 MCP 令牌传进来
 #: （那种情况会一路查库查不到，然后回一个「令牌无效」，排查方向全错）。
@@ -115,53 +116,47 @@ def now_utc() -> datetime:
 #: 工具调用数量级。
 #:
 #: 一条语句完成「新窗口清零 / 同窗口加一」并拿回计数，没有读后写的竞态。
-_RATE_BUMP_SQL = text("""
-    INSERT INTO mcp_rate_bucket (user_id, window_start, calls)
-    VALUES (:user_id, :window_start, 1)
+#:
+#: **``synchronous_commit`` 也在这条语句里关**（``set_config(..., true)`` =
+#: 只对本事务生效，与 ``SET LOCAL`` 同义）：计数行在 UNLOGGED 表里，提交不必
+#: 等刷盘。从前是先单发一条 ``SET LOCAL`` 再发 upsert —— 每个请求白多一次往返。
+#: CTE 标 ``MATERIALIZED`` 并被 ``FROM`` 引用，保证恰好求值一次、且先于插入。
+#:
+#: 两处共用这两段：单独计数（:func:`check_rate_limit`）与鉴权合并语句
+#: （:data:`_AUTH_BUMP_SQL`）—— 计数口径只写一份。
+_RATE_CFG_CTE = "_cfg AS MATERIALIZED (SELECT set_config('synchronous_commit', 'off', true))"
+_RATE_UPSERT_TAIL = """
     ON CONFLICT (user_id) DO UPDATE SET
         calls = CASE WHEN mcp_rate_bucket.window_start = EXCLUDED.window_start
                      THEN mcp_rate_bucket.calls + 1 ELSE 1 END,
         window_start = EXCLUDED.window_start
-    RETURNING calls
+    RETURNING calls"""
+_RATE_BUMP_SQL = text(f"""
+    WITH {_RATE_CFG_CTE}
+    INSERT INTO mcp_rate_bucket (user_id, window_start, calls)
+    SELECT :user_id, :window_start, 1 FROM _cfg{_RATE_UPSERT_TAIL}
 """)
 
 
-#: 会话上记「一次请求内不会变的结论」的那个键（``Session.info`` 字典）。
-_SESSION_MEMO_KEY = "mcp_auth_memo"
-
-
-def _session_memo(db: Session, key: tuple, compute):
-    """在**这次调用的会话**上记一个结论：同一会话里再问，直接拿上次的答案。
-
-    **为什么只记一次请求、不跨请求。** 吊销、轮换、停用、改账号类型之后，
-    下一次调用**必须**立刻按新状态判 —— 所以绝不能做带 TTL 的跨请求缓存。
-
-    **为什么要记。** 一次写类调用里同一枚令牌的时效判据会被问好几遍（前置筛、
-    领域层入口、冻结出参时各一遍），一次跨账套查询里「是不是全局只读账号」
-    也会被问好几遍；而这些判据**在同一个事务快照里不可能变**。
-
-    **为什么挂在 ``Session.info`` 上。** 会话就是这次调用的事务边界，``info``
-    跟着会话生、跟着会话回收 —— 不需要模块级字典、弱引用与手动清理
-    （从前那套按 ``id(db)`` 做键的字典，曾因为值里攥着会话的强引用而一条都
-    清不掉）。键里带主体 id：同一个会话里问第二个账号不能命中第一个账号的答案。
-    ``None`` 也是一个结论（「不可用」），同样记住。
-    """
-    info = getattr(db, "info", None)
-    if not isinstance(info, dict):
-        return compute()
-    memo = info.setdefault(_SESSION_MEMO_KEY, {})
-    if key in memo:
-        return memo[key]
-    value = compute()
-    memo[key] = value
-    return value
+#: 「一次请求内不会变的结论」记在会话上（``app/mcp/memo.py``）。
+#:
+#: 一次写类调用里同一枚令牌的时效判据会被问好几遍（前置筛、领域层入口、冻结
+#: 出参时各一遍），一次跨账套查询里「是不是全局只读账号」也会被问好几遍；而这些
+#: 判据**在同一个事务快照里不可能变**。键里带主体 id。
+_SESSION_MEMO_KEY = SESSION_MEMO_KEY
+_session_memo = session_memo
 
 
 def _readonly_flag_cached(db: Session, user_id: int) -> bool:
-    """读账号类型标记，**同一次请求内**只查一次库。"""
+    """读账号类型标记，**同一次请求内**只查一次库。
+
+    只取这一列：为一个布尔读整行 ``sys_user``（连密码哈希）是白搬数据，而且
+    取完就丢的 ORM 对象也留不进身份映射，后面谁 ``db.get`` 照样再查一遍。
+    """
     def compute() -> bool:
-        user = db.get(SysUser, user_id)
-        return bool(user is not None and user.is_readonly_all_books)
+        return bool(db.scalar(
+            select(SysUser.is_readonly_all_books).where(SysUser.id == user_id)
+        ))
 
     return _session_memo(db, ("readonly_all_books", int(user_id)), compute)
 
@@ -240,25 +235,36 @@ def check_rate_limit(user_id: int, limit: Optional[int] = None, *,
     窗口按**自然小时**对齐（``now`` 截断到整点）—— 固定窗口比滑动窗口便宜
     得多，而这里要的只是「一小时里别超过 N 次」这个量级的判断。
 
-    ``db``：在调用方的会话里计数（鉴权中间件传它自己那条会话 —— 不另借一条
-    连接：池里只剩一条空闲时，另开会话的请求会卡满 ``pool_timeout``，
-    见 ``asgi._verify``）。**计数由调用方提交**；这里把本事务的
+    ``db``：在调用方的会话里计数（不另借一条连接：池里只剩一条空闲时，另开
+    会话的请求会卡满 ``pool_timeout``）。**计数由调用方提交**；语句内把本事务的
     ``synchronous_commit`` 关掉，提交不等刷盘。不传 ``db`` 时自己开一条短事务。
+
+    鉴权中间件不走这里：它用 :func:`authenticate` 把校验与计数合成一条语句。
     """
-    limit = settings.mcp_max_calls_per_hour if limit is None else limit
+    limit = _rate_limit_of(limit)
     if limit <= 0:
         return
-    window = now_utc().replace(minute=0, second=0, microsecond=0)
-    params = {"user_id": int(user_id), "window_start": window}
+    params = {"user_id": int(user_id), "window_start": _rate_window(now_utc())}
     if db is None:
         from app.core.db import SessionLocal
 
         with SessionLocal.begin() as own:
-            own.execute(text("SET LOCAL synchronous_commit = off"))
             count = int(own.execute(_RATE_BUMP_SQL, params).scalar_one())
     else:
-        db.execute(text("SET LOCAL synchronous_commit = off"))
         count = int(db.execute(_RATE_BUMP_SQL, params).scalar_one())
+    _raise_if_over(count, limit)
+
+
+def _rate_limit_of(limit: Optional[int]) -> int:
+    return int(settings.mcp_max_calls_per_hour if limit is None else limit)
+
+
+def _rate_window(now: datetime) -> datetime:
+    """计数窗口：按自然小时对齐。"""
+    return now.replace(minute=0, second=0, microsecond=0)
+
+
+def _raise_if_over(count: int, limit: int) -> None:
     if count > limit:
         # 桶键恒为用户：换一枚令牌不换桶，所以文案只能是「该用户」。
         raise McpRateLimited(
@@ -315,8 +321,60 @@ def extract_bearer(headers) -> Optional[str]:
     return raw
 
 
-def verify_token(db: Session, raw: str) -> McpPrincipal:
-    """校验一个明文令牌，返回调用主体。
+#: 令牌校验的**唯一一条 SQL**（判据、``last_used_at`` 节流写回都在里面）。
+#:
+#: 判据与从前的 Python 逐条判断逐字等价：令牌 ``enabled``、用户 ``active``、
+#: 未吊销或仍在宽限期（``grace_until > now``；吊销了却没有宽限期 ⇒ NULL ⇒ 不通过）。
+#: ``last_used_at`` 的节流写回是同一条语句里的数据修改 CTE —— PG 保证它恰好执行
+#: 一次，不论主查询读不读它。
+#:
+#: **写回是尽力而为的（``SKIP LOCKED``）。** 这个时间戳只给管理面算「多久没用」
+#: （按天、60 秒节流），晚一分钟写上无所谓；而鉴权在每个请求上跑。令牌行恰好被
+#: 别处锁着时（同一枚令牌的另一个请求正在写回它），这一次直接跳过、不等 ——
+#: 否则请求会攥着限流行锁排队，同一用户别的令牌也跟着被堵。限流计数不跳过：
+#: 它必须一次不差。
+#:
+#: **为什么要收成一条。** 鉴权在**每一个** MCP 请求上跑（包括 ``tools/list`` 与
+#: ``ping``）。从前是：查令牌 + 用户 → flush ``last_used_at`` → ``SET LOCAL`` →
+#: 计数 upsert → 提交，五次往返；鉴权中间件现在在 autocommit 连接上跑
+#: :data:`_AUTH_BUMP_SQL` 一条语句，连 ``BEGIN`` / ``COMMIT`` 都省了。
+_AUTH_TOKEN_CTES = """
+    _tok AS (
+        SELECT t.id, t.name, t.user_id, u.username, u.is_readonly_all_books
+        FROM mcp_token t JOIN sys_user u ON u.id = t.user_id
+        WHERE t.token_hash = :digest AND t.enabled AND u.active
+          AND (t.revoked_at IS NULL OR t.grace_until > :now)
+    ),
+    _touch AS (
+        UPDATE mcp_token SET last_used_at = :now
+        WHERE id IN (
+            SELECT m.id FROM mcp_token m
+            WHERE m.id IN (SELECT id FROM _tok)
+              AND (m.last_used_at IS NULL OR m.last_used_at <= :touch_before)
+            FOR UPDATE OF m SKIP LOCKED)
+        RETURNING id
+    )"""
+_AUTH_SELECT = """
+    SELECT _tok.id, _tok.name, _tok.user_id, _tok.username,
+           _tok.is_readonly_all_books, {calls} AS calls
+    FROM _tok"""
+
+_AUTH_SQL = text(f"WITH {_AUTH_TOKEN_CTES}{_AUTH_SELECT.format(calls='NULL::integer')}")
+
+#: 鉴权 + 限流计数合成一条：只有**通过校验**的令牌才计数（``FROM _tok``，
+#: 与从前「先确认令牌是真的，再去数它用了几次」同一顺序）。
+_AUTH_BUMP_SQL = text(f"""
+    WITH {_AUTH_TOKEN_CTES},
+    {_RATE_CFG_CTE},
+    _bump AS (
+        INSERT INTO mcp_rate_bucket (user_id, window_start, calls)
+        SELECT _tok.user_id, :window_start, 1 FROM _tok, _cfg{_RATE_UPSERT_TAIL}
+    ){_AUTH_SELECT.format(calls='(SELECT calls FROM _bump)')}
+""")
+
+
+def verify_token(db, raw: str) -> McpPrincipal:
+    """校验一个明文令牌，返回调用主体（不计限流次数）。
 
     校验链（**每次调用都查库**，不做跨请求缓存）：
 
@@ -326,47 +384,49 @@ def verify_token(db: Session, raw: str) -> McpPrincipal:
     3. 取 ``user_id`` → 查 ``SysUser``：不存在或 ``active=False`` ⇒ 401。
        **用户停用立即作废其全部令牌** —— 这是「永不过期」前提下最不能少
        的一条；
-    4. 顺手更新 ``last_used_at``（管理面靠它算 ``unused_days``）。
+    4. 顺手更新 ``last_used_at``（管理面靠它算 ``unused_days``；60 秒节流）。
 
     第 3 条是「永不过期」这个产品决定的**必要补偿**：令牌自己没有到期
     时间，那么「人走了、账号停了」这件事就必须由用户状态来表达。
+
+    ``db`` 可以是 ``Session`` 也可以是 ``Connection``；写回 ``last_used_at``
+    由调用方提交（autocommit 连接上即时生效）。
     """
+    return _authenticate(db, raw, limit=0)
+
+
+def authenticate(db, raw: str, *, limit: Optional[int] = None) -> McpPrincipal:
+    """校验令牌**并**计一次限流（一条语句、一次往返）。鉴权中间件用它。
+
+    超限抛 :class:`McpRateLimited` —— 超限那次同样算一次（与单独计数时一致）。
+    ``limit`` 缺省取 ``settings.mcp_max_calls_per_hour``；``<= 0`` 不计数。
+    """
+    return _authenticate(db, raw, limit=_rate_limit_of(limit))
+
+
+def _authenticate(db, raw: str, *, limit: int) -> McpPrincipal:
     if not raw or not raw.startswith(TOKEN_PREFIX):
         raise McpAuthError(UNAUTHORIZED_MESSAGE)
 
-    digest = token_digest(raw)
-    pair = db.execute(
-        select(McpToken, SysUser)
-        .join(SysUser, SysUser.id == McpToken.user_id)
-        .where(McpToken.token_hash == digest)
-    ).first()
-    if pair is None:
-        raise McpAuthError(UNAUTHORIZED_MESSAGE)
-    row, user = pair
-
-    if not row.enabled or not user.active:
-        raise McpAuthError(UNAUTHORIZED_MESSAGE)
-
     now = now_utc()
-    # 吊销后是否还在宽限期内。
-    if row.revoked_at is not None:
-        if row.grace_until is None or row.grace_until <= now:
-            raise McpAuthError(UNAUTHORIZED_MESSAGE)
-
-    # 节流更新 last_used_at：unused_days 按天统计，60 秒内不重复 UPDATE 同一行。
-    last_used = row.last_used_at
-    if last_used is not None and last_used.tzinfo is None:
-        last_used = last_used.replace(tzinfo=timezone.utc)
-    if last_used is None or (now - last_used) >= _LAST_USED_MIN_INTERVAL:
-        row.last_used_at = now
-        db.flush()
+    params = {"digest": token_digest(raw), "now": now,
+              "touch_before": now - _LAST_USED_MIN_INTERVAL}
+    if limit > 0:
+        params["window_start"] = _rate_window(now)
+        row = db.execute(_AUTH_BUMP_SQL, params).first()
+    else:
+        row = db.execute(_AUTH_SQL, params).first()
+    if row is None:
+        raise McpAuthError(UNAUTHORIZED_MESSAGE)
+    if limit > 0:
+        _raise_if_over(int(row.calls), limit)
 
     return McpPrincipal(
-        user_id=user.id,
-        username=user.username,
+        user_id=row.user_id,
+        username=row.username,
         token_id=row.id,
         token_name=row.name,
-        is_readonly_all_books=bool(getattr(user, "is_readonly_all_books", False)),
+        is_readonly_all_books=bool(row.is_readonly_all_books),
     )
 
 

@@ -20,6 +20,7 @@ from sqlalchemy import select, text
 from app.api import mcp_admin
 from app.core.config import settings
 from app.mcp import auth as mcp_auth
+from app.mcp import audit as audit_mod
 from app.mcp.tools import base as base_mod
 from app.mcp.tools import fund_line as detail, sharedcard
 from app.models import AuditLog, BankStatement, McpToken, Subject
@@ -43,6 +44,13 @@ class _FakeSession:
 
     def execute(self, statement, *args, **kwargs):
         self.executed.append(statement)
+        return None
+
+    def in_transaction(self) -> bool:
+        return False
+
+    def connection(self, **kwargs):
+        self.executed.append(("connection", kwargs))
         return None
 
     def add(self, obj) -> None:
@@ -199,7 +207,8 @@ def test_pure_shared_fund_line_uses_full_issue_count(monkeypatch):
     """F47：``issue_count`` 用链上给的完整数，不用被截断的 issues 长度。"""
     factory = _FakeSessionFactory()
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
-    monkeypatch.setattr(base_mod, "log_read", lambda *a, **k: None)
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "log_read", lambda *a, **k: None)
     payload = {
         "card": {"id": 5, "name": "共享卡", "bank_name": "银行", "account_no": "1234"},
         "members": [{"book_id": 1}, {"book_id": 2}],
@@ -236,7 +245,8 @@ def test_pure_tool_context_audits_on_independent_session(monkeypatch):
     factory = _FakeSessionFactory()
     audited = []
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
-    monkeypatch.setattr(base_mod, "log_read",
+    monkeypatch.setattr(audit_mod, "SessionLocal", factory)
+    monkeypatch.setattr(audit_mod, "log_read",
                         lambda db, **kwargs: audited.append((db, kwargs)))
     monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", True)
 

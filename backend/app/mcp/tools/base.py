@@ -40,7 +40,6 @@ from pydantic import BaseModel, BeforeValidator, Field, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounting.util import input_text
@@ -48,10 +47,11 @@ from app.core.config import settings
 from app.core.db import SessionLocal, begin_repeatable_read
 
 from app.mcp import registry
-from app.mcp.audit import Timer, is_missing_book_fk, log_read
+from app.mcp.audit import Timer
 from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal
 from app.mcp.errors import McpAuthError, McpError, to_mcp_error
+from app.mcp.memo import forget_session_memo
 
 log = logging.getLogger("cwq")
 
@@ -272,6 +272,9 @@ class ToolContext:
     #: 不再转换第二遍 —— ``to_mcp_error`` 对内部错误会 ``log.exception``
     #: 打一次完整栈，转两遍就是同一次失败打两遍。
     mcp_error: Optional[McpError] = None
+    #: 这条会话是不是外层借给本次调用的（``batch_query`` 子调用）—— 借来的
+    #: 不归本次调用关，见 :func:`shared_read_session`。
+    shared_db: bool = False
     _db_released: bool = False
 
     def count(self, n: Optional[int]) -> None:
@@ -284,6 +287,12 @@ class ToolContext:
         写工具（如 ``modify_report``、共享卡写操作）需要独立写会话提交，
         在开第二条会话前先归还只读会话，避免单 worker 小连接池并发嵌套耗尽。
         """
+        if self.shared_db:
+            # 借来的会话不归本次调用关（外层整批还要用），但**连接要还**：回滚
+            # 结束事务，会话就把连接交回池里，下次用时再取。不还的话，子调用
+            # 接着开的写会话就是同一个请求同时攥两条连接（小池子并发会互等）。
+            _rollback_shared(self.db, self.request_id, self.tool_name)
+            return
         if self._db_released:
             return
         self._db_released = True
@@ -346,7 +355,8 @@ def principal_of(ctx: Optional[Context]) -> McpPrincipal:
 
 @contextmanager
 def tool_context(ctx: Optional[Context], *, tool_name: str,
-                 args: Optional[dict] = None) -> Iterator[ToolContext]:
+                 args: Optional[dict] = None,
+                 snapshot: bool = False) -> Iterator[ToolContext]:
     """开一个数据库会话，跑完写审计，最后关会话。
 
     * 主体从请求的 scope 上取（鉴权中间件已经校验过）；
@@ -354,16 +364,23 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
       也照样留痕；
     * 业务会话只读，结束一律回滚关闭，不提交任何业务改动；
     * 审计失败**不能**让整次调用失败：审计是可观测性，不是业务。
+    * ``snapshot=True``（只读工具）：整次调用读同一张 REPEATABLE READ 快照，
+      见 :func:`_begin_tool_transaction`。
     """
     principal = principal_of(ctx)
     request_id = request_id_of(ctx)
 
-    db = SessionLocal()
+    shared = getattr(_state, "shared_db", None)
+    db = shared if shared is not None else SessionLocal()
     tc = ToolContext(db=db, principal=principal, request_id=request_id,
-                     tool_name=tool_name, args=dict(args or {}))
+                     tool_name=tool_name, args=dict(args or {}),
+                     shared_db=shared is not None)
     timer = Timer()
     try:
-        _apply_statement_timeout(db)
+        # 借来的会话若还在事务里，快照与超时都已就位（``SET LOCAL`` 管到事务
+        # 结束）：整批子调用读的是 batch_query 开的同一张快照。
+        if not tc.shared_db or not db.in_transaction():
+            _begin_tool_transaction(db, snapshot=snapshot)
         yield tc
     except BaseException as exc:
         # 失败也必须在审计里看得出来。只记**错误码**，不记异常原文：
@@ -381,7 +398,12 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
         # 工具只读，什么都不该提交；**先回滚再关闭业务会话**。查询在库层
         # 失败时（例如语句超时）PG 已把事务置为 aborted，回滚把连接恢复
         # 干净，也保证审计拿不到一个可提交的业务事务。
-        if not tc._db_released:
+        if tc.shared_db:
+            # 借来的会话不关；只在它可能已经「脏了」时回滚，让下一条子调用
+            # 拿到干净的事务（见 :func:`_shared_session_tainted`）。
+            if tc.error_code is not None or _shared_session_tainted(db):
+                _rollback_shared(db, request_id, tool_name)
+        elif not tc._db_released:
             tc._db_released = True
             try:
                 db.rollback()
@@ -399,62 +421,75 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
             _write_read_audit(principal, tool_name, tc)
 
 
+@contextmanager
+def shared_read_session(db: Session) -> Iterator[Session]:
+    """在这段代码里，嵌套的工具调用**共用** ``db`` 这一条只读会话（``batch_query`` 用）。
+
+    **为什么。** 每条子调用各开一条会话，就各付一遍：连接池取连接时的存活探测、
+    ``BEGIN``、``SET LOCAL statement_timeout``、``ROLLBACK`` —— 四次往返；同一本账
+    的授权、期间表、当前期间、科目目录版本号，也在每条子调用里各查一遍（会话内
+    记忆随会话一起丢）。一批 8 条查同一本账时，这部分往返比查询本身还多。
+
+    **错误隔离不变**：哪条子调用失败（或留下了未提交的改动、或把事务弄成
+    aborted），它退出时就把共用会话回滚，下一条拿到干净的事务；回滚时连同会话内
+    记忆一起清掉（记忆里的 ORM 对象已被回滚置为过期），之后按需整批重查。
+
+    会话本身归调用方：这里不开也不关。
+    """
+    prev = getattr(_state, "shared_db", None)
+    _state.shared_db = db
+    try:
+        yield db
+    finally:
+        _state.shared_db = prev
+
+
+def _rollback_shared(db: Session, request_id: str, tool_name: str) -> None:
+    """回滚共用会话，并丢掉它上面的会话内记忆（回滚把记忆里的 ORM 对象全置过期，
+    见 :func:`app.mcp.memo.forget_session_memo`）。"""
+    forget_session_memo(db)
+    try:
+        db.rollback()
+    except Exception:  # pragma: no cover
+        log.warning("MCP 共用会话回滚失败 rid=%s tool=%s",
+                    request_id, tool_name, exc_info=True)
+
+
+def _shared_session_tainted(db: Session) -> bool:
+    """共用会话是否可能把状态带给下一条子调用。
+
+    * 有未刷出的增删改（工具在内存里改了 ORM 对象的属性）—— 下一条子调用会从
+      身份映射里拿到被改过的对象；
+    * 连接上的事务已是 aborted（工具自己接住了一次库错误）—— 下一条的每条语句
+      都会失败。
+    """
+    if db.new or db.dirty or db.deleted:
+        return True
+    if not db.in_transaction():
+        return False
+    try:
+        from psycopg import pq
+
+        raw = db.connection().connection.driver_connection
+        return raw.info.transaction_status == pq.TransactionStatus.INERROR
+    except Exception:  # pragma: no cover - 判不出来就当脏了：多一次回滚而已
+        return True
+
+
 def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
-    """写一条 MCP 读取审计（生产默认异步批量落库，单测环境同步直写）。"""
-    import os
+    """写一条 MCP 读取审计（走异步还是同步、撞外键怎么重写，都在 ``app/mcp/audit.py``）。"""
+    from app.mcp.audit import record_read_audit
 
-    use_async = (
-        bool(getattr(settings, "mcp_audit_reads_async", True))
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-    )
-    if use_async:
-        from app.mcp.audit import enqueue_read_audit
-
-        enqueue_read_audit({
-            "request_id": tc.request_id,
-            "principal": principal,
-            "tool": tool_name,
-            "book_id": tc.args.get("book_id"),
-            "args": tc.args,
-            "result_count": tc.result_count,
-            "elapsed_ms": tc.elapsed_ms,
-            "error_code": tc.error_code,
-        })
-        return
-
-    kwargs = dict(
-        principal=principal,
-        tool=tool_name,
-        book_id=tc.args.get("book_id"),
-        args=tc.args,
-        result_count=tc.result_count,
-        elapsed_ms=tc.elapsed_ms,
-        error_code=tc.error_code,
-    )
-    try:
-        with SessionLocal.begin() as audit_db:
-            log_read(audit_db, **kwargs)
-        return
-    except IntegrityError as exc:
-        if is_missing_book_fk(exc):
-            log.warning("MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
-                        "rid=%s tool=%s book_id=%s",
-                        tc.request_id, tool_name, kwargs["book_id"])
-        else:
-            log.exception("MCP 读取审计写入撞到非账套外键约束 rid=%s tool=%s",
-                          tc.request_id, tool_name)
-            return
-    except Exception:  # pragma: no cover - 审计不该拖垮业务
-        log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
-                      tc.request_id, tool_name)
-        return
-
-    try:
-        with SessionLocal.begin() as audit_db:
-            log_read(audit_db, book_id_in_row=None, **kwargs)
-    except Exception:  # pragma: no cover - 审计不该拖垮业务
-        log.exception("MCP 读取审计写入失败（book_id 置空后仍失败）rid=%s tool=%s",
-                      tc.request_id, tool_name)
+    record_read_audit({
+        "request_id": tc.request_id,
+        "principal": principal,
+        "tool": tool_name,
+        "book_id": tc.args.get("book_id"),
+        "args": tc.args,
+        "result_count": tc.result_count,
+        "elapsed_ms": tc.elapsed_ms,
+        "error_code": tc.error_code,
+    })
 
 
 def require_book(tc: ToolContext, book_id: int):
@@ -481,20 +516,11 @@ def resolve_book(tc: ToolContext, book: Union[int, str]):
 def resolve_book_with_link(tc: ToolContext, book: Union[int, str]):
     """解析账套 id 或名称关键词，并以单次授权查询返回 ``(book, link)``。"""
     from app.mcp.compact import store_compact_book
+    from app.mcp.params import resolve_book_ref_with_link
 
-    if isinstance(book, int) and not isinstance(book, bool):
-        resolved, link = require_book_with_link(tc, int(book))
-        tc.args.setdefault("book_id", int(resolved.id))
-        store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
-        return resolved, link
-    raw = str(book or "").strip()
-    if raw.isascii() and raw.isdigit():
-        resolved, link = require_book_with_link(tc, int(raw))
-        tc.args.setdefault("book_id", int(resolved.id))
-        store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
-        return resolved, link
-    resolved = resolve_book(tc, book)
-    _, link = require_book_with_link(tc, int(resolved.id))
+    resolved, link = resolve_book_ref_with_link(tc.db, tc.principal, book)
+    tc.args.setdefault("book_id", int(resolved.id))
+    store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
     return resolved, link
 
 
@@ -510,6 +536,26 @@ def require_book_with_link(tc: ToolContext, book_id: int):
     from app.mcp.auth import require_book_with_link as _require_book_with_link
 
     return _require_book_with_link(tc.db, tc.principal, book_id)
+
+
+def _begin_tool_transaction(db: Session, *, snapshot: bool) -> None:
+    """开本次工具调用的事务：只读工具带 REPEATABLE READ 快照，再挂语句超时。
+
+    **快照在开事务时一并声明**（``BEGIN ISOLATION LEVEL REPEATABLE READ``），不走
+    ``begin_repeatable_read`` 的「先回滚、再 ``SET TRANSACTION``」：会话刚开、还
+    没有事务，没有可回滚的东西，那条路每次调用白付两次往返（外加一遍重挂超时）。
+    隔离级别是连接上的执行选项，连接归还连接池时由 SQLAlchemy 复位。
+
+    只读工具一次调用要跨科目、期初、分录、模板查好几轮；READ COMMITTED 下并发
+    记账可能在两轮之间提交，一份结果里就混进两个时点的数。写工具保留各自的事务
+    语义（它们另开写会话，自己决定隔离级别）。
+    """
+    if snapshot:
+        if db.in_transaction():
+            begin_repeatable_read(db)
+        else:
+            db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    _apply_statement_timeout(db)
 
 
 def _apply_statement_timeout(db: Session) -> None:
@@ -665,8 +711,8 @@ def mcp_tool(*, name: str, description: str = ""):
             request_id = request_id_of(ctx)
             tc = None
             try:
-                with tool_context(ctx, tool_name=name, args=_call_args(kwargs)) as tc:
-                    _prepare_tool_session(tc, name)
+                with tool_context(ctx, tool_name=name, args=_call_args(kwargs),
+                                  snapshot=name not in registry.WRITE_TOOLS) as tc:
                     prev_tc = getattr(_state, "tc", None)
                     _state.tc = tc
                     try:
@@ -676,7 +722,10 @@ def mcp_tool(*, name: str, description: str = ""):
                     if tc.result_count is None:
                         tc.result_count = _count_of(result)
                     # maybe_spill 是纯内存序列化 + 磁盘 I/O，提前归还 DB 连接避免占用小连接池。
-                    tc.release_db()
+                    # 借来的会话（batch_query 子调用）不在这里还：下一条子调用接着用它，
+                    # 一还就是一次回滚，整批共用的会话内记忆也跟着作废。
+                    if not tc.shared_db:
+                        tc.release_db()
                     # 返回体过大 ⇒ 落文件、留预览（见 app/mcp/artifacts.py）。
                     # 截断后的行数**不进审计**：审计记的是这次查到了多少行。
                     try:
@@ -701,14 +750,6 @@ def mcp_tool(*, name: str, description: str = ""):
 
     return decorator
 
-
-def _prepare_tool_session(tc: ToolContext, tool_name: str) -> None:
-    """只读工具整个调用共用一张数据库快照；写工具保留各自事务语义。"""
-    if tool_name in registry.WRITE_TOOLS:
-        return
-    begin_repeatable_read(tc.db)
-    # begin 回滚了包装层先前的事务，SET LOCAL 语句超时要重新挂上。
-    _apply_statement_timeout(tc.db)
 
 
 def _pick_context(args: tuple, kwargs: dict) -> Optional[Context]:
@@ -743,5 +784,5 @@ __all__ = [
     "current_tool_context",
     "envelope", "mcp_tool", "paging_block", "principal_of", "request_id_of",
     "require_book", "require_book_with_link", "resolve_book", "resolve_book_with_link", "resolve_books",
-    "tool_context",
+    "shared_read_session", "tool_context",
 ]

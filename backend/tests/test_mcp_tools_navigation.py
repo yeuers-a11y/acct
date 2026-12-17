@@ -222,7 +222,7 @@ def test_list_periods_counts_vouchers_in_one_grouped_query(
     assert len(grouped) == 2, grouped
     per_period = [sql for sql in rows
                   if "FROM voucher" in sql and "GROUP BY" not in sql
-                  and "period_id =" in sql]
+                  and "period_id = %(" in sql]
     assert not per_period, per_period
 
 

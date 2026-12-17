@@ -43,8 +43,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.db import SessionLocal
 
-from app.mcp.auth import (McpPrincipal, check_rate_limit, extract_bearer,
-                          is_readonly_all_books, verify_token)
+from app.mcp.auth import McpPrincipal, authenticate, extract_bearer
 from app.mcp.errors import McpAuthError, McpRateLimited
 
 log = logging.getLogger("cwq")
@@ -185,25 +184,19 @@ class McpAuthMiddleware:
 
     @staticmethod
     def _verify(raw: str) -> tuple[McpPrincipal, bool]:
+        # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
+        # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
+        # 只给**通过校验**的令牌计数 —— 先确认这个令牌是真的，再去数它用了几次；
+        # 超限那次也计数（被拒的请求同样算一次）。
+        #
+        # 校验、``last_used_at`` 节流写回、计数是**一条语句**
+        # （``auth._AUTH_BUMP_SQL``），跑在 autocommit 连接上：没有 ``BEGIN`` /
+        # ``COMMIT`` 两次往返，计数行的行锁也只占这一条语句。计数行在 UNLOGGED 表里、
+        # 语句内关了 ``synchronous_commit``，提交不等刷盘。
         with SessionLocal() as db:
-            principal = verify_token(db, raw)
-            readonly_all = (
-                bool(principal.is_readonly_all_books)
-                if principal.is_readonly_all_books is not None
-                else is_readonly_all_books(db, principal.user_id)
-            )
-            # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
-            # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
-            # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
-            #
-            # 计数行在 UNLOGGED 表里、本事务关了 synchronous_commit：每次都提交，
-            # 但提交不等刷盘。放在最后再提交，行锁只占这一小段。超限那次也提交 ——
-            # 被拒的请求同样算一次（与内存版行为一致）。
-            try:
-                check_rate_limit(principal.user_id, db=db)
-            finally:
-                db.commit()
-            return principal, readonly_all
+            conn = db.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+            principal = authenticate(conn, raw)
+            return principal, bool(principal.is_readonly_all_books)
 
     @staticmethod
     async def _reject(scope: Scope, receive: Receive, send: Send, message: str,
