@@ -257,6 +257,7 @@ export default function createPeriodic(host) {
       const askConfirm = (key, text) => { confirmText.value = { key, text } }
       const busy = host.ref(false)
       const message = host.ref('')
+      let alive = true
       // 同一条提示位既要报成功也要报错：报错时换成红色，不然「保存失败」和
       // 「已保存」长得一模一样。
       const messageBad = host.ref(false)
@@ -673,33 +674,43 @@ export default function createPeriodic(host) {
       const entrySummary = index => text(draft.value.entries[index]?.summary)
 
       const loadVariables = async (target, template) => {
+        if (!alive) return
         const seq = (varSeq[target.key] || 0) + 1
         varSeq[target.key] = seq
-        const data = await host.api.post('/variables', {
-          year: Number(year.value) || undefined,
-          month: Number(month.value) || undefined,
-          template: template || '',
-          day_of_month: draft.value.day_of_month,
-          rule_name: draft.value.name,
-        })
-        if (varSeq[target.key] !== seq) return
-        varCatalog.value = data.variables || []
-        varPreviews.value = {
-          ...varPreviews.value,
-          [target.key]: { text: data.resolved || '', unknown: data.unknown || [] },
+        try {
+          const data = await host.api.post('/variables', {
+            year: Number(year.value) || undefined,
+            month: Number(month.value) || undefined,
+            template: template || '',
+            day_of_month: draft.value.day_of_month,
+            rule_name: draft.value.name,
+          })
+          if (!alive || varSeq[target.key] !== seq) return
+          varCatalog.value = data.variables || []
+          varPreviews.value = {
+            ...varPreviews.value,
+            [target.key]: { text: data.resolved || '', unknown: data.unknown || [] },
+          }
+        } catch (error) {
+          if (!alive || varSeq[target.key] !== seq) return
+          throw error
         }
       }
       const refreshVariables = async (target, template) => {
         try {
           await loadVariables(target, template)
         } catch (error) {
-          message.value = errorText(error)
+          if (alive) message.value = errorText(error)
         }
       }
       // 每敲一个字就问一次后端太吵，攒一停再问。
       const scheduleVariables = (target, template) => {
+        if (!alive) return
         if (varTimer) clearTimeout(varTimer)
-        varTimer = setTimeout(() => { refreshVariables(target, template) }, 300)
+        varTimer = setTimeout(() => {
+          varTimer = null
+          if (alive) refreshVariables(target, template)
+        }, 300)
       }
       // 光标按分录各记一份：清单插到第 2 条时，不该拿第 1 条的光标位置去插。
       const rememberCaret = (index, caret) => {
@@ -728,6 +739,14 @@ export default function createPeriodic(host) {
       host.watch([() => year.value, () => month.value], () => {
         const target = varTarget()
         refreshVariables(target, entrySummary(target.index))
+      })
+      host.onUnmounted(() => {
+        alive = false
+        if (varTimer) {
+          clearTimeout(varTimer)
+          varTimer = null
+        }
+        Object.keys(varSeq).forEach(key => { varSeq[key] += 1 })
       })
 
       const confirmBar = () => {
