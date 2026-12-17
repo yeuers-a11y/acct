@@ -123,11 +123,10 @@ t('科目来源两种取值各有名字', () => {
   assert.match(initSubjectLabel(subjectsDone({ subjects_source: 'IMPORT' })), /用友科目表/)
   assert.match(initSubjectLabel(subjectsDone({ subjects_source: 'CHART' })), /系统标准科目表/)
 })
-t('时间戳按本地时区渲染，不用 toISOString（那会差 8 小时）', () => {
-  // 08:32 UTC 在 UTC+8 是 16:32。断言它**不含** 08 —— 差 8 小时的时间戳
-  // 只会让人以为是系统坏了
+t('时间戳按北京时间渲染，不让浏览器时区造成 8 小时偏差', () => {
+  // 08:32 UTC 在北京是 16:32；不能随浏览器所在时区变化。
   const label = initSubjectLabel(subjectsDone({ subjects_at: '2026-10-15T08:32:00+00:00' }))
-  assert.match(label, /^科目已确定（来源：系统标准科目表，时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}）$/)
+  assert.equal(label, '科目已确定（来源：系统标准科目表，时间：2026-10-15 16:32）')
 })
 t('没做完时那一格返回空串（由组件自己渲染「待完成」，别长出第二套文案）', () => {
   assert.equal(initSubjectLabel(fresh()), '')

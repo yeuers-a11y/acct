@@ -9,6 +9,7 @@
  */
 
 import { moneyCents } from './amountGrid.js'
+import { dateTimeMs, formatDateTime } from './datetime.js'
 
 /** 后端 subjects_source 两个取值的中文名。别的值一律回落到「标准科目表」以外的未知文案。 */
 export const SUBJECT_SOURCE_LABEL = {
@@ -72,19 +73,13 @@ export const canKeepChart = (init) => !!init?.can_keep_chart
 export const canImportSubjects = (init) => !!init?.can_import_subjects
 
 /**
- * ISO 时间 → 「2026-10-15 16:32」。
+ * ISO 时间 → 北京时间「2026-10-15 16:32」。
  *
- *  按**浏览器本地时区**渲染，不用 toISOString（那是 UTC，会比用户看到的钟慢 8 小时，
- *  一次确认动作的时间戳差了 8 小时，人只会以为是系统坏了）。认不出的串返回空串，
- *  免得界面上冒出 "Invalid Date"。
+ *  与全站时间显示使用同一口径，不随设备所在时区变化。认不出的串返回空串，
+ *  免得界面上冒出 "Invalid Date" 或一个被进位后的时间。
  */
 export function formatInitTime(iso) {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  const p = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
-    + `${p(d.getHours())}:${p(d.getMinutes())}`
+  return iso && dateTimeMs(iso) !== null ? formatDateTime(iso, { seconds: false }) : ''
 }
 
 /**
