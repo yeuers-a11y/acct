@@ -75,7 +75,7 @@ t('未匹配清单来自服务端，不是本地猜', () => {
 
 t('手工建/删规则后也刷新清单，按钮不会停在旧状态', () => {
   const create = VIEW.slice(VIEW.indexOf('async function createRule'), VIEW.indexOf('async function removeRule'))
-  assert.match(create, /refreshUnmatched\(\)/)
+  assert.match(create, /refreshUnmatched\(context\)/)
 })
 
 console.log('== 新建科目弹窗 ==')

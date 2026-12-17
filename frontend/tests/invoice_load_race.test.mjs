@@ -92,6 +92,7 @@ function harness(listBatches) {
       invoiceApi, subjectApi,
     } = deps
     let knownConfig = null
+    let unmatchedSeq = 0
     ${LOAD_ALL_SRC}
     return loadAll
   `)(deps)
@@ -127,7 +128,10 @@ test('连续切期间时，先发后回的旧期间响应不能覆盖当前批�
 })
 
 test('标签切换前发出的旧回填不覆盖新标签的未匹配清单', () => {
-  assert.match(LOAD_ALL_SRC, /if \(activeTab === tab\.value\) unmatchedRows\.value = misses \|\| \[\]/)
+  assert.match(
+    LOAD_ALL_SRC,
+    /if \(activeTab === tab\.value && unmatchedSeqAtStart === unmatchedSeq\) \{\s*unmatchedRows\.value = misses \|\| \[\]/
+  )
 })
 
 function commitHarness({ confirm, commitBatch, loadAll }) {

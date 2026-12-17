@@ -942,6 +942,7 @@ const ruleForm = reactive({ match_type: 'SELLER', invoice_type: 'BOTH', keyword:
  * 列出来。空着就走手工加一条规则那个弹窗。
  */
 const unmatchedRows = ref([])
+let unmatchedSeq = 0
 const quickVisible = ref(false)
 const quickRows = ref([])
 const quickSaving = ref(false)
@@ -1224,6 +1225,7 @@ async function loadAll() {
   const subjectYearValue = subjectYear.value
   const params = periodParams.value
   const activeTab = tab.value
+  const unmatchedSeqAtStart = ++unmatchedSeq
   // **表单里有还没落库的改动时，回填会把它盖掉**（用户会以为刚敲的字被
   // 吃了）。首次回填之前 configReady 还是 false，那时谈不上「改动」。
   const keepEdits = configReady.value && configHasPending()
@@ -1269,7 +1271,9 @@ async function loadAll() {
   subjects.value = flat
   rules.value = ruleRows
   history.value = batches
-  if (activeTab === tab.value) unmatchedRows.value = misses || []
+  if (activeTab === tab.value && unmatchedSeqAtStart === unmatchedSeq) {
+    unmatchedRows.value = misses || []
+  }
 }
 let batchPollTimer = null
 let pollingBatchId = null
@@ -1618,31 +1622,94 @@ function openRuleEntry() {
   else openRule()
 }
 function openRule() { Object.assign(ruleForm, { match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true }); ruleVisible.value = true }
+
+function rulePageContext(bookId = store.bookId, params = periodParams.value) {
+  return {
+    bookId,
+    year: Number(params?.year) || 0,
+    month: Number(params?.month) || 0,
+    tab: tab.value,
+  }
+}
+
+function sameRulePageContext(context) {
+  const params = periodParams.value
+  return !!context
+    && store.bookId === context.bookId
+    && tab.value === context.tab
+    && (Number(params?.year) || 0) === context.year
+    && (Number(params?.month) || 0) === context.month
+}
+
 async function createRule() {
+  if (savingRule.value) return
   if (!ruleForm.keyword.trim() || !ruleForm.subject_id) { ElMessage.warning('请填写关键词并选择科目'); return }
+  const context = rulePageContext()
+  if (!context.bookId || context.tab !== 'rules') return
   savingRule.value = true
   try {
-    await invoiceApi.createRule(store.bookId, { ...ruleForm })
-    rules.value = await invoiceApi.listRules(store.bookId)
+    await invoiceApi.createRule(context.bookId, { ...ruleForm })
+    if (!sameRulePageContext(context)) {
+      ElMessage.success('规则已在原账套保存')
+      return
+    }
+    const ruleRows = await invoiceApi.listRules(context.bookId)
+    if (!sameRulePageContext(context)) {
+      ElMessage.success('规则已在原账套保存')
+      return
+    }
+    rules.value = ruleRows
     // 手工建一条规则也会让未匹配清单变旧 —— 入口开哪个弹窗看的是它
-    await refreshUnmatched()
+    await refreshUnmatched(context)
+    if (!sameRulePageContext(context)) {
+      ElMessage.success('规则已在原账套保存')
+      return
+    }
     ruleVisible.value = false
     ElMessage.success('规则已保存')
   } finally { savingRule.value = false }
 }
 async function removeRule(row) {
-  await ElMessageBox.confirm(`确认删除规则「${row.keyword}」吗？`, '删除规则', { type: 'warning' })
-  await invoiceApi.deleteRule(store.bookId, row.id)
-  rules.value = await invoiceApi.listRules(store.bookId)
-  await refreshUnmatched()
+  const context = rulePageContext()
+  if (!context.bookId || context.tab !== 'rules') return
+  try {
+    await ElMessageBox.confirm(`确认删除规则「${row.keyword}」吗？`, '删除规则', { type: 'warning' })
+  } catch {
+    return
+  }
+  if (!sameRulePageContext(context)) {
+    ElMessage.warning('账套、期间或页签已切换，未删除原规则')
+    return
+  }
+  await invoiceApi.deleteRule(context.bookId, row.id)
+  if (!sameRulePageContext(context)) {
+    ElMessage.success('原账套的规则已删除')
+    return
+  }
+  const ruleRows = await invoiceApi.listRules(context.bookId)
+  if (!sameRulePageContext(context)) {
+    ElMessage.success('原账套的规则已删除')
+    return
+  }
+  rules.value = ruleRows
+  await refreshUnmatched(context)
+  if (!sameRulePageContext(context)) ElMessage.success('原账套的规则已删除')
 }
 
 /** 本会计期间还没配上规则的发票，「新增规则」入口与快速弹窗都看它。 */
-async function refreshUnmatched() {
-  if (!store.bookId) return
-  unmatchedRows.value = periodParams.value
-    ? await invoiceApi.unmatchedInvoices(store.bookId, periodParams.value)
-    : []
+async function refreshUnmatched(context = rulePageContext()) {
+  const seq = ++unmatchedSeq
+  if (!context.bookId || !context.year || !context.month || context.tab !== 'rules') {
+    if (sameRulePageContext(context) && context.tab === 'rules') unmatchedRows.value = []
+    return false
+  }
+  const rows = await invoiceApi.unmatchedInvoices(context.bookId, {
+    year: context.year,
+    month: context.month,
+  })
+  if (seq !== unmatchedSeq || !sameRulePageContext(context)) return false
+  unmatchedRows.value = rows
+  return true
 }
 
 /**
@@ -1799,11 +1866,17 @@ async function saveQuickRules() {
 watch(() => [store.currentPeriod?.year, store.currentPeriod?.month], () => { loadAll() })
 // 未匹配清单只在科目规则这一页拉；切过来的时候补一次，按钮才对得上现状。
 watch(tab, (value) => {
-  if (value === 'rules') refreshUnmatched().catch(() => {})
+  if (value !== 'rules') {
+    unmatchedSeq += 1
+    unmatchedRows.value = []
+    return
+  }
+  refreshUnmatched().catch(() => {})
 })
 
 onMounted(loadAll)
 onBeforeUnmount(() => {
+  unmatchedSeq += 1
   stopBatchPolling()
   invalidatePageLoad()
   // 最后 0.4 秒的输入还没发出去：补一趟 —— 但要打给**改动发生时**那本账
