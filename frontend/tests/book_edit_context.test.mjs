@@ -230,5 +230,25 @@ await test('保存响应晚回时不关闭后来打开的另一本账套', async
   assert.match(harness.calls.messages.join('\n'), /原账套已保存/)
 })
 
+await test('新建与编辑账套保存时冻结表单和全部关闭入口', () => {
+  for (const title of ['新建账套', '编辑账套']) {
+    const titleAt = SRC.indexOf(`title="${title}"`)
+    assert.ok(titleAt > 0, `找不到${title}弹窗`)
+    const dialogStart = SRC.lastIndexOf('<el-dialog', titleAt)
+    const dialogHead = SRC.slice(dialogStart, SRC.indexOf('>', titleAt) + 1)
+    assert.match(dialogHead, /:close-on-click-modal="!saving"/)
+    assert.match(dialogHead, /:close-on-press-escape="!saving"/)
+    assert.match(dialogHead, /:show-close="!saving"/)
+
+    const formStart = SRC.indexOf('<el-form', titleAt)
+    const formHead = SRC.slice(formStart, SRC.indexOf('>', formStart) + 1)
+    assert.match(formHead, /:disabled="saving"/)
+
+    const dialogEnd = SRC.indexOf('</el-dialog>', formStart)
+    const buttons = SRC.slice(dialogStart, dialogEnd)
+    assert.match(buttons, /:disabled="saving"[^>]*>(关闭|取消)</)
+  }
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  book_edit_context: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

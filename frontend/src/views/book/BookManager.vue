@@ -155,8 +155,10 @@
       </section>
     </template>
 
-    <el-dialog v-model="visible" title="新建账套" width="520px">
-      <el-form :model="form" label-width="100px">
+    <el-dialog v-model="visible" title="新建账套" width="520px"
+               :close-on-click-modal="!saving" :close-on-press-escape="!saving"
+               :show-close="!saving">
+      <el-form :model="form" label-width="100px" :disabled="saving">
         <el-form-item label="公司名称" required>
           <el-input v-model="form.company_name" />
         </el-form-item>
@@ -183,7 +185,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="closeCreate">关闭</el-button>
+        <el-button :disabled="saving" @click="closeCreate">关闭</el-button>
         <el-button type="primary" :loading="saving" :disabled="!canSubmit" @click="submit">
           创建账套
         </el-button>
@@ -194,8 +196,10 @@
          原来那句「下一步录入期初余额」写在创建弹窗的角落，绝大多数用户建完就关了。 -->
     <BookInitDialog v-model="initVisible" :book-id="initBookId" @updated="onInitUpdated" />
 
-    <el-dialog v-model="editVisible" title="编辑账套" width="560px">
-      <el-form :model="editForm" label-width="90px" v-loading="editDetailLoading">
+    <el-dialog v-model="editVisible" title="编辑账套" width="560px"
+               :close-on-click-modal="!saving" :close-on-press-escape="!saving"
+               :show-close="!saving">
+      <el-form :model="editForm" label-width="90px" v-loading="editDetailLoading" :disabled="saving">
         <el-form-item label="单位名称" required>
           <el-input v-model="editForm.company_name" />
         </el-form-item>
@@ -236,7 +240,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editVisible = false">取消</el-button>
+        <el-button :disabled="saving" @click="editVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving"
                    :disabled="!canSaveEdit || editDetailLoading" @click="submitEdit">
           保存
