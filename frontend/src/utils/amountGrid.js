@@ -275,8 +275,9 @@ export function amountToNumber(v) {
  *
  *  · 认不出来的串一律当 0（空格子）—— 与 {@link amountToNumber} 同一口径，
  *    绝不让 NaN 混进合计（`NaN !== 0` 为真，会被「哪些行有余额」的过滤选中）。
- *  · 只认普通十进制数（可带正负号、合法的三位一组千分位）；夹字母、多个
- *    小数点或符号时整串作废，不能把残留数字拼成另一个金额。
+ *  · 先走 {@link sanitizeAmount} 那一份净化：全角、货币符号、夹杂字母及
+ *    多余小数点的处理与金额格、{@link amountToNumber} 完全一致，净化后
+ *    只剩合法的十进制形状，不会在转 `BigInt` 时抛错。
  *  · 小数只取到分（多的位次丢掉，与凭证页的 `centsOf` 同一规矩）。
  *  · 负号认半角 `-` 与落格用的真正减号 `−`（U+2212）：两种都得是红字，
  *    把其中一个当成正数，冲销就成了再记一遍，方向刚好反。
@@ -286,18 +287,13 @@ export function amountToNumber(v) {
  *    那正是「读回来的金额被改小」的另一种形态。
  */
 export function moneyCents(v) {
-  let raw = String(v ?? '').trim()
-  if (!raw) return 0n
-  const neg = raw[0] === '-' || raw[0] === '\u2212'
-  if (neg || raw[0] === '+') raw = raw.slice(1)
-  if (raw.includes(',')) {
-    if (!/^\d{1,3}(?:,\d{3})+(?:\.\d*)?$/.test(raw)) return 0n
-    raw = raw.replace(/,/g, '')
-  }
-  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) return 0n
-  const dot = raw.indexOf('.')
-  const int = (dot === -1 ? raw : raw.slice(0, dot)) || '0'
-  const dec = dot === -1 ? '' : raw.slice(dot + 1)
+  const text = sanitizeAmount(v)
+  if (!text || text === '-') return 0n
+  const neg = text[0] === '-'
+  const body = neg ? text.slice(1) : text
+  const dot = body.indexOf('.')
+  const int = (dot === -1 ? body : body.slice(0, dot)) || '0'
+  const dec = dot === -1 ? '' : body.slice(dot + 1)
   const fen = BigInt((dec.slice(0, MAX_DEC_DIGITS) || '0').padEnd(MAX_DEC_DIGITS, '0'))
   const cents = BigInt(int) * 100n + fen
   return neg ? -cents : cents
