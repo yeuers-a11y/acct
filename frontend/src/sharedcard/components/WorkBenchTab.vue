@@ -693,7 +693,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, Download, Search, Sort } from '@element-plus/icons-vue'
 import {
   bookTone,
@@ -769,6 +769,8 @@ const selectedBankIds = ref(new Set())
 const selectedEntryIds = ref(new Set())
 
 // 期间横条滚动状态
+let alive = true
+let periodScrollTimer = null
 const periodChipsRef = ref(null)
 const periodAtStart = ref(true)
 const periodAtEnd = ref(true)
@@ -831,6 +833,7 @@ function toggleLedgerPeriod(m) {
 }
 
 function syncPeriodButtons() {
+  if (!alive) return
   const box = periodChipsRef.value
   if (!box) return
   periodAtStart.value = box.scrollTop <= 1
@@ -838,19 +841,33 @@ function syncPeriodButtons() {
 }
 
 function shiftPeriodChips(dir) {
+  if (!alive) return
   const box = periodChipsRef.value
   if (!box) return
   box.scrollBy({ top: dir * 29, behavior: 'smooth' })
-  setTimeout(syncPeriodButtons, 200)
+  if (periodScrollTimer !== null) clearTimeout(periodScrollTimer)
+  periodScrollTimer = setTimeout(() => {
+    periodScrollTimer = null
+    if (alive) syncPeriodButtons()
+  }, 200)
 }
 
 watch(showPeriods, async open => {
-  if (!open) return
+  if (!open || !alive) return
   await nextTick()
+  if (!alive) return
   const box = periodChipsRef.value
   if (box) {
     box.scrollTop = box.scrollHeight
     syncPeriodButtons()
+  }
+})
+
+onBeforeUnmount(() => {
+  alive = false
+  if (periodScrollTimer !== null) {
+    clearTimeout(periodScrollTimer)
+    periodScrollTimer = null
   }
 })
 
