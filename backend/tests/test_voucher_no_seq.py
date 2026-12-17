@@ -18,6 +18,7 @@ from app.core.voucher_no import seq_expr, seq_of
 SAMPLES = [
     "记0001", "记0012", "记0100", "记100", "记",
     "wochakan", "0012", "记 12", "记-3", "A-0007", "12",
+    "记99999999999999",
 ]
 
 

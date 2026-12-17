@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy import Integer, func
+from sqlalchemy import Numeric, func
 
 #: 尾部数字。SQL 与 Python 共用这一条正则 —— 两边抠出来的必须是同一个数。
 _TRAILING_DIGITS = r"(\d+)$"
@@ -39,7 +39,9 @@ def seq_expr(col):
     抠不出数字给 -1（见模块 docstring）。
     """
     digits = func.substring(col, _TRAILING_DIGITS)
-    return func.coalesce(func.cast(digits, Integer), -1)
+    # 与 ``next_voucher_no`` 一样用 Numeric：凭证号允许的 32 字内可以
+    # 带超过 int4 上限的序号，强转 Integer 会让整个列表查询直接报错。
+    return func.coalesce(func.cast(digits, Numeric), -1)
 
 
 def seq_of(no: str | None) -> int:
