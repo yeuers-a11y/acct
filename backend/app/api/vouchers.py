@@ -30,7 +30,7 @@ from app.accounting import importer as svc_import
 from app.accounting import organize as svc_organize
 from app.accounting import vouchers as svc
 from app.accounting.util import MONEY_LIMIT, constraint_name, find_period, money
-from app.api.schemas import BatchIds, DbId, VoucherIn
+from app.api.schemas import BatchIds, DbId, DbInt, VoucherIn
 from app.core.business_time import business_today
 from app.core import idempotency as idem
 from app.core.db import begin_repeatable_read, get_db
@@ -704,7 +704,7 @@ def discard_import(batch_id: DbId, book: Book = Depends(get_my_book), db: Sessio
 
 
 @router.get("/next")
-def next_voucher(period_id: Optional[int] = None, book: Book = Depends(get_my_book),
+def next_voucher(period_id: Optional[DbInt] = None, book: Book = Depends(get_my_book),
                  db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write),
                  user: SysUser = Depends(get_current_user)):
     """新开一张时页面上要预填的两个值：下一个凭证号、这个期间最后一张的日期。
@@ -737,7 +737,7 @@ def next_voucher(period_id: Optional[int] = None, book: Book = Depends(get_my_bo
 
 
 @router.get("/insert-preview")
-def insert_preview(after_id: int, position: str = "before",
+def insert_preview(after_id: DbInt, position: str = "before",
                    book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                    _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     """「插入凭证」/「增加凭证」页面要预填的东西：插在谁前面或后面、这张拿哪个号、谁要顺位。
@@ -774,7 +774,7 @@ def insert_preview(after_id: int, position: str = "before",
 
 
 @router.get("/period-check")
-def period_check(period_id: Optional[int] = None, book: Book = Depends(get_my_book),
+def period_check(period_id: Optional[DbInt] = None, book: Book = Depends(get_my_book),
                  db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write)):
     """某个期间的「整理就绪」体检：断号 + 时序。全程只读。
 
