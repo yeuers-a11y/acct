@@ -232,6 +232,16 @@ const selection = ref([])
 const deletingId = ref(null)
 /** 顶栏那个期间的「整理就绪」体检结果。干净就是 null，不占地方。 */
 const check = ref(null)
+/**
+ * 体检自有代次守卫：它跟主列表不是同一趟查询（固定查顶栏期间、不跟筛选走），
+ * 不能蹭主列表的 `run/isStale`——主列表连点翻页会把体检那一趟误判过期，
+ * 反之体检先回也会把主列表那一趟顶掉。各自一趟最新才算数。
+ */
+const {
+  run: runCheck,
+  isStale: isCheckStale,
+  invalidate: invalidateCheck,
+} = useLatestLoad('voucher/list-check')
 /** 这张凭证能不能改/删：**它自己所属的期间**已结账、或本身已记账，都锁死。
  *
  *  不能拿顶栏的期间判：填了任一筛选条件时列表跨期间（见 queryParams），
@@ -427,12 +437,17 @@ useForegroundRefresh(() => load({ silent: true }))
  * （对比 ``neighbour``：那个是前端摆着按钮、后端却拒，结论不一致，才要放开后端。）
  */
 async function loadCheck() {
-  if (!store.bookId || !store.periodId) { check.value = null; return }
-  if (!store.canWrite) { check.value = null; return }
+  if (!store.bookId || !store.periodId) { invalidateCheck(); check.value = null; return }
+  if (!store.canWrite) { invalidateCheck(); check.value = null; return }
+  const bookId = store.bookId
+  const periodId = store.periodId
   try {
-    const r = await api.voucherPeriodCheck(store.bookId, store.periodId)
+    const r = await runCheck(() => api.voucherPeriodCheck(bookId, periodId))
+    // 旧体检晚回不能盖新期间：筛选跨月时顶栏期间还会变，体检认的是入口那一期。
+    if (isCheckStale(r) || store.bookId !== bookId || store.periodId !== periodId) return
     check.value = r
   } catch {
+    if (store.bookId !== bookId || store.periodId !== periodId) return
     check.value = null
   }
 }

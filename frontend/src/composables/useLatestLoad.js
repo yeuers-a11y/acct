@@ -15,6 +15,7 @@ export const STALE = Symbol('stale-response')
  *   · views/ledger/BalanceSheet.vue    'ledger/balance'
  *   · views/report/ReportView.vue      'report/render'
  *   · views/voucher/VoucherList.vue    'voucher/list'
+ *   · views/voucher/VoucherList.vue    'voucher/list-check'（体检独立一趟）
  *   · views/voucher/VoucherOrganize.vue 'voucher/organize-check / preview'
  *   · views/voucher/InvoiceImport.vue  'invoice/page'
  *   · views/print/PrintTemplate.vue    'print/template-list / template-detail / preview-data'
