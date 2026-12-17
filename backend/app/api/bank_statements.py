@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.schemas import (BankStatementConfigIn, BankStatementReparseIn,
+from app.api.schemas import (BankStatementConfigIn, BankStatementReparseIn, DbId,
                              BankStatementReviewIn,
                              BankStatementRowDirectionIn,
                              BankStatementRowPatchIn,
@@ -421,7 +421,7 @@ def export_fund_line(request: Request, account_subject_id: int = Query(...),
 
 
 @router.get("/{statement_id}")
-def get_statement(statement_id: int, book: Book = Depends(get_my_book),
+def get_statement(statement_id: DbId, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db)):
     try:
         begin_repeatable_read(db)
@@ -432,7 +432,7 @@ def get_statement(statement_id: int, book: Book = Depends(get_my_book),
 
 
 @router.get("/{statement_id}/rows")
-def get_rows(statement_id: int, book: Book = Depends(get_my_book),
+def get_rows(statement_id: DbId, book: Book = Depends(get_my_book),
              db: Session = Depends(get_db)):
     try:
         begin_repeatable_read(db)
@@ -442,7 +442,7 @@ def get_rows(statement_id: int, book: Book = Depends(get_my_book),
 
 
 @router.post("/{statement_id}/reparse")
-def reparse(statement_id: int, payload: BankStatementReparseIn, request: Request,
+def reparse(statement_id: DbId, payload: BankStatementReparseIn, request: Request,
             book: Book = Depends(get_my_book), db: Session = Depends(get_db),
             _link: UserBook = Depends(require_book_write)):
     """重新解析。
@@ -467,7 +467,7 @@ def reparse(statement_id: int, payload: BankStatementReparseIn, request: Request
 
 
 @router.delete("/{statement_id}")
-def delete_statement(statement_id: int, request: Request,
+def delete_statement(statement_id: DbId, request: Request,
                      book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                      _link: UserBook = Depends(require_book_write)):
     try:
@@ -491,7 +491,7 @@ def delete_statement(statement_id: int, request: Request,
 
 
 @router.get("/{statement_id}/file")
-def download_original(statement_id: int, book: Book = Depends(get_my_book),
+def download_original(statement_id: DbId, book: Book = Depends(get_my_book),
                       db: Session = Depends(get_db)):
     """下载原件。
 
@@ -520,7 +520,7 @@ def download_original(statement_id: int, book: Book = Depends(get_my_book),
 
 
 @router.patch("/rows/{row_id}")
-def patch_row(row_id: int, payload: BankStatementRowPatchIn, request: Request,
+def patch_row(row_id: DbId, payload: BankStatementRowPatchIn, request: Request,
               book: Book = Depends(get_my_book), db: Session = Depends(get_db),
               _link: UserBook = Depends(require_book_write)):
     """改一行：指定对方科目，或忽略 / 恢复。"""
@@ -543,7 +543,7 @@ def patch_row(row_id: int, payload: BankStatementRowPatchIn, request: Request,
 
 
 @router.post("/rows/{row_id}/direction")
-def post_row_direction(row_id: int, payload: BankStatementRowDirectionIn, request: Request,
+def post_row_direction(row_id: DbId, payload: BankStatementRowDirectionIn, request: Request,
                        book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                        _link: UserBook = Depends(require_book_write)):
     """人工指定一行的收支方向。"""
@@ -560,7 +560,7 @@ def post_row_direction(row_id: int, payload: BankStatementRowDirectionIn, reques
 
 
 @router.post("/{statement_id}/plan-vouchers")
-def plan_vouchers(statement_id: int, request: Request, book: Book = Depends(get_my_book),
+def plan_vouchers(statement_id: DbId, request: Request, book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db),
                   _link: UserBook = Depends(require_book_write)):
     """算可制证清单与去重结论。**不写凭证，但会持久化去重标记。**"""
@@ -577,7 +577,7 @@ def plan_vouchers(statement_id: int, request: Request, book: Book = Depends(get_
 
 
 @router.post("/{statement_id}/commit-vouchers")
-def commit_vouchers(statement_id: int, request: Request, book: Book = Depends(get_my_book),
+def commit_vouchers(statement_id: DbId, request: Request, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db),
                     _link: UserBook = Depends(require_book_write),
                     user: SysUser = Depends(get_current_user)):
@@ -595,7 +595,7 @@ def commit_vouchers(statement_id: int, request: Request, book: Book = Depends(ge
 
 
 @router.post("/rows/{row_id}/reclassify")
-def post_row_reclassify(row_id: int, payload: BankStatementRowReclassifyIn,
+def post_row_reclassify(row_id: DbId, payload: BankStatementRowReclassifyIn,
                         request: Request, book: Book = Depends(get_my_book),
                         db: Session = Depends(get_db),
                         _link: UserBook = Depends(require_book_write),
@@ -630,7 +630,7 @@ def post_row_reclassify(row_id: int, payload: BankStatementRowReclassifyIn,
 
 
 @router.post("/rows/{row_id}/review/confirm")
-def post_row_review_confirm(row_id: int, payload: BankStatementReviewIn,
+def post_row_review_confirm(row_id: DbId, payload: BankStatementReviewIn,
                              request: Request, book: Book = Depends(get_my_book),
                              db: Session = Depends(get_db),
                              _link: UserBook = Depends(require_book_write),
@@ -659,7 +659,7 @@ def post_row_review_confirm(row_id: int, payload: BankStatementReviewIn,
 
 
 @router.post("/rows/{row_id}/review/dismiss")
-def post_row_review_dismiss(row_id: int, payload: BankStatementReviewIn,
+def post_row_review_dismiss(row_id: DbId, payload: BankStatementReviewIn,
                              request: Request, book: Book = Depends(get_my_book),
                              db: Session = Depends(get_db),
                              _link: UserBook = Depends(require_book_write)):
@@ -752,7 +752,7 @@ def post_rule(payload: BankStatementRuleIn, request: Request,
 
 
 @rules_router.patch("/{rule_id}")
-def patch_rule(rule_id: int, payload: BankStatementRulePatch, request: Request,
+def patch_rule(rule_id: DbId, payload: BankStatementRulePatch, request: Request,
                book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                _link: UserBook = Depends(require_book_write)):
     try:
@@ -768,7 +768,7 @@ def patch_rule(rule_id: int, payload: BankStatementRulePatch, request: Request,
 
 
 @rules_router.delete("/{rule_id}")
-def delete_rule(rule_id: int, request: Request, book: Book = Depends(get_my_book),
+def delete_rule(rule_id: DbId, request: Request, book: Book = Depends(get_my_book),
                 db: Session = Depends(get_db),
                 _link: UserBook = Depends(require_book_write)):
     try:
