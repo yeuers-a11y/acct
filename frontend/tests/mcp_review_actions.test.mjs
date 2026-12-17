@@ -737,6 +737,18 @@ await t('确认保存与结果核实期间，弹窗关闭、取消与密码输�
   assert.match(VIEW, /:disabled="!canConfirm \|\| busy \|\| verifying \|\| \(requiresPassword && !password\)"/)
 })
 
+await t('驳回确认框打开前取锁，且期间不能再打开确认保存', () => {
+  assert.match(VIEW, /<el-button :disabled="busy \|\| verifying \|\| rejecting" :loading="rejecting"/)
+  assert.match(VIEW, /<el-button type="primary" :disabled="!canConfirm \|\| busy \|\| verifying \|\| rejecting"/)
+  const ask = VIEW.match(/async function askReject\(\) \{[\s\S]*?\n\}/)
+  assert.ok(ask, '源码里找不到 askReject')
+  assert.match(ask[0], /busy\.value \|\| verifying\.value \|\| rejecting\.value/)
+  assert.match(ask[0], /rejecting\.value = true[\s\S]{0,180}ElMessageBox\.confirm/)
+  const open = VIEW.match(/function openConfirm\(\) \{[\s\S]*?\n\}/)
+  assert.ok(open, '源码里找不到 openConfirm')
+  assert.match(open[0], /busy\.value \|\| verifying\.value \|\| rejecting\.value/)
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

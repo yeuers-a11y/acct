@@ -326,12 +326,13 @@
           <!-- 提案有终态了（已保存/已驳回）就只剩一句说明：再摆两个点不动的按钮
                会让人以为还能操作。 -->
           <div v-if="!terminal" class="action-buttons">
-            <el-button :disabled="busy || verifying" :loading="busy && rejecting"
+            <el-button :disabled="busy || verifying || rejecting" :loading="rejecting"
                        @click="askReject">
               不用改
             </el-button>
             <el-button v-if="staleDetected || stateUnknown" :loading="loading" @click="load">重新加载</el-button>
-            <el-button type="primary" :disabled="!canConfirm" @click="openConfirm">
+            <el-button type="primary" :disabled="!canConfirm || busy || verifying || rejecting"
+                       @click="openConfirm">
               {{ confirmButtonText }}
             </el-button>
           </div>
@@ -715,7 +716,7 @@ function cnPeriod(text) {
 }
 
 function openConfirm() {
-  if (!canConfirm.value) return
+  if (!canConfirm.value || busy.value || verifying.value || rejecting.value) return
   password.value = ''
   confirmError.value = ''
   confirmVisible.value = true
@@ -733,7 +734,7 @@ function onConfirmClosed() {
 }
 
 async function doConfirm() {
-  if (busy.value || verifying.value) return
+  if (busy.value || verifying.value || rejecting.value) return
   if (requiresPassword.value && !password.value) return ElMessage.warning('请输入当前密码')
   confirmError.value = ''
   const path = route.fullPath
@@ -788,20 +789,20 @@ async function doConfirm() {
 }
 
 async function askReject() {
-  if (terminal.value || busy.value || verifying.value) return
+  if (terminal.value || busy.value || verifying.value || rejecting.value) return
   const path = route.fullPath
-  try {
-    await ElMessageBox.confirm(
-      '驳回后这张提案就作废了，你的账一个数都不会动。确定不用改吗？',
-      '确定不用改吗',
-      { type: 'warning', confirmButtonText: '确定不用改', cancelButtonText: '再看看' },
-    )
-  } catch {
-    return
-  }
-  if (path !== route.fullPath) return
   rejecting.value = true
   try {
+    try {
+      await ElMessageBox.confirm(
+        '驳回后这张提案就作废了，你的账一个数都不会动。确定不用改吗？',
+        '确定不用改吗',
+        { type: 'warning', confirmButtonText: '确定不用改', cancelButtonText: '再看看' },
+      )
+    } catch {
+      return
+    }
+    if (path !== route.fullPath) return
     const result = await reject()
     if (path !== route.fullPath || result.reason === 'retargeted') return
     if (result.ok) ElMessage.success('已驳回，你的账没有任何改动')
