@@ -28,6 +28,7 @@ from app.core.security import decode_access_token, verify_password
 from app.models import Book, SysTokenRevocation, SysUser, UserBook
 
 bearer = HTTPBearer(auto_error=False)
+DB_INT_MAX = 2_147_483_647
 
 # 账套角色的**唯一**合法取值。
 #
@@ -86,7 +87,7 @@ def get_current_user(
         user_id = int(sub)
     except (TypeError, ValueError, OverflowError):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
-    if not 1 <= user_id <= 2_147_483_647:
+    if not 1 <= user_id <= DB_INT_MAX:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
     jti = payload.get("jti")
     if jti:
@@ -291,6 +292,8 @@ def require_book_write(book_id: int, db: Session = Depends(get_db),
 def _link_and_book(request: Optional[Request], db: Session,
                    user_id: int, book_id: int) -> tuple[UserBook, Optional[Book]]:
     """一次查询同时取回 ``UserBook`` 与 ``Book``，并在同一个请求内复用。"""
+    if not 1 <= book_id <= DB_INT_MAX:
+        raise HTTPException(422, "账套编号超出数据库整数范围")
     link_cache = None
     book_cache = None
     if request is not None:
@@ -338,6 +341,8 @@ def _link_or_403(request: Optional[Request], db: Session,
     没有 ``request``（比如被当成普通函数直接调用）时退化成每次都查：
     少一次优化，但不会因为拿不到 request 就崩。
     """
+    if not 1 <= book_id <= DB_INT_MAX:
+        raise HTTPException(422, "账套编号超出数据库整数范围")
     cache = None
     if request is not None:
         cache = getattr(request.state, "_cwq_book_links", None)

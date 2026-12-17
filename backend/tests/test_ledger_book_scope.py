@@ -83,6 +83,13 @@ def test_账簿查询的越界编号返回422(client, auth, book):
     assert not failures, "越界编号没有在请求层被拒：" + "；".join(failures)
 
 
+def test_账套路径编号越界返回422(client, auth):
+    r = client.get("/api/books/2147483648/ledger/balance", headers=auth)
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+    ok = client.get("/api/books/2147483647/ledger/balance", headers=auth)
+    assert ok.status_code == 403, f"最大合法编号未走授权查询：{ok.status_code} {ok.text}"
+
+
 def test_明细账拒绝本账套的非明细科目也不报错(client, auth, db, book, subjects):
     """非明细科目本身是合法 ID，只是没有自己的分录 —— 该返回空页而不是 404。
 
