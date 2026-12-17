@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.accounting.util import constraint_name
+from app.api.schemas import DbId
 from app.api.vouchers import _book_subjects, _serialize
 from app.core.business_time import business_today
 from app.core.db import begin_repeatable_read, get_db
@@ -397,7 +398,7 @@ def templates(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
 
 
 @router.get("/templates/{template_id}")
-def template_detail(template_id: int, book: Book = Depends(get_my_book),
+def template_detail(template_id: DbId, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db), user: SysUser = Depends(get_current_user)):
     t = _scoped_template(db, book, template_id, user.id)
     merged = _tpl_dict(t)
@@ -466,7 +467,7 @@ def create_template(payload: TemplateIn, book: Book = Depends(get_my_book),
 
 
 @router.put("/templates/{template_id}")
-def update_template(template_id: int, payload: TemplatePatch, book: Book = Depends(get_my_book),
+def update_template(template_id: DbId, payload: TemplatePatch, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db), link: UserBook = Depends(get_book_link),
                     user: SysUser = Depends(get_current_user),
                     _link: UserBook = Depends(require_book_write)):
@@ -525,7 +526,7 @@ def update_template(template_id: int, payload: TemplatePatch, book: Book = Depen
 
 
 @router.delete("/templates/{template_id}")
-def delete_template(template_id: int, book: Book = Depends(get_my_book),
+def delete_template(template_id: DbId, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db), link: UserBook = Depends(get_book_link),
                     user: SysUser = Depends(get_current_user),
                     _link: UserBook = Depends(require_book_write)):
@@ -547,7 +548,7 @@ def delete_template(template_id: int, book: Book = Depends(get_my_book),
 
 
 @router.post("/templates/{template_id}/copy")
-def copy_template(template_id: int, book: Book = Depends(get_my_book),
+def copy_template(template_id: DbId, book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db), link: UserBook = Depends(get_book_link),
                   user: SysUser = Depends(get_current_user),
                   _link: UserBook = Depends(require_book_write)):

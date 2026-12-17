@@ -209,6 +209,29 @@ def test_对账接口的越界流水与规则编号返回422(client, auth, book)
     assert not failures, "越界对账编号没有在请求层被拒：" + "；".join(failures)
 
 
+def test_打印模板接口的越界模板编号返回422(client, auth, book):
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/print/templates/2147483648",
+            headers=auth),
+        lambda: client.put(
+            f"/api/books/{book.id}/print/templates/2147483648",
+            headers=auth, json={}),
+        lambda: client.delete(
+            f"/api/books/{book.id}/print/templates/2147483648",
+            headers=auth),
+        lambda: client.post(
+            f"/api/books/{book.id}/print/templates/2147483648/copy",
+            headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界打印模板编号没有在请求层被拒：" + "；".join(failures)
+
+
 def test_发票检索的超大页码返回422(client, auth, book):
     r = client.get(
         f"/api/books/{book.id}/invoices/search",
