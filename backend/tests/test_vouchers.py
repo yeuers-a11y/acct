@@ -1500,6 +1500,22 @@ def test_NaN与无穷大被拒_不是500(client, auth, book, subjects, bad):
     assert r.status_code in (400, 422), f"金额 {bad!r} 得到了 {r.status_code}：{r.text}"
 
 
+def test_分录科目编号越界被拒_不是500(client, auth, book):
+    """科目编号超过数据库整数范围时，应在请求校验层返回 422。"""
+    entries = [
+        {"subject_id": 2_147_483_648, "direction": "DEBIT",
+         "amount": "100", "summary": "越界编号"},
+        {"subject_id": 2_147_483_648, "direction": "CREDIT",
+         "amount": "100", "summary": "越界编号"},
+    ]
+    r = client.post(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        json={"voucher_date": "2026-01-15", "entries": entries},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_金额量级越界时凭证没有落库(client, db, auth, book, subjects):
     """拒绝要干净：不能留下一张「半张凭证」。"""
     before = db.scalar(select(func.count()).select_from(Voucher))

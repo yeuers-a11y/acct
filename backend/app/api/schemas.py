@@ -7,6 +7,8 @@ from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, Field
 
 Direction = Literal["DEBIT", "CREDIT"]
+# PostgreSQL 主键是 INTEGER；Python 能接收的更大整数不能直接带到查询参数里。
+DbId = Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
 # ---- 认证 ----
@@ -102,10 +104,10 @@ class BookOrderIn(BaseModel):
 
     # 上限不是业务规则，是防御：真有人一次几千个账套时，
     # 那不是「排个序」而是别的东西，不该由这个接口默默接下
-    book_ids: list[int] = Field(min_length=0, max_length=500)
+    book_ids: list[DbId] = Field(min_length=0, max_length=500)
 
     # 用户动的是哪一本。服务端拿它和独立算出来的位移核对，核不上就不计数。
-    moved_book_id: Optional[int] = None
+    moved_book_id: Optional[DbId] = None
 
 
 class BookGroupIn(BaseModel):
@@ -126,8 +128,8 @@ class BookGroupAssignIn(BaseModel):
     `group_id` 传 null = 回到「未分组」（那一段里序号照旧从 01 起）。
     """
 
-    book_id: int = Field(ge=1)
-    group_id: Optional[int] = Field(default=None, ge=1)
+    book_id: DbId
+    group_id: Optional[DbId] = None
 
 
 class InternalGroupIn(BaseModel):
@@ -148,7 +150,7 @@ class InternalGroupIn(BaseModel):
 
 
 class OpeningIn(BaseModel):
-    subject_id: int
+    subject_id: DbId
     amount: Decimal = Decimal("0")
 
 
@@ -177,7 +179,7 @@ class SubjectIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     category: Literal["ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT"]
     direction: Direction = "DEBIT"
-    parent_id: Optional[int] = None
+    parent_id: Optional[DbId] = None
     carry_forward: bool = False
     # 新科目落在**哪一年**的科目表上。
     #
@@ -219,7 +221,7 @@ class SubjectEditIn(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     category: Optional[Literal["ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT"]] = None
     direction: Optional[Direction] = None
-    parent_id: Optional[int] = None
+    parent_id: Optional[DbId] = None
     carry_forward: Optional[bool] = None
     is_leaf: Optional[bool] = None
     sort_no: Optional[int] = None
@@ -231,7 +233,7 @@ class SubjectEditIn(BaseModel):
 
 # ---- 凭证 ----
 class EntryIn(BaseModel):
-    subject_id: int
+    subject_id: DbId
     direction: Direction
     amount: Decimal
     summary: str = ""
@@ -313,9 +315,7 @@ class BatchIds(BaseModel):
     # （实测 70000 个 id 必现）。同一个模型也被 ``/post`` 与 ``/unpost`` 用。
     #
     # 2000 张一批远超正常需要（批量记账/反记账通常是几十张）。
-    ids: list[Annotated[int, Field(ge=1, le=2_147_483_647)]] = Field(
-        max_length=2000
-    )
+    ids: list[DbId] = Field(max_length=2000)
 
 
 # ---- 发票导入 ----
@@ -332,18 +332,18 @@ class InvoiceConfigIn(BaseModel):
     # 一个账套可以有**多个**本方税号（关联公司、子公司共用一本账），
     # 逗号隔开 —— 32 位只放得下一个 18 位税号，两个就超了。
     taxpayer_id: str = Field(default="", max_length=128)
-    output_tax_subject_id: Optional[int] = None
-    input_credit_subject_id: Optional[int] = None
-    output_debit_subject_id: Optional[int] = None
-    input_fallback_subject_id: Optional[int] = None
-    output_fallback_subject_id: Optional[int] = None
+    output_tax_subject_id: Optional[DbId] = None
+    input_credit_subject_id: Optional[DbId] = None
+    output_debit_subject_id: Optional[DbId] = None
+    input_fallback_subject_id: Optional[DbId] = None
+    output_fallback_subject_id: Optional[DbId] = None
 
 
 class InvoiceRuleIn(BaseModel):
     match_type: Literal["SELLER", "ITEM"]
     invoice_type: Literal["INPUT", "OUTPUT", "BOTH"] = "BOTH"
     keyword: str = Field(min_length=1, max_length=128)
-    subject_id: int
+    subject_id: DbId
     priority: int = Field(default=0, ge=-1000, le=1000)
     active: bool = True
 
@@ -352,7 +352,7 @@ class InvoiceRulePatch(BaseModel):
     match_type: Optional[Literal["SELLER", "ITEM"]] = None
     invoice_type: Optional[Literal["INPUT", "OUTPUT", "BOTH"]] = None
     keyword: Optional[str] = Field(default=None, min_length=1, max_length=128)
-    subject_id: Optional[int] = None
+    subject_id: Optional[DbId] = None
     priority: Optional[int] = Field(default=None, ge=-1000, le=1000)
     active: Optional[bool] = None
 
@@ -398,7 +398,7 @@ class BankStatementRowSubjectIn(BaseModel):
     同一件事，而前者是用户的一个明确动作。
     """
 
-    subject_id: int
+    subject_id: DbId
     amount: Decimal
     summary: Optional[str] = Field(default=None, max_length=256)
 
@@ -420,7 +420,7 @@ class BankStatementRowPatchIn(BaseModel):
     """
 
     plan_subjects: Optional[list[BankStatementRowSubjectIn]] = None
-    plan_subject_id: Optional[int] = None
+    plan_subject_id: Optional[DbId] = None
     status: Optional[Literal["OPEN", "IGNORED"]] = None
     summary: Optional[str] = Field(default=None, max_length=256)
 
@@ -432,7 +432,7 @@ class BankStatementRowReclassifyIn(BaseModel):
     从「记在 1001 上的那笔」挪到「这份对账单绑定的账户上」。
     """
 
-    entry_id: int
+    entry_id: DbId
 
 
 class BankStatementReviewIn(BaseModel):
@@ -446,7 +446,7 @@ class BankStatementReviewIn(BaseModel):
     一条对得上的分录。
     """
 
-    voucher_id: int
+    voucher_id: DbId
 
 
 class BankStatementConfigIn(BaseModel):
@@ -495,7 +495,7 @@ class BankStatementRuleIn(BaseModel):
     account_subject_code: str = Field(min_length=1, max_length=32)
     match_field: Literal["SUMMARY", "PURPOSE", "CP_NAME"] = "SUMMARY"
     keyword: str = Field(min_length=1, max_length=128)
-    subject_id: int
+    subject_id: DbId
     priority: int = Field(default=0, ge=-1000, le=1000)
     active: bool = True
     #: 这条规则命中时，生成的凭证用哪个摘要模板。**空 = 用账套级默认。**
@@ -507,7 +507,7 @@ class BankStatementRulePatch(BaseModel):
     account_subject_code: Optional[str] = Field(default=None, min_length=1, max_length=32)
     match_field: Optional[Literal["SUMMARY", "PURPOSE", "CP_NAME"]] = None
     keyword: Optional[str] = Field(default=None, min_length=1, max_length=128)
-    subject_id: Optional[int] = None
+    subject_id: Optional[DbId] = None
     priority: Optional[int] = Field(default=None, ge=-1000, le=1000)
     active: Optional[bool] = None
     summary_template: Optional[str] = Field(default=None, max_length=256)
