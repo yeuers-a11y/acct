@@ -541,7 +541,7 @@ def create_book_group(payload: BookGroupIn, user: SysUser = Depends(get_current_
 
 
 @router.put("/groups/{group_id}")
-def rename_book_group(group_id: int, payload: BookGroupIn,
+def rename_book_group(group_id: DbId, payload: BookGroupIn,
                       user: SysUser = Depends(get_current_user),
                       db: Session = Depends(get_db)):
     """改组名。改的是**这一组的标签**：组里的账套与组内先后都不动。"""
@@ -562,7 +562,7 @@ def rename_book_group(group_id: int, payload: BookGroupIn,
 
 
 @router.delete("/groups/{group_id}")
-def delete_book_group(group_id: int, user: SysUser = Depends(get_current_user),
+def delete_book_group(group_id: DbId, user: SysUser = Depends(get_current_user),
                       db: Session = Depends(get_db)):
     """删掉一个组。
 

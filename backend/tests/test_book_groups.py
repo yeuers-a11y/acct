@@ -48,6 +48,22 @@ def test_组名不能为空(client, auth):
     assert r.status_code == 400, r.text
 
 
+def test_分组路径的越界编号返回422(client, auth):
+    requests = (
+        lambda: client.put(
+            "/api/books/groups/2147483648",
+            headers=auth, json={"name": "越界分组"}),
+        lambda: client.delete(
+            "/api/books/groups/2147483648", headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界账套分组编号没有在请求层被拒：" + "；".join(failures)
+
+
 def test_改组名(client, auth):
     g = _mk_group(client, auth, "自营")
     r = client.put(f"/api/books/groups/{g['id']}", headers=auth,
