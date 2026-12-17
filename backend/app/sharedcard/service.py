@@ -281,8 +281,10 @@ def _iso_date(value):
     raw = _text(value)
     if not raw:
         return None
+    if len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+        return None
     try:
-        return date.fromisoformat(raw[:10])
+        return date.fromisoformat(raw)
     except ValueError:
         return None
 
