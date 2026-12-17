@@ -44,6 +44,11 @@ function makeHarness(handlers = {}) {
   const calls = { writes: [], rowLoads: 0, errors: [] }
   const store = { bookId: 7, canWrite: true }
   const activeStatementId = { value: 21 }
+  const rowDecisionBusy = { value: new Set() }
+  const savingPlan = { value: false }
+  const planDialog = { row: null }
+  const reclassifying = { value: false }
+  const reclassifyDialog = { row: null }
   const api = {
     setRowDirection(...args) {
       calls.writes.push(args)
@@ -53,18 +58,28 @@ function makeHarness(handlers = {}) {
   const page = new Function('deps', `
     const {
       ref, store, activeStatementId, statementStructureBusy,
+      rowDecisionBusy, savingPlan, planDialog, reclassifying, reclassifyDialog,
       api, ElMessage, loadRows,
     } = deps
     const directionBusy = ref(new Set())
     ${grabFn('currentBankContext')}
     ${grabFn('sameBankContext')}
+    ${grabFn('rowWriteBusy')}
     ${grabFn('doSetDirection')}
-    return { doSetDirection, directionBusy, statementStructureBusy }
+    return {
+      doSetDirection, directionBusy, statementStructureBusy, rowDecisionBusy,
+      savingPlan, planDialog, reclassifying, reclassifyDialog,
+    }
   `)({
     ref: (value) => ({ value }),
     store,
     activeStatementId,
     statementStructureBusy: { value: false },
+    rowDecisionBusy,
+    savingPlan,
+    planDialog,
+    reclassifying,
+    reclassifyDialog,
     api,
     ElMessage: { error(message) { calls.errors.push(message) } },
     loadRows: async () => { calls.rowLoads++ },
@@ -155,6 +170,18 @@ await test('生成、解析或删除对账单在途时不指定方向', async ()
   assert.equal(page.directionBusy.value.size, 0)
 })
 
+await test('同一行人工判断在途时不指定方向，别的行仍可并发', async () => {
+  const page = makeHarness()
+  page.rowDecisionBusy.value = new Set([33])
+
+  assert.equal(await page.doSetDirection({ id: 33 }, 'IN'), false)
+  assert.equal(page.calls.writes.length, 0)
+
+  const allowed = page.doSetDirection({ id: 34 }, 'OUT')
+  assert.equal(page.calls.writes.length, 1)
+  await allowed
+})
+
 await test('方向下拉在对应行保存期间禁用并显示加载态', () => {
   const at = PAGE.indexOf('@change="(v) => doSetDirection')
   assert.ok(at > 0, '找不到方向下拉')
@@ -163,7 +190,7 @@ await test('方向下拉在对应行保存期间禁用并显示加载态', () =>
   assert.match(select, /:loading="directionBusy\.has\(row\.id\)"/)
   assert.match(
     select,
-    /:disabled="!store\.canWrite \|\| statementStructureBusy \|\| directionBusy\.has\(row\.id\)"/,
+    /:disabled="!store\.canWrite \|\| statementStructureBusy \|\| rowWriteBusy\(row\.id\)"/,
   )
 })
 

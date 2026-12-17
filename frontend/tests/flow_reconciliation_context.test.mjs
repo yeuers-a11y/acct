@@ -78,6 +78,9 @@ function makeActionHarness() {
     store: { bookId: 7 },
     activeStatementId: { value: 101 },
     rowDecisionBusy: { value: new Set() },
+    directionBusy: { value: new Set() },
+    savingPlan: { value: false },
+    planDialog: { row: null },
     statementBusy: { value: false },
     statementStructureBusy: { value: false },
     reclassifying: { value: false },
@@ -116,7 +119,8 @@ function makeActionHarness() {
   }
   const functions = new Function('deps', `
     const {
-      store, activeStatementId, rowDecisionBusy,
+      store, activeStatementId, rowDecisionBusy, directionBusy,
+      savingPlan, planDialog,
       statementBusy, statementStructureBusy, reclassifying,
       reclassifyDialog, reparsing, deletingStatementId,
       current, statements, api, ElMessage, ElMessageBox,
@@ -126,6 +130,7 @@ function makeActionHarness() {
       loadRows, loadAll, resetManualMapping,
     } = deps
     ${HELPERS}
+    ${grabFn('rowWriteBusy', SRC)}
     ${[
       'doReclassify', 'doConfirmReview', 'doDismissReview', 'doIgnore', 'doReparse',
       'doDelete', 'applyManualMapping',
@@ -273,6 +278,24 @@ await test('不同流水可并行判断，先完成的一行不会释放另一�
 await test('生成凭证在途时，人工复核、忽略与改挂都不再发出', async () => {
   const harness = makeActionHarness()
   harness.statementStructureBusy.value = true
+
+  await harness.doConfirmReview(harness.row)
+  await harness.doDismissReview(harness.row)
+  await harness.doIgnore(harness.row)
+  await harness.doReclassify({ entry_id: 801 })
+
+  assert.equal(harness.calls.confirmReviews.length, 0)
+  assert.equal(harness.calls.dismissReviews.length, 0)
+  assert.equal(harness.calls.ignores.length, 0)
+  assert.equal(harness.calls.reclassifies.length, 0)
+  assert.equal(harness.calls.modals.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
+  assert.equal(harness.reclassifying.value, false)
+})
+
+await test('同一行指定方向在途时，忽略、复核与改挂都被挡住', async () => {
+  const harness = makeActionHarness()
+  harness.directionBusy.value = new Set([harness.row.id])
 
   await harness.doConfirmReview(harness.row)
   await harness.doDismissReview(harness.row)
