@@ -46,6 +46,7 @@ function ref(value) {
 
 function makeHarness(handlers = {}) {
   const calls = { starts: 0, polls: 0, resends: 0, finished: 0 }
+  const messages = []
   const state = {
     busy: ref(false),
     polling: ref(false),
@@ -72,19 +73,28 @@ function makeHarness(handlers = {}) {
     },
   }
   const functions = new Function('deps', `
+    let alive = true
     const {
       busy, polling, resending, visible, localError,
       store, ElMessage, pickErrorText,
     } = deps
     ${['send', 'poll', 'resend'].map(grabFn).join('\n')}
-    return { send, poll, resend }
+    return {
+      send,
+      poll,
+      resend,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     store,
-    ElMessage: { success() {} },
+    ElMessage: {
+      success: (message) => messages.push(['success', message]),
+      warning: (message) => messages.push(['warning', message]),
+    },
     pickErrorText: (error, fallback) => error?.message || fallback,
   })
-  return { ...functions, ...state, calls }
+  return { ...functions, ...state, calls, messages }
 }
 
 let pass = 0
@@ -167,6 +177,58 @@ await test('重发期间按钮与轮询同步禁用，取消入口仍保持可�
   const resend = (DIALOG.match(/<el-button\s+v-if="phase !== 'idle'"[\s\S]*?<\/el-button>/) || [''])[0]
   assert.match(resend, /:disabled="resendWait > 0 \|\| polling \|\| resending"/)
   assert.match(DIALOG, /<el-button :disabled="busy" @click="cancel">取消该操作<\/el-button>/)
+})
+
+console.log('')
+console.log('== 离页后的发送、轮询与重发 ==')
+
+await test('发送请求在途离页：晚到失败不再回填旧窗口错误', async () => {
+  const gate = deferred()
+  const page = makeHarness({ start: () => gate.promise })
+  const running = page.send()
+  page.unmount()
+  gate.reject(new Error('晚到失败'))
+  await running
+  assert.equal(page.localError.value, '')
+})
+
+await test('轮询在途离页：晚到成功不再裁决旧流程或提示', async () => {
+  const gate = deferred()
+  const page = makeHarness({ poll: () => gate.promise })
+  const running = page.poll(false)
+  page.unmount()
+  gate.resolve({ status: 'VERIFIED' })
+  await running
+  assert.equal(page.calls.finished, 0, '离页后仍替旧弹窗裁决了流程')
+  assert.equal(page.visible.value, true, '离页后仍改写了旧弹窗状态')
+  assert.equal(page.messages.length, 0, '离页后仍弹出了验证成功')
+})
+
+await test('轮询在途离页：晚到失败不再写旧窗口错误', async () => {
+  const gate = deferred()
+  const page = makeHarness({ poll: () => gate.promise })
+  const running = page.poll(true)
+  page.unmount()
+  gate.reject(new Error('网络失败'))
+  await running
+  assert.equal(page.localError.value, '')
+})
+
+await test('重发请求在途离页：晚到失败不再写旧窗口错误', async () => {
+  const gate = deferred()
+  const page = makeHarness({ resend: () => gate.promise })
+  const running = page.resend()
+  page.unmount()
+  gate.reject(new Error('重发失败'))
+  await running
+  assert.equal(page.localError.value, '')
+})
+
+await test('卸载钩子标记失活并停掉倒计时', () => {
+  const unmount = DIALOG.match(/onUnmounted\(\(\) => \{[\s\S]*?\n\}\)/)
+  assert.ok(unmount, 'onUnmounted 里没有本弹窗的生命周期处理')
+  assert.match(unmount[0], /alive = false/)
+  assert.match(unmount[0], /stopTimer\(\)/)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  mfa_dialog_actions: ${pass} passed, ${fail} failed`)

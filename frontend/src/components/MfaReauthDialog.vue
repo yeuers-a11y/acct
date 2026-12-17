@@ -102,11 +102,13 @@ const phase = computed(() => store.mfaReauth?.phase || 'idle')
 const left = computed(() => store.mfaReauthExpiresIn(now.value))
 const resendWait = computed(() => store.mfaReauthResendWait(now.value))
 const errorText = computed(() => localError.value || store.mfaReauth?.error || '')
+let alive = true
 
 // store 里出现「待重新验证」⇒ 把对话框打开。
 // 关掉对话框的唯一途径是「取消该操作」（见 cancel）—— 所以这里
 // **不监听** visible 变 false 去取消流程：那会把「误点遮罩」也当成取消。
 watch(() => store.mfaReauth, (v) => {
+  if (!alive) return
   if (v) {
     visible.value = true
     localError.value = ''
@@ -131,6 +133,7 @@ let timer = null
 function startTimer() {
   if (timer) return
   timer = setInterval(() => {
+    if (!alive) return
     now.value = Date.now()
     // 自动轮询：**验证通过之后要自动重试原动作**，管理员不该盯着屏幕
     // 手动点「我已验证」。4 秒一次：服务端最短间隔是 2 秒，10 分钟的
@@ -143,7 +146,10 @@ function stopTimer() {
   if (timer) { clearInterval(timer); timer = null }
 }
 startTimer()
-onUnmounted(stopTimer)
+onUnmounted(() => {
+  alive = false
+  stopTimer()
+})
 
 /**
  * 发一封验证邮件。
@@ -152,15 +158,15 @@ onUnmounted(stopTimer)
  * 只弹一个一闪而过的 toast 的话，管理员根本来不及读。
  */
 async function send() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   busy.value = true
   localError.value = ''
   try {
     await store.startMfaReauth()
   } catch (e) {
-    localError.value = pickErrorText(e, '发送验证邮件失败')
+    if (alive) localError.value = pickErrorText(e, '发送验证邮件失败')
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
@@ -171,11 +177,12 @@ async function send() {
  *   （手动的那次要把 loading 态显示出来；自动轮询不闪按钮）
  */
 async function poll(manual) {
-  if (polling.value || resending.value) return
+  if (!alive || polling.value || resending.value) return
   polling.value = true
   if (manual) busy.value = false
   try {
     const r = await store.pollMfaReauth()
+    if (!alive) return
     if (r.status === 'VERIFIED') {
       // 裁决交给 store：它会让拦截器去**自动重试**那个被拦下的动作。
       // 但**这一把可能不是它裁的**：管理员刚点了「取消该操作」、或者超时
@@ -188,9 +195,9 @@ async function poll(manual) {
       localError.value = r.error || '验证失败，请重新发送验证邮件'
     }
   } catch (e) {
-    localError.value = pickErrorText(e, '验证失败')
+    if (alive) localError.value = pickErrorText(e, '验证失败')
   } finally {
-    polling.value = false
+    if (alive) polling.value = false
   }
 }
 
@@ -198,11 +205,12 @@ function pollNow() { void poll(true) }
 
 /** 重新发送（链接丢了 / 没收到）。 */
 async function resend() {
-  if (resending.value || polling.value) return
+  if (!alive || resending.value || polling.value) return
   resending.value = true
   localError.value = ''
   try {
     const r = await store.resendMfaReauth()
+    if (!alive) return
     if (!r.ok && r.reason === 'too_soon') {
       localError.value = `发送太频繁，请 ${r.wait} 秒后再试`
     } else if (!r.ok && r.reason !== 'cancelled') {
@@ -211,9 +219,9 @@ async function resend() {
       localError.value = '重新发送失败，请再试一次'
     }
   } catch (e) {
-    localError.value = pickErrorText(e, '重新发送失败')
+    if (alive) localError.value = pickErrorText(e, '重新发送失败')
   } finally {
-    resending.value = false
+    if (alive) resending.value = false
   }
 }
 
@@ -224,6 +232,7 @@ async function resend() {
  * 签发令牌……）**没有**生效。闷声关掉对话框会让人以为已经做完了。
  */
 function cancel() {
+  if (!alive) return
   visible.value = false
   // **只有这一把真由这里裁的，才说「未执行」**：超时兜底或验证通过先结算过时
   // 它返回 false，那时原动作可能正在继续 —— 再说一句「未执行」就是假话，

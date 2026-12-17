@@ -50,7 +50,7 @@ function makeDialog() {
   }
   const factory = new Function(
     'watch', 'store', 'visible', 'localError', 'ElMessage', 'ctx',
-    `${WATCH_BLOCK}\nreturn ctx.handler`)
+    `let alive = true\n${WATCH_BLOCK}\nreturn ctx.handler`)
   const handler = factory(watch, store, visible, localError, ElMessage, ctx)
   return { store, visible, localError, messages, fire: (v) => handler(v) }
 }
