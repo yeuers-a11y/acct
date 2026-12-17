@@ -108,7 +108,7 @@ function makePage(entries, previews = {}) {
     let alive = true
     let varTimer = null
     const {
-      host, draft, year, month, varCatalog, varPreviews, varTargetIndex,
+      host, draft, year, month, varCatalog, varPreviews, varCarets, varTargetIndex,
       entryVarTarget, varTarget, entrySummary,
       editingId, tab, message, errorText, blankRule, blankEntry,
       setTimeout, clearTimeout,
@@ -147,6 +147,7 @@ function makePage(entries, previews = {}) {
     month,
     varCatalog,
     varPreviews,
+    varCarets,
     varTargetIndex,
     entryVarTarget: index => ({ key: 'entry:' + index, index }),
     varTarget: () => ({ key: 'entry:' + varTargetIndex.value, index: varTargetIndex.value }),
@@ -170,6 +171,7 @@ function makePage(entries, previews = {}) {
     draft,
     varCatalog,
     varPreviews,
+    varCarets,
     varTargetIndex,
     requests,
     gateAt(index) {
@@ -288,6 +290,42 @@ await test('预取结果只属于当前分录：旧代次晚回不覆盖已重�
   await running
 
   assert.equal(page.varPreviews.value['entry:0'], undefined)
+})
+
+await test('删除当前分录之前的一行：目标与光标继续跟着原分录', () => {
+  const page = makePage([
+    { summary: '第一条' },
+    { summary: '第二条' },
+    { summary: '第三条 {本月}' },
+    { summary: '第四条 {上月}' },
+  ])
+  page.varTargetIndex.value = 2
+  page.varCarets.value = { 'entry:1': 1, 'entry:2': 3, 'entry:3': 5 }
+
+  page.dropEntry(1)
+
+  assert.equal(page.varTargetIndex.value, 1)
+  assert.deepEqual(page.varCarets.value, { 'entry:1': 3, 'entry:2': 5 })
+})
+
+await test('切换到另一条规则：清掉上一条规则各自的光标位置', () => {
+  const page = makePage([{ summary: '旧规则 {本月}' }])
+  page.varCarets.value = { 'entry:0': 4 }
+
+  page.editRule({
+    id: 10,
+    name: '新规则',
+    day_of_month: 5,
+    entries: [{ code: '1001', direction: 'DEBIT', summary: '新规则 {本月}', amount: '10' }],
+    remark: '',
+    attachments: 0,
+    enabled: true,
+    start_label: '2026-01',
+    end_label: '',
+    note: '',
+  })
+
+  assert.deepEqual(page.varCarets.value, {})
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  periodic_variable_scope: ${pass} passed, ${fail} failed`)

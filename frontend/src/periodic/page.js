@@ -334,7 +334,7 @@ export default function createPeriodic(host) {
         runs.value = []
         plans.value = []
         amortRuns.value = []
-        resetVariablePreviewState(0)
+        resetVariablePreviewState(0, false, true)
       }
       async function switchBook() {
         await resetForBook()
@@ -365,12 +365,12 @@ export default function createPeriodic(host) {
           note: rule.note,
         }))
         tab.value = 'rules'
-        resetVariablePreviewState(0, true)
+        resetVariablePreviewState(0, true, true)
       }
       function resetDraft() {
         editingId.value = null
         draft.value = blankRule()
-        resetVariablePreviewState(0, true)
+        resetVariablePreviewState(0, true, true)
       }
       function addEntry(direction) {
         draft.value = { ...draft.value, entries: [...draft.value.entries, blankEntry(direction)] }
@@ -380,9 +380,21 @@ export default function createPeriodic(host) {
         draft.value = { ...draft.value, entries }
       }
       function dropEntry(index) {
+        const previousTarget = varTargetIndex.value
+        const nextTarget = previousTarget > index ? previousTarget - 1 : previousTarget
+        const nextCarets = {}
+        Object.entries(varCarets.value || {}).forEach(([key, caret]) => {
+          const match = /^entry:(\d+)$/.exec(key)
+          if (!match) return
+          const oldIndex = Number(match[1])
+          if (oldIndex === index) return
+          const nextIndex = oldIndex > index ? oldIndex - 1 : oldIndex
+          nextCarets['entry:' + nextIndex] = caret
+        })
+        varCarets.value = nextCarets
         const entries = draft.value.entries.filter((_entry, i) => i !== index)
         draft.value = { ...draft.value, entries: entries.length ? entries : blankRule().entries }
-        resetVariablePreviewState(null, true)
+        resetVariablePreviewState(nextTarget, true)
       }
       async function saveRule() {
         const saved = await host.api.post('/rules', { ...draft.value, book_id: bookId.value })
@@ -693,13 +705,14 @@ export default function createPeriodic(host) {
         })
       }
 
-      function resetVariablePreviewState(nextTargetIndex = null, refresh = false) {
+      function resetVariablePreviewState(nextTargetIndex = null, refresh = false, clearCarets = false) {
         if (varTimer) {
           clearTimeout(varTimer)
           varTimer = null
         }
         Object.keys(varSeq).forEach(key => { varSeq[key] += 1 })
         varPreviews.value = {}
+        if (clearCarets) varCarets.value = {}
         const entries = draft.value.entries || []
         const lastIndex = Math.max(0, entries.length - 1)
         if (nextTargetIndex !== null) {
