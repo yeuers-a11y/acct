@@ -59,6 +59,7 @@ async function test(name, fn) {
 
 function makePageHarness({
   confirm = async () => true,
+  getConfig = async () => ({}),
   saveConfig = async () => ({}),
   testConnection = async () => ({ message: '连接正常' }),
   triggerBackup = async () => ({ message: '已开始' }),
@@ -66,6 +67,7 @@ function makePageHarness({
   const calls = { confirms: 0, saves: [], tests: 0, triggers: 0, polls: 0 }
   const state = {
     actionBusy: { value: false },
+    loadingConfig: { value: false },
     saving: { value: false },
     testing: { value: false },
     running: { value: false },
@@ -95,6 +97,9 @@ function makePageHarness({
       },
     },
     api: {
+      getBackupConfig() {
+        return getConfig()
+      },
       saveBackupConfig(payload) {
         calls.saves.push(payload)
         return saveConfig(payload)
@@ -112,12 +117,12 @@ function makePageHarness({
 
   const functions = new Function('deps', `
     const {
-      actionBusy, saving, testing, running, form, akIdInput, akSecretInput,
+      actionBusy, loadingConfig, saving, testing, running, form, akIdInput, akSecretInput,
       ElMessage, ElMessageBox, api, poll,
     } = deps
-    ${['applySavedConfig', 'persistConfig', 'save', 'testConnection', 'clearKey', 'runNow']
+    ${['applySavedConfig', 'loadConfig', 'persistConfig', 'save', 'testConnection', 'clearKey', 'runNow']
     .map((name) => grabFn(name)).join('\n')}
-    return { persistConfig, save, testConnection, clearKey, runNow }
+    return { loadConfig, persistConfig, save, testConnection, clearKey, runNow }
   `)({
     ...state,
     poll() { calls.polls += 1 },
@@ -171,6 +176,37 @@ function makePollHarness(loadRuns) {
 }
 
 console.log('== 配置写操作共用入口锁 ==')
+
+await test('首次读取配置期间锁住写入口与表单，读完或失败后释放', async () => {
+  const reply = deferred()
+  const page = makePageHarness({ getConfig: () => reply.promise })
+  const loading = page.functions.loadConfig()
+
+  assert.equal(page.actionBusy.value, true)
+  assert.equal(page.loadingConfig.value, true)
+  assert.equal(await page.functions.save(), false)
+  await page.functions.testConnection()
+  await page.functions.clearKey()
+  await page.functions.runNow()
+  assert.equal(page.calls.saves.length, 0)
+  assert.equal(page.calls.tests, 0)
+  assert.equal(page.calls.confirms, 0)
+  assert.equal(page.calls.triggers, 0)
+
+  reply.resolve({ endpoint: 'oss.example.com', keep_days: { daily: 7, weekly: 70 } })
+  assert.equal(await loading, true)
+  assert.equal(page.form.endpoint, 'oss.example.com')
+  assert.equal(page.form.keep_daily_days, 7)
+  assert.equal(page.actionBusy.value, false)
+  assert.equal(page.loadingConfig.value, false)
+
+  const failed = makePageHarness({
+    getConfig: async () => { throw new Error('读取失败') },
+  })
+  assert.equal(await failed.functions.loadConfig(), false)
+  assert.equal(failed.actionBusy.value, false)
+  assert.equal(failed.loadingConfig.value, false)
+})
 
 await test('保存连点只提交一次，成功后同步服务端保留天数并清掉密钥输入', async () => {
   const reply = deferred()
@@ -322,7 +358,7 @@ await test('配置保存期间，两张配置表单的全部输入都禁用', ()
   const forms = [...PAGE.matchAll(/<el-form(?=\s)[^>]*>/g)]
   assert.equal(forms.length, 2)
   for (const form of forms) {
-    assert.match(form[0], /:disabled="saving"/)
+    assert.match(form[0], /:disabled="saving \|\| loadingConfig"/)
   }
 })
 

@@ -7,7 +7,7 @@
 
     <!-- ── 一、能不能备：开关与 OSS 参数 ─────────────────────────── -->
     <div class="card">
-      <el-form :model="form" label-width="142px" class="ds-form" :disabled="saving">
+      <el-form :model="form" label-width="142px" class="ds-form" :disabled="saving || loadingConfig">
         <el-form-item label="定时备份">
           <el-switch v-model="form.enabled" />
           <span class="muted form-hint">
@@ -80,7 +80,7 @@
         每天备份一次、每周一次、每月一次；一份产物归到它够格的<b>最高那一档</b>，
         所以月初那次是永久档，不必再为同一天补一份 30 天后会被删掉的日备份。
       </p>
-      <el-form :model="form" label-width="142px" class="ds-form keep-form" :disabled="saving">
+      <el-form :model="form" label-width="142px" class="ds-form keep-form" :disabled="saving || loadingConfig">
         <el-form-item label="天备份">
           <el-input-number v-model="form.keep_daily_days" :min="1" :max="3650" controls-position="right" style="width: 150px" />
           <span class="unit">天</span>
@@ -180,6 +180,7 @@ const TIER_LABEL = { daily: '天', weekly: '周', monthly: '月' }
 const TIER_TAG = { daily: 'info', weekly: 'warning', monthly: 'success' }
 
 const saving = ref(false)
+const loadingConfig = ref(false)
 const testing = ref(false)
 const running = ref(false)
 // 保存、测试、清除密钥和立即备份都作用于同一份配置或同一轮后台任务。
@@ -233,7 +234,18 @@ function applySavedConfig(saved) {
 }
 
 async function loadConfig() {
-  applySavedConfig(await api.getBackupConfig())
+  if (actionBusy.value) return false
+  actionBusy.value = true
+  loadingConfig.value = true
+  try {
+    applySavedConfig(await api.getBackupConfig())
+    return true
+  } catch {
+    return false
+  } finally {
+    loadingConfig.value = false
+    actionBusy.value = false
+  }
 }
 
 async function persistConfig() {
@@ -404,7 +416,7 @@ function poll() {
   }, 3000)
 }
 
-onMounted(() => { loadConfig(); loadRuns() })
+onMounted(() => { void loadConfig(); loadRuns() })
 onBeforeUnmount(stopPolling)
 </script>
 
