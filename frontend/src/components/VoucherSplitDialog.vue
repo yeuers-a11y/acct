@@ -115,6 +115,7 @@ const error = ref('')
 const atLine = ref(0)
 /** 「确认拆分」在途：这一趟还没回来之前，不再发第二趟。 */
 const submitting = ref(false)
+let loadSeq = 0
 
 /**
  * 候选：服务端给的是权威的，它还没回来时先用本地算的顶上。
@@ -152,17 +153,20 @@ const canConfirm = computed(
 const movedCount = computed(() => (preview.value?.moved || []).length)
 
 async function load() {
+  const seq = ++loadSeq
   error.value = ''
   preview.value = null
   atLine.value = 0
   if (!props.voucherId) return
   try {
     const p = await api.splitPreview(props.bookId, props.voucherId)
+    if (seq !== loadSeq) return
     preview.value = p
     // 默认选中第一个能拆的地方
     const firstOk = (p.candidates || []).find((c) => c.valid)
     atLine.value = firstOk ? firstOk.at_line : 0
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = e?.response?.data?.detail || '拿不到拆分的预览，稍后再试'
   }
 }
@@ -181,6 +185,7 @@ function submit() {
 
 // 父组件换了一张凭证（翻页）时，把上一次的结果清掉
 watch(() => props.voucherId, () => {
+  loadSeq++
   preview.value = null
   atLine.value = 0
 })
