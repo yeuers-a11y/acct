@@ -67,7 +67,8 @@ function deferred() {
 function makeHarness(handlers = {}) {
   const calls = {
     users: 0, books: 0, creates: [], grants: [], passwords: [],
-    deletes: [], unlocks: [], confirms: 0, loads: 0,
+    deletes: [], unlocks: [], extensions: [], confirms: 0, loads: 0,
+    notify: 0, logout: false, pushed: false,
     successes: [], warnings: [], errors: [],
   }
   const state = {
@@ -93,6 +94,7 @@ function makeHarness(handlers = {}) {
       logout() { calls.logout = true },
     },
     router: { push() { calls.pushed = true } },
+    notifyGrantsChanged() { calls.notify += 1 },
     usernameProblem: () => '',
     passwordProblem: () => '',
     REAL_NAME_MAX: 64,
@@ -148,6 +150,10 @@ function makeHarness(handlers = {}) {
         calls.unlocks.push(id)
         return (handlers.unlock || (async () => ({})))(id)
       },
+      setUserExtensions(id, payload) {
+        calls.extensions.push([id, payload])
+        return (handlers.extensions || (async () => payload))(id, payload)
+      },
     },
   }
 
@@ -156,13 +162,17 @@ function makeHarness(handlers = {}) {
       users, books, busy, regBusy, extBusy, registration, protection, target,
       grant, newPassword, dlgUser, dlgBooks, dlgReset, userForm, store, router,
       usernameProblem, passwordProblem, REAL_NAME_MAX, errorText, ElMessage,
-      ElMessageBox, sysApi,
+      ElMessageBox, sysApi, notifyGrantsChanged,
     } = deps
+    let alive = true
     let loadSeq = 0
     let registrationSeq = 0
-    ${['load', 'toggleRegistration', 'saveUser', 'saveBooks', 'savePassword', 'remove', 'unlock']
+    ${['load', 'toggleRegistration', 'saveUser', 'saveBooks', 'savePassword', 'remove', 'unlock', 'saveExtension']
     .map((name) => grabFn(name)).join('\n')}
-    return { load, toggleRegistration, saveUser, saveBooks, savePassword, remove, unlock }
+    return {
+      load, toggleRegistration, saveUser, saveBooks, savePassword, remove, unlock,
+      saveExtension, unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -333,6 +343,142 @@ await test('重置密码与解锁都受入口锁保护，固定目标后再发�
   unlockReply.resolve({})
   await Promise.all([unlockFirst, unlockSecond])
   assert.equal(unlockPage.busy.value, false)
+})
+
+await test('删除确认框等待期间离页，不再发出删除用户请求', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const running = page.functions.remove({ id: 9, username: 'old' })
+  assert.equal(page.calls.confirms, 1)
+  page.functions.unmount()
+  answer.resolve(true)
+  await new Promise((resolve) => setImmediate(resolve))
+  await running
+
+  assert.equal(page.calls.deletes.length, 0)
+  assert.equal(page.busy.value, false)
+})
+
+await test('删除用户请求离页后不再提示或刷新旧列表', async () => {
+  const reply = deferred()
+  const page = makeHarness({ remove: () => reply.promise })
+  const running = page.functions.remove({ id: 9, username: 'old' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(page.calls.deletes, [9])
+  page.functions.unmount()
+  reply.resolve({})
+  await running
+
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.warnings.length, 0)
+  assert.equal(page.calls.users, 0)
+  assert.equal(page.busy.value, false)
+})
+
+await test('删除用户失败回包在离页后不再弹本地兜底错误', async () => {
+  const reply = deferred()
+  const page = makeHarness({ remove: () => reply.promise })
+  const running = page.functions.remove({ id: 9, username: 'old' })
+  await new Promise((resolve) => setImmediate(resolve))
+  page.functions.unmount()
+  reply.reject(new Error('network'))
+  await running
+
+  assert.equal(page.calls.errors.length, 0)
+  assert.equal(page.busy.value, false)
+})
+
+await test('列表重载回包在离页后不再写回旧页面', async () => {
+  const reply = deferred()
+  const page = makeHarness({ users: () => reply.promise })
+  const running = page.functions.load()
+  page.functions.unmount()
+  reply.resolve([{ id: 99, username: 'late' }])
+  await running
+
+  assert.deepEqual(page.users.value, [{ id: 9, username: 'old', real_name: '旧用户' }])
+})
+
+await test('注册开关、建账号、授权、重置与解锁在离页后不再落反馈或刷新', async () => {
+  const registrationReply = deferred()
+  const registrationPage = makeHarness({ registration: () => registrationReply.promise })
+  const toggling = registrationPage.functions.toggleRegistration(false)
+  registrationPage.functions.unmount()
+  registrationReply.resolve({ registration_enabled: false })
+  await toggling
+  assert.equal(registrationPage.registration.value, true)
+  assert.equal(registrationPage.calls.successes.length, 0)
+  assert.equal(registrationPage.calls.errors.length, 0)
+
+  const createReply = deferred()
+  const createPage = makeHarness({ create: () => createReply.promise })
+  const creating = createPage.functions.saveUser()
+  createPage.functions.unmount()
+  createReply.resolve({})
+  await creating
+  assert.equal(createPage.dlgUser.value, true)
+  assert.equal(createPage.calls.successes.length, 0)
+  assert.equal(createPage.calls.users, 0)
+
+  const grantReply = deferred()
+  const grantPage = makeHarness({ grant: () => grantReply.promise })
+  const granting = grantPage.functions.saveBooks()
+  grantPage.functions.unmount()
+  grantReply.resolve({})
+  await granting
+  assert.equal(grantPage.dlgBooks.value, true)
+  assert.equal(grantPage.calls.successes.length, 0)
+  assert.equal(grantPage.calls.warnings.length, 0)
+  assert.equal(grantPage.calls.users, 0)
+
+  const passwordReply = deferred()
+  const passwordPage = makeHarness({ password: () => passwordReply.promise })
+  passwordPage.target.value = { id: 9, username: 'old' }
+  const resetting = passwordPage.functions.savePassword()
+  passwordPage.functions.unmount()
+  passwordReply.resolve({})
+  await resetting
+  assert.equal(passwordPage.dlgReset.value, true)
+  assert.equal(passwordPage.calls.successes.length, 0)
+
+  const unlockReply = deferred()
+  const unlockPage = makeHarness({ unlock: () => unlockReply.promise })
+  const unlocking = unlockPage.functions.unlock({ id: 9, username: 'old' })
+  unlockPage.functions.unmount()
+  unlockReply.resolve({})
+  await unlocking
+  assert.equal(unlockPage.calls.successes.length, 0)
+  assert.equal(unlockPage.calls.users, 0)
+})
+
+await test('拓展功能授权与自行重置密码在离页后不再改旧行或提示', async () => {
+  const extensionReply = deferred()
+  const extensionPage = makeHarness({ extensions: () => extensionReply.promise })
+  const row = extensionPage.users.value[0]
+  row.extensions = { feature_a: false }
+  const saving = extensionPage.functions.saveExtension(row, 'feature_a', true)
+  extensionPage.functions.unmount()
+  extensionReply.resolve({ feature_a: true })
+  await saving
+  assert.deepEqual(row.extensions, { feature_a: false })
+  assert.equal(extensionPage.calls.notify, 0)
+  assert.equal(extensionPage.calls.errors.length, 0)
+
+  const passwordReply = deferred()
+  const passwordPage = makeHarness({ password: () => passwordReply.promise })
+  passwordPage.target.value = { id: 1, username: 'me' }
+  const resetting = passwordPage.functions.savePassword()
+  passwordPage.functions.unmount()
+  passwordReply.resolve({})
+  await resetting
+  assert.equal(passwordPage.calls.successes.length, 0)
+  assert.equal(passwordPage.dlgReset.value, true)
+  assert.equal(passwordPage.calls.logout, true)
+  assert.equal(passwordPage.calls.pushed, true)
+})
+
+await test('用户管理页面卸载钩子会停止迟到回包副作用', () => {
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*loadSeq \+= 1\s*\}\)/)
 })
 
 await test('页面与三个账号弹窗的写入口都绑定统一忙碌态', () => {

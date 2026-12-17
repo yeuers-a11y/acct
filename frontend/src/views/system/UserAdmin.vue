@@ -208,7 +208,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onBeforeUnmount, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
@@ -316,40 +316,49 @@ let loadSeq = 0
 // 自助注册开关独立于整张用户/账套列表：用户可在初始加载尚未取回配置时
 // 直接保存新状态，此时旧配置回包（无论成功或失败）都不能把开关拨回去。
 let registrationSeq = 0
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+  loadSeq += 1
+})
+
 async function load() {
+  if (!alive) return
   const seq = ++loadSeq
   const nextUsers = await sysApi.users()
-  if (seq !== loadSeq) return
+  if (!alive || seq !== loadSeq) return
   users.value = nextUsers
   const nextBooks = await sysApi.allBooks()
-  if (seq !== loadSeq) return
+  if (!alive || seq !== loadSeq) return
   books.value = nextBooks
   const regSeq = registrationSeq
   try {
     const reg = await sysApi.getRegistration()
-    if (seq === loadSeq && regSeq === registrationSeq) {
+    if (alive && seq === loadSeq && regSeq === registrationSeq) {
       registration.value = !!reg?.registration_enabled
     }
   } catch {
-    if (seq === loadSeq && regSeq === registrationSeq) {
+    if (alive && seq === loadSeq && regSeq === registrationSeq) {
       // 读不到就当作关闭：这一行控制的是一个安全相关开关，
       // 显示成「开」而后端其实关着，比反过来更危险。
       registration.value = false
     }
   }
-  if (seq !== loadSeq) return
+  if (!alive || seq !== loadSeq) return
   try {
     const nextProtection = await sysApi.getLoginProtection()
-    if (seq !== loadSeq) return
+    if (!alive || seq !== loadSeq) return
     protection.value = nextProtection
   } catch {
-    if (seq !== loadSeq) return
+    if (!alive || seq !== loadSeq) return
     // 拿不到就**什么都不显示** —— 界面不该在没确认过状态时断言任何事。
     protection.value = null
   }
 }
 
 async function toggleRegistration(value) {
+  if (!alive) return
   if (regBusy.value || busy.value) {
     registration.value = !value
     return
@@ -360,10 +369,12 @@ async function toggleRegistration(value) {
   try {
     const reg = await sysApi.setRegistration(value)
     registrationSeq += 1
+    if (!alive) return
     registration.value = !!reg?.registration_enabled
     ElMessage.success(value ? '已开放自助注册' : '已关闭自助注册')
   } catch (e) {
     registrationSeq += 1
+    if (!alive) return
     // 拨回去：让界面回到后端确认过的那个状态，而不是停在没保存上的假象。
     registration.value = before
     ElMessage.error(errorText(e, '保存失败'))
@@ -381,7 +392,7 @@ function openCreate() {
 }
 
 async function saveUser() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   // 前端先挡并说人话。后端那份是最后一道网（审计 P2-6/P2-7：
   // 超长与畸形输入在后端是 422，但把 422 原样弹给管理员并不能告诉她怎么改）。
   const nameProblem = usernameProblem(userForm.username)
@@ -410,15 +421,16 @@ async function saveUser() {
           .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role })),
       })
     } catch (e) {
-      ElMessage.error(errorText(e, '创建失败'))
+      if (alive) ElMessage.error(errorText(e, '创建失败'))
       return
     }
+    if (!alive) return
     ElMessage.success('已创建')
     dlgUser.value = false
     try {
       await load()
     } catch {
-      ElMessage.warning('用户已创建，但列表刷新失败；请刷新后查看')
+      if (alive) ElMessage.warning('用户已创建，但列表刷新失败；请刷新后查看')
     }
   } finally {
     busy.value = false
@@ -434,7 +446,7 @@ function openBooks(row) {
 }
 
 async function saveBooks() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   const targetId = target.value?.id
   if (!targetId) return
   const payload = Object.entries(grant.books)
@@ -448,6 +460,7 @@ async function saveBooks() {
     } catch {
       return
     }
+    if (!alive) return
     dlgBooks.value = false
     // 收回某人**最后一份**授权时，后台会把那本零成员的账套连带全部凭证一并
     // 删掉（产品口径：没人有权的账谁也打不开、也删不了）。这句话必须说出来
@@ -464,7 +477,7 @@ async function saveBooks() {
     try {
       await load()
     } catch {
-      ElMessage.warning('授权已保存，但列表刷新失败；请刷新后查看')
+      if (alive) ElMessage.warning('授权已保存，但列表刷新失败；请刷新后查看')
     }
   } finally {
     busy.value = false
@@ -485,7 +498,7 @@ const resetHint = computed(() =>
 )
 
 async function savePassword() {
-  if (busy.value) return
+  if (!alive || busy.value) return
   // **与建号同一个下限**（后端两条路径共用一套判据，审计 P2-1）。
   const pwdProblem = passwordProblem(newPassword.value)
   if (pwdProblem) {
@@ -501,7 +514,14 @@ async function savePassword() {
     try {
       await sysApi.updateUser(userId, { password })
     } catch (e) {
-      ElMessage.error(errorText(e, '重置失败'))
+      if (alive) ElMessage.error(errorText(e, '重置失败'))
+      return
+    }
+    if (!alive) {
+      if (isSelf) {
+        store.logout()
+        router.push({ name: 'login' })
+      }
       return
     }
     ElMessage.success(
@@ -522,7 +542,7 @@ async function savePassword() {
 }
 
 async function remove(row) {
-  if (busy.value || extBusy.has(row.id)) return
+  if (!alive || busy.value || extBusy.has(row.id)) return
   const userId = row.id
   const username = row.username
   busy.value = true
@@ -535,16 +555,19 @@ async function remove(row) {
     } catch {
       return
     }
+    if (!alive) return
     let result
     try {
       result = await sysApi.deleteUser(userId)
     } catch (e) {
+      if (!alive) return
       // **把后端的话原样透出来**：删不掉时最常见的原因是「这是最后一个系统
       // 管理员」—— 那句话自带处置动作（先建一个管理员），比一句「删除失败」
       // 有用得多。
       ElMessage.error(errorText(e, '删除失败'))
       return
     }
+    if (!alive) return
     // 同上：顺带被删掉的账套要显式说出来。
     const gone = result?.deleted_books || []
     if (gone.length) {
@@ -558,7 +581,7 @@ async function remove(row) {
     try {
       await load()
     } catch {
-      ElMessage.warning('用户已删除，但列表刷新失败；请刷新后查看')
+      if (alive) ElMessage.warning('用户已删除，但列表刷新失败；请刷新后查看')
     }
   } finally {
     busy.value = false
@@ -583,7 +606,7 @@ function leftText(row) {
 }
 
 async function unlock(row) {
-  if (busy.value) return
+  if (!alive || busy.value) return
   const userId = row.id
   const username = row.username
   busy.value = true
@@ -593,11 +616,12 @@ async function unlock(row) {
     } catch {
       return
     }
+    if (!alive) return
     ElMessage.success(`已解除「${username}」的锁定`)
     try {
       await load()
     } catch {
-      ElMessage.warning('锁定已解除，但列表刷新失败；请刷新后查看')
+      if (alive) ElMessage.warning('锁定已解除，但列表刷新失败；请刷新后查看')
     }
   } finally {
     busy.value = false
@@ -610,17 +634,19 @@ async function unlock(row) {
  *  换成后端返回的那两个布尔值 —— 界面显示的永远是库里那一份。
  */
 async function saveExtension(row, key, value) {
-  if (busy.value || regBusy.value || extBusy.has(row.id)) return
+  if (!alive || busy.value || regBusy.value || extBusy.has(row.id)) return
   const userId = row.id
   extBusy.add(userId)
   try {
     const saved = await sysApi.setUserExtensions(userId, { ...row.extensions, [key]: !!value })
+    if (!alive) return
     const current = users.value.find((user) => String(user.id) === String(userId))
     if (current) current.extensions = saved
     else row.extensions = saved
     // 改的是自己：侧栏得立刻跟上（否则看起来像没保存）。
     if (String(userId) === String(store.user?.id)) notifyGrantsChanged()
   } catch (e) {
+    if (!alive) return
     // 失败时勾选框仍停在原来的位置（model-value 没有本地翻转），
     // 只把后端那句话（可能是「需要近期二次验证」）原样说出来。
     ElMessage.error(errorText(e, '拓展功能授权没有保存'))
