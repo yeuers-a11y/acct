@@ -81,7 +81,7 @@ export function formatDateTime(value, options = {}) {
 /** 只取日期部分（仍是北京时间）。 */
 export function formatDate(value) {
   const text = formatDateTime(value)
-  return text.length >= 10 ? text.slice(0, 10) : text
+  return dateTimeMs(value) === null ? text : text.slice(0, 10)
 }
 
 /** 毫秒耗时 → 「59.9 秒」/「2 分 0 秒」；无效或负数显示占位符。 */
