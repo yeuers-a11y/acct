@@ -814,7 +814,7 @@ def post_profile(payload: BankStatementProfileIn, request: Request,
 
 
 @profiles_router.delete("/{profile_id}")
-def delete_profile(profile_id: int, request: Request, book: Book = Depends(get_my_book),
+def delete_profile(profile_id: DbId, request: Request, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db),
                    _link: UserBook = Depends(require_book_write)):
     try:

@@ -691,6 +691,14 @@ def test_格式画像的存与删(client, auth, db, book):
     assert r.status_code == 200
 
 
+def test_格式画像路径的越界编号返回422(client, auth, book):
+    r = client.delete(
+        f"/api/books/{book.id}/bank-statement-profiles/2147483648",
+        headers=auth,
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 # ---------------------------------------------------------------------- 隔离
 
 
