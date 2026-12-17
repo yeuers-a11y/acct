@@ -96,7 +96,9 @@ t('余额表工具栏有期间下拉', () => {
 t('取数、打印、导出三处都用同一个期间', () => {
   // 三处各写一个 store.periodId 的话，改控件时必然漏掉一处，
   // 表现是「表上是一月、打印出来是三月」
-  const uses = (BALANCE.match(/period_id:\s*periodId\.value/g) || []).length
+  // 取数那处现在用入口快照 toPeriodId（在途换期核对要用），打印/导出
+  // 那处仍直接读页内 periodId——两处来源同为页内期间，顶栏期间谁都不能用。
+  const uses = (BALANCE.match(/period_id:\s*(periodId\.value|toPeriodId)/g) || []).length
   assert.ok(uses >= 2, `只有 ${uses} 处用了页内期间，取数/打印/导出应共用`)
   assert.ok(!/period_id:\s*store\.periodId/.test(BALANCE),
     '还有地方在用顶栏的期间 —— 与页内控件不是同一个口径')

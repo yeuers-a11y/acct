@@ -265,13 +265,20 @@ async function load(opts) {
   if (!store.bookId || !periodId.value) return
   // 期间还没到位（切账套那一瞬）就不查 —— 见 alignPeriod 那段。
   if (!store.periodsReady) return
+  // 入口定格账套与所查区间：回来时顶栏可能已换账套/换期间，
+  // 代次挡不住「条件已变但没新一趟」的那一趟，核对不上就整趟作废。
+  const bookId = store.bookId
+  const toPeriodId = periodId.value
+  const fromPeriodId = isRange.value ? fromId.value : undefined
+  const ranged = isRange.value
+  const unposted = includeUnposted.value
   // 单期不带 from_period_id：后端据此分叉，多传一个空值会变成「一段空区间」
   let d
   try {
-    d = await run(() => api.balance(store.bookId, {
-      period_id: periodId.value,
-      ...(isRange.value ? { from_period_id: fromId.value } : {}),
-      include_unposted: includeUnposted.value
+    d = await run(() => api.balance(bookId, {
+      period_id: toPeriodId,
+      ...(ranged ? { from_period_id: fromPeriodId } : {}),
+      include_unposted: unposted
     }), { silent })
   } catch (e) {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
@@ -282,7 +289,10 @@ async function load(opts) {
     return
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「表里的数对不上选中的期间」。
-  if (isStale(d)) return
+  if (isStale(d) || store.bookId !== bookId || periodId.value !== toPeriodId
+    || isRange.value !== ranged
+    || (ranged && fromId.value !== fromPeriodId)
+    || includeUnposted.value !== unposted) return
   data.value = d
 }
 // 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）

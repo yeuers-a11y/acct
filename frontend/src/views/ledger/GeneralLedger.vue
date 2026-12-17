@@ -263,12 +263,18 @@ async function load(opts) {
   if (!yearPeriods.value.length) return
   const want = subjectCode.value
   const id = idOfCode(want)
+  // 入口定格账套与所查区间/科目：回来时若顶栏或选科已变，整趟作废
+  // （代次挡不住「条件已变但没新一趟」）。
+  const bookId = store.bookId
+  const fromPeriodId = fromId.value
+  const toPeriodId = toId.value
+  const unposted = includeUnposted.value
   let d
   try {
-    d = await run(() => api.general(store.bookId, {
+    d = await run(() => api.general(bookId, {
       subject_id: id ?? undefined,
-      from_period_id: fromId.value, period_id: toId.value,
-      include_unposted: includeUnposted.value,
+      from_period_id: fromPeriodId, period_id: toPeriodId,
+      include_unposted: unposted,
     }), { silent })
   } catch (e) {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
@@ -280,10 +286,12 @@ async function load(opts) {
   }
   // 过期的那一趟：结果已经到了，但条件早就被用户改掉了 —— 写进去就是
   // 「表格里的数对不上顶栏的期间」。
-  if (isStale(d)) return
+  if (isStale(d) || store.bookId !== bookId || fromId.value !== fromPeriodId
+    || toId.value !== toPeriodId || includeUnposted.value !== unposted
+    || subjectCode.value !== want) return
   data.value = d
   // **这份数据是当前这本账的** —— 记下来，下一次换账套时用它判「过期了没有」。
-  dataBookId.value = store.bookId
+  dataBookId.value = bookId
   // 送过去的 id 属于**上一年度**的科目表（id 每年都变），后端只能给别的科目。
   // 编码跨年度不变 —— 用新年度的 id 再查一趟，就回到用户原来选的那个科目。
   const back = (d.subjects || []).find((s) => s.code === want)
