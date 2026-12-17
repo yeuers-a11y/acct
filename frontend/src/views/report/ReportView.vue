@@ -22,7 +22,10 @@
                    @click="deleteCurrentTemplate">
           <el-icon><Delete /></el-icon>删除
         </el-button>
-        <el-button v-if="designMode" type="success" class="toolbar-button save-button" :disabled="!dirtyCount" @click="saveAll">
+        <el-button
+          v-if="designMode" type="success" class="toolbar-button save-button"
+          :loading="savingCells" :disabled="!dirtyCount || savingCells" @click="saveAll"
+        >
           <el-icon><CircleCheckFilled /></el-icon>保存<template v-if="dirtyCount"> {{ dirtyCount }}</template>
         </el-button>
         <el-button class="toolbar-button" @click="previewHtml"><el-icon><Reading /></el-icon>预览打印</el-button>
@@ -916,30 +919,50 @@ function loadBuilderFromFormula(formula) {
 }
 
 async function saveAll() {
-  const cells = Object.entries(dirty).map(([k, formula]) => {
-    const [row_no, col_no] = k.split(':').map(Number)
+  if (savingCells.value) return
+  const bookId = store.bookId
+  const savedTemplateId = templateId.value
+  const sent = Object.entries(dirty).map(([key, formula]) => ({
+    key,
+    formula,
+  }))
+  const cells = sent.map(({ key, formula }) => {
+    const [row_no, col_no] = key.split(':').map(Number)
     return { row_no, col_no, formula }
   })
   if (!cells.length) return ElMessage.info('没有改动')
+  savingCells.value = true
   try {
-    await api.saveCells(templateId.value, cells, store.bookId)
-  } catch (e) {
-    // **公式语法错现在后端当场 400**（以前是 200 存进去、等渲染时某一格蹦红字）。
-    // 这里必须把 detail 摆到人眼前：整批被拒了，一格都没存，
-    // 而「没存」只有一句话说不清 —— 到底是哪个格子、哪一处写法不对。
-    // 改动一律保留（不 reset），人改完再点一次保存即可。
-    const detail = e?.response?.data?.detail
-    const lines = Array.isArray(detail)
-      ? detail.map((d) => d.msg || String(d))
-      : [typeof detail === 'string' ? detail : '保存失败（未改动数据库）']
-    await ElMessageBox.alert(
-      lines.join('\n'), '公式没存进去', { type: 'error', confirmButtonText: '知道了' }
-    ).catch(() => {})
-    return
+    try {
+      await api.saveCells(savedTemplateId, cells, bookId)
+    } catch (e) {
+      if (store.bookId !== bookId || templateId.value !== savedTemplateId) return
+      // **公式语法错现在后端当场 400**（以前是 200 存进去、等渲染时某一格蹦红字）。
+      // 这里必须把 detail 摆到人眼前：整批被拒了，一格都没存，
+      // 而「没存」只有一句话说不清 —— 到底是哪个格子、哪一处写法不对。
+      // 改动一律保留（不 reset），人改完再点一次保存即可。
+      const detail = e?.response?.data?.detail
+      const lines = Array.isArray(detail)
+        ? detail.map((d) => d.msg || String(d))
+        : [typeof detail === 'string' ? detail : '保存失败（未改动数据库）']
+      await ElMessageBox.alert(
+        lines.join('\n'), '公式没存进去', { type: 'error', confirmButtonText: '知道了' }
+      ).catch(() => {})
+      return
+    }
+    const samePage = store.bookId === bookId && templateId.value === savedTemplateId
+    ElMessage.success(samePage ? '公式已保存' : '已保存原报表的公式')
+    if (!samePage) return
+    for (const item of sent) {
+      // 请求在途时同一个格子又改了，不能拿保存前的旧值覆盖新的未保存内容。
+      if (dirty[item.key] === item.formula) delete dirty[item.key]
+    }
+    const remaining = Object.keys(dirty).length > 0
+    if (!remaining) dirtyKeysReset()
+    await load(remaining)
+  } finally {
+    savingCells.value = false
   }
-  ElMessage.success('公式已保存')
-  dirtyKeysReset()
-  load()
 }
 
 function dirtyKeysReset() {
@@ -959,6 +982,7 @@ function dirtyKeysReset() {
  * 段与段之间不能重叠，所以共用**一个** busy 就够。
  */
 const structureBusy = ref(false)
+const savingCells = ref(false)
 
 /** 结构操作的统一入口：同一时刻只允许一段在途。 */
 async function withStructureBusy(fn) {
@@ -1116,14 +1140,19 @@ async function deleteCurrentTemplate() {
 // ------------------------------------------------------------------ 数据
 
 async function load(keepDirty = false) {
-  if (!templateId.value || !store.bookId || !store.periodId) return
-  const tpl = allTemplates.value.find((t) => t.id === templateId.value)
+  const context = {
+    templateId: templateId.value,
+    bookId: store.bookId,
+    periodId: store.periodId,
+  }
+  if (!context.templateId || !context.bookId || !context.periodId) return
+  const tpl = allTemplates.value.find((t) => t.id === context.templateId)
   template.value = tpl
   // 只认最新一趟：期间/模板切换时，旧响应不许覆盖新数据。
   let res
   try {
-    res = await run(() => api.render(templateId.value, {
-      book_id: store.bookId, period_id: store.periodId,
+    res = await run(() => api.render(context.templateId, {
+      book_id: context.bookId, period_id: context.periodId,
       // 报表口径：**含未记账凭证**（2026-12-08 用户拍板，与总账/明细账/
       // 科目余额表三页一致）。显式写出来而不是靠后端默认值 ——
       // 口径是这一页的数据契约，不能靠「后端默认值恰好是它」。
@@ -1140,7 +1169,10 @@ async function load(keepDirty = false) {
     return
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「表里的数对不上顶栏的期间」。
-  if (isStale(res)) return
+  if (isStale(res)
+    || templateId.value !== context.templateId
+    || store.bookId !== context.bookId
+    || store.periodId !== context.periodId) return
   // 列字母挂在列上，行编辑按钮要用
   res.cols = res.cols.map((c) => ({ ...c, letter: letterOf(c.col_no) }))
   data.value = res
