@@ -55,6 +55,15 @@ const t = async (name, fn) => {
   catch (e) { console.log('  FAIL ' + name + '\n       ' + String(e.message).split('\n')[0]); fail++ }
 }
 const wait = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
 
 // ---------------------------------------------------------------- 测试数据
 
@@ -983,7 +992,7 @@ await t('提案详情/列表：每次都回网络（no-store，不进应用级�
 console.log('')
 console.log('== 跨浏览器：最小版本轮询 ==')
 
-const { createRenderer } = await import('vue')
+const { createRenderer, ref } = await import('vue')
 const nodeOps = {
   insert(child, parent) { (parent.children ||= []).push(child) },
   remove() {},
@@ -1065,6 +1074,111 @@ await t('端点还没上（404）：只问一次就停掉，不刷错误', async
     assert.equal(calls, afterMount, '404 之后还在每 30 秒撞同一个不存在的接口')
     assert.equal(calls, 1, '挂载那一趟就该只问一次')
   } finally {
+    http.get = realGet
+    mounted.unmount()
+  }
+})
+
+await t('换账套后以新账套的首份版本为基线，不把旧版本当变化', async () => {
+  freshCacheContext()
+  const bookId = ref(12)
+  const realGet = http.get
+  const realInvalidate = queryCache.invalidate
+  const invalidations = []
+  http.get = (url) => {
+    const id = Number(/\/books\/(\d+)\/data-version/.exec(url)?.[1])
+    return Promise.resolve({
+      data: { book_id: id, data_version: id === 12 ? 1 : 2 },
+    })
+  }
+  queryCache.invalidate = (options) => { invalidations.push(options) }
+  const mounted = mountVersionWatch(() => bookId.value, () => true)
+  try {
+    await wait(10)
+    assert.equal(invalidations.length, 0)
+
+    bookId.value = 13
+    await mounted.api.check()
+    assert.equal(invalidations.length, 0, '新账套的首份版本被拿来和旧账套比较')
+
+    bookId.value = 12
+    await mounted.api.check()
+    assert.equal(invalidations.length, 0, '切回原账套时仍拿上一本的基线判变化')
+  } finally {
+    queryCache.invalidate = realInvalidate
+    http.get = realGet
+    mounted.unmount()
+  }
+})
+
+await t('旧账套的版本响应晚回，不得作废新账套并派刷新事件', async () => {
+  freshCacheContext()
+  const bookId = ref(12)
+  const gate = deferred()
+  let delayed = false
+  const realGet = http.get
+  const realInvalidate = queryCache.invalidate
+  const invalidations = []
+  const events = []
+  http.get = (url) => {
+    if (url.includes('/books/13/data-version')) {
+      delayed = true
+      return gate.promise
+    }
+    return Promise.resolve({ data: { book_id: 12, data_version: 1 } })
+  }
+  queryCache.invalidate = (options) => { invalidations.push(options) }
+  const onEvent = (event) => events.push(event.detail)
+  window.addEventListener(EXTERNAL_CHANGE_EVENT, onEvent)
+  const mounted = mountVersionWatch(() => bookId.value, () => true)
+  try {
+    await wait(10)
+    bookId.value = 13
+    const checking = mounted.api.check()
+    assert.equal(delayed, true, '没有发出旧账套的版本请求')
+
+    bookId.value = 14
+    gate.resolve({ data: { book_id: 13, data_version: 9 } })
+    await checking
+    await wait(10)
+
+    assert.equal(invalidations.length, 0, '旧账套响应作废了当前账套的缓存')
+    assert.equal(events.length, 0, '旧账套响应让当前页面白刷新了一次')
+  } finally {
+    window.removeEventListener(EXTERNAL_CHANGE_EVENT, onEvent)
+    queryCache.invalidate = realInvalidate
+    http.get = realGet
+    mounted.unmount()
+  }
+})
+
+await t('同一账套两次版本查询乱序，旧响应不能再次触发刷新', async () => {
+  freshCacheContext()
+  const first = deferred()
+  const second = deferred()
+  let next = 0
+  const realGet = http.get
+  const realInvalidate = queryCache.invalidate
+  const invalidations = []
+  http.get = () => Promise.resolve({ data: { book_id: 12, data_version: 1 } })
+  queryCache.invalidate = (options) => { invalidations.push(options) }
+  const mounted = mountVersionWatch(() => 12, () => true)
+  try {
+    await wait(10)
+    http.get = () => (next++ === 0 ? first.promise : second.promise)
+    const older = mounted.api.check()
+    const newer = mounted.api.check()
+
+    second.resolve({ data: { book_id: 12, data_version: 3 } })
+    await newer
+    assert.equal(invalidations.length, 1)
+
+    first.resolve({ data: { book_id: 12, data_version: 2 } })
+    await older
+    await wait(10)
+    assert.equal(invalidations.length, 1, '旧版本回包又触发了一次刷新并倒退基线')
+  } finally {
+    queryCache.invalidate = realInvalidate
     http.get = realGet
     mounted.unmount()
   }

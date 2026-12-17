@@ -28,9 +28,10 @@ export function useDataVersionWatch(getBookId, options = {}) {
   const intervalMs = options.intervalMs ?? DATA_VERSION_INTERVAL_MS
   const enabled = options.enabled || (() => true)
   let timer = null
-  let lastVersion = null
+  let requestSeq = 0
+  const lastVersionByBook = new Map()
   /** 科目表自己那一份版本号（只有科目/期间的写会顶它）。 */
-  let lastSubjectVersion = null
+  const lastSubjectVersionByBook = new Map()
   /** 端点不存在/不可用 —— 停掉轮询，别每 30 秒撞一次 404。 */
   let unavailable = false
 
@@ -38,14 +39,17 @@ export function useDataVersionWatch(getBookId, options = {}) {
     const bookId = Number(getBookId()) || 0
     if (!bookId || unavailable || !enabled()) return
     if (typeof document !== 'undefined' && document.hidden) return
+    const requestId = ++requestSeq
     let version
     let subjectVersion = null
     try {
       const response = await http.get(dataVersionPath(bookId), { cache: false, silent: true })
+      if (requestId !== requestSeq || (Number(getBookId()) || 0) !== bookId) return
       const data = response?.data || {}
       version = data.data_version ?? data.version
       subjectVersion = data.subject_version ?? null
     } catch (error) {
+      if (requestId !== requestSeq || (Number(getBookId()) || 0) !== bookId) return
       const status = error?.response?.status
       if (status === 404 || status === 501) unavailable = true
       return
@@ -55,7 +59,8 @@ export function useDataVersionWatch(getBookId, options = {}) {
       return
     }
     const current = String(version)
-    if (lastVersion !== null && current !== lastVersion) {
+    const lastVersion = lastVersionByBook.get(bookId)
+    if (lastVersion !== undefined && current !== lastVersion) {
       queryCache.invalidate({ scope: 'book', bookId })
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(FOREGROUND_REFRESH_EVENT))
@@ -65,15 +70,17 @@ export function useDataVersionWatch(getBookId, options = {}) {
     // **科目表变了**：明细账那一页手里的科目树是旧的 ——
     // 筛选栏里搜不到刚建出来的科目，展开一个上级，下级也是旧的
     // （用户 2026-11-23 报的那条）。换一份新的，并作废本地那份副本。
-    if (subjectVersion !== null && lastSubjectVersion !== null
-        && String(subjectVersion) !== lastSubjectVersion) {
+    const currentSubject = subjectVersion === null ? null : String(subjectVersion)
+    const lastSubjectVersion = lastSubjectVersionByBook.get(bookId)
+    if (currentSubject !== null && lastSubjectVersion !== undefined
+        && currentSubject !== lastSubjectVersion) {
       ledgerCache.invalidateBook(bookId)
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(SUBJECT_CHANGED_EVENT, { detail: { bookId } }))
       }
     }
-    lastVersion = current
-    if (subjectVersion !== null) lastSubjectVersion = String(subjectVersion)
+    lastVersionByBook.set(bookId, current)
+    if (currentSubject !== null) lastSubjectVersionByBook.set(bookId, currentSubject)
   }
 
   onMounted(() => {
@@ -82,6 +89,7 @@ export function useDataVersionWatch(getBookId, options = {}) {
     timer?.unref?.()
   })
   onUnmounted(() => {
+    requestSeq += 1
     if (timer) clearInterval(timer)
     timer = null
   })
