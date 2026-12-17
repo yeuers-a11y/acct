@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import func, select
@@ -279,8 +279,8 @@ def list_statements(request: Request, book: Book = Depends(get_my_book),
 @router.post("", status_code=201)
 def upload_statement(
     request: Request,
+    account_subject_id: Annotated[DbId, Form()],
     file: UploadFile = File(...),
-    account_subject_id: int = Form(...),
     book: Book = Depends(get_my_book),
     db: Session = Depends(get_db),
     _link: UserBook = Depends(require_book_write),

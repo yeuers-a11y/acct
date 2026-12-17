@@ -88,6 +88,17 @@ def test_超大小的文件被拒(client, auth, book, cash, store, monkeypatch):
     assert "超过上限" in r.json()["detail"], r.text
 
 
+def test_上传对账单时越界科目编号返回422(client, auth, book, store):
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    r = client.post(
+        f"/api/books/{book.id}/bank-statements",
+        headers=auth,
+        files={"file": ("cmb_csv.xlsx", data, "application/octet-stream")},
+        data={"account_subject_id": "2147483648"},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_上传后能列出对账单(client, auth, db, book, cash, store):
     r = _upload(client, auth, book, cash)
     assert r.status_code == 201, r.text
