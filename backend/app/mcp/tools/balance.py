@@ -52,6 +52,7 @@ from app.mcp.tools._detail_common import (
 from app.mcp.tools.base import (
     BookRef,
     BookRefs,
+    DbId,
     FromPeriod,
     LooseText,
     Page,
@@ -129,7 +130,7 @@ def ledger_balance(
     book: BookRef,
     period: Annotated[Optional[str], Field(description="截止期间 YYYY-MM（不传取账套当前期）")] = None,
     from_period: FromPeriod = None,
-    period_id: Annotated[Optional[int], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
+    period_id: Annotated[Optional[DbId], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
     subject_scope: Annotated[str, Field(
         description="科目范围：all/top/leaf（默认 all）",
         json_schema_extra={"enum": ["all", "top", "leaf"]},

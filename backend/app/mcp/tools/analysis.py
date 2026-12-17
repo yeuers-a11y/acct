@@ -38,6 +38,7 @@ from pydantic import Field
 from sqlalchemy import func, or_, select
 
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.core.money import MONEY_ROUNDING, money_str_or_text
 from app.ledger.engine import LedgerEngine
 from app.models import Period, ReportCell, ReportCol, ReportRow, ReportTemplate, Subject, Voucher
@@ -68,6 +69,7 @@ from app.mcp.schemas import (
 from app.mcp.tools.base import (
     BookRef,
     BookRefs,
+    DbId,
     Period as PeriodParam,
     add_readonly_tool,
     current_tool_context,
@@ -1171,6 +1173,9 @@ def _find_period(db, book_id: int, period_code: Optional[str],
     两个都给了以 **id** 为准（id 更精确，不会歧义）。
     """
     if period_id is not None:
+        period_id = int(period_id)
+        if not 1 <= period_id <= DB_INT_MAX:
+            raise McpBadRequest("会计期间编号超出数据库整数范围")
         period = db.get(Period, period_id)
         if period is None or period.book_id != book_id:
             raise McpNotFoundError(f"会计期间不存在：{period_id}")
@@ -1425,7 +1430,7 @@ def render_report(
     template_code: Annotated[Optional[str], Field(description="模板编码（BALANCE_SHEET / INCOME_SHEET 或自建编码）")] = None,
     template_id: Annotated[Optional[int], Field(description="模板 id（优先用于账套自定义模板）")] = None,
     period: PeriodParam = None,
-    period_id: Annotated[Optional[int], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
+    period_id: Annotated[Optional[DbId], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
     include_formula: Annotated[bool, Field(description="返回公式（默认 false）")] = False,
     include_empty: Annotated[bool, Field(description="返回空单元格（默认 false）")] = False,
     include_hidden: Annotated[bool, Field(description="返回隐藏行列（默认 false）")] = False,

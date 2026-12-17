@@ -31,7 +31,7 @@ from starlette.requests import Request
 
 from app.mcp.auth import McpPrincipal
 from app.mcp.asgi import PRINCIPAL_KEY
-from app.mcp.tools import balance, ledger_detail, vouchers
+from app.mcp.tools import analysis, balance, ledger_detail, vouchers
 from app.models import Subject
 from tests.mcp_helpers import error_of, period_rows_of, rows_of
 
@@ -703,6 +703,29 @@ def test_tool_reports_bad_period_as_readable_error(db, book, ctx):
                                   period_code="2030-01")
     assert result.is_error is True
     assert error_of(result)["code"] == "bad_request"
+
+
+@pytest.mark.parametrize(("fn", "extra"), [
+    pytest.param(balance.ledger_balance, {}, id="ledger_balance"),
+    pytest.param(ledger_detail.query_ledger_detail,
+                 {"subject_code": "1001"}, id="query_ledger_detail"),
+    pytest.param(analysis.render_report,
+                 {"template_code": "INCOME_SHEET"}, id="render_report"),
+])
+def test_tool_rejects_out_of_range_period_id(db, book, ctx, fn, extra):
+    result = _call(fn, ctx=ctx, book_id=book.id, period_id=2147483648, **extra)
+    assert result.is_error is True
+    assert error_of(result)["code"] == "bad_request"
+
+
+def test_tool_accepts_valid_period_id(db, book, ctx):
+    from app.models import Period
+
+    period = db.query(Period).filter_by(
+        book_id=book.id, year=2026, month=1).one()
+    result = _call(balance.ledger_balance, ctx=ctx,
+                   book_id=book.id, period_id=period.id)
+    assert not isinstance(result, CallToolResult)
 
 
 def test_tool_hides_unknown_book_behind_forbidden(db, ctx):

@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from app.accounting.organize import carry_forward_clause
 from app.accounting.years import subjects_of
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.ledger.engine import display_side
 from app.mcp.caliber import find_period_by_code, money_str, money_value
 from app.mcp.errors import McpBadRequest, McpNotFoundError
@@ -93,7 +94,10 @@ def _resolve_period(
     db, book_id: int, period_code: Optional[str], period_id: Optional[int]
 ) -> Optional[Period]:
     if period_id is not None:
-        period = db.get(Period, int(period_id))
+        period_id = int(period_id)
+        if not 1 <= period_id <= DB_INT_MAX:
+            raise McpBadRequest("会计期间编号超出数据库整数范围")
+        period = db.get(Period, period_id)
         if period is None or period.book_id != book_id:
             raise McpNotFoundError("会计期间不存在")
         return period

@@ -45,6 +45,7 @@ from sqlalchemy.orm import Session
 from app.accounting.util import input_text
 from app.core.config import settings
 from app.core.db import SessionLocal, begin_repeatable_read
+from app.core.deps import DB_INT_MAX
 
 from app.mcp import registry
 from app.mcp.audit import Timer
@@ -66,6 +67,7 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 # 调用方组参数时看的仍是字段级 schema；只在 docstring 里写字，客户端看不到。
 
 BookId = Annotated[int, Field(description="账套 id")]
+DbId = Annotated[int, Field(ge=1, le=DB_INT_MAX)]
 BookRef = Annotated[Union[int, str], Field(
     description="账套 id 或名称/关键词（如 30 或 '星悦荟'）")]
 OptionalBookRef = Annotated[Optional[Union[int, str]], Field(
@@ -773,7 +775,7 @@ __all__ = [
     "AGENT_ANSWER_GUIDE",
     "ANSWER_GUIDE_HOST",
     "ANSWER_GUIDE_SEP",
-    "BookId", "BookRef", "BookRefs", "DateStr", "FromPeriod", "LooseText",
+    "BookId", "BookRef", "BookRefs", "DateStr", "DbId", "FromPeriod", "LooseText",
     "ModelT", "OptionalBookRef",
     "DETAIL_PAGE_SIZE", "DetailPageSize",
     "PROPOSAL_ANNOTATIONS", "Page",

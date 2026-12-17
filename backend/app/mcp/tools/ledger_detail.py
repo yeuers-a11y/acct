@@ -62,6 +62,7 @@ from app.mcp.tools._detail_common import (
 )
 from app.mcp.tools.base import (
     BookRef,
+    DbId,
     FromPeriod,
     LooseText,
     Page,
@@ -792,7 +793,7 @@ def query_ledger_detail(
     )] = None,
     period: Period = None,
     from_period: FromPeriod = None,
-    period_id: Annotated[Optional[int], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
+    period_id: Annotated[Optional[DbId], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
     keyword: Annotated[LooseText, Field(description="单科目模式下按摘要关键词拆户（空格 AND，如租户名）")] = None,
     exclude_carry_forward: Annotated[bool, Field(description="多科目模式下剔除损益结转（默认 true）")] = True,
     include_counterparty: Annotated[bool, Field(description="单科目模式下附带对侧科目与 counterparty_cash")] = False,
