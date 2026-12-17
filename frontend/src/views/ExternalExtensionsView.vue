@@ -103,7 +103,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mcpApi from '@/api/mcp'
 import { toApiUrl } from '@/config'
@@ -122,17 +122,23 @@ const plainToken = ref('')
 const agentPrompt = ref('')
 const mcpForm = reactive({ name: '', current_password: '' })
 
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
+
 let tokenLoadSeq = 0
 async function loadTokens() {
+  if (!alive) return
   const seq = ++tokenLoadSeq
   loadingTokens.value = true
   try {
     const data = await mcpApi.listMyTokens()
-    if (seq !== tokenLoadSeq) return
+    if (!alive || seq !== tokenLoadSeq) return
     mcpTokens.value = data
     loadError.value = ''
   } catch (e) {
-    if (seq !== tokenLoadSeq) return
+    if (!alive || seq !== tokenLoadSeq) return
     // 拦截器已经弹过红字；这里保留旧列表并留下可长久阅读的失败态，
     // **不清空** mcpTokens —— 清空就等于告诉用户「你一把密钥都没有」。
     loadError.value = e?.response?.data?.detail || e?.message || '加载失败'
@@ -155,7 +161,7 @@ function openCreate() {
 }
 
 async function createToken() {
-  if (creating.value) return
+  if (!alive || creating.value) return
   const name = (mcpForm.name || '').trim()
   if (!name) {
     ElMessage.error('请填写密钥用途')
@@ -167,6 +173,7 @@ async function createToken() {
       name,
       current_password: mcpForm.current_password,
     })
+    if (!alive) return
     createVisible.value = false
     plainToken.value = data.token
     agentPrompt.value = configurePrompt(data.token)
@@ -180,10 +187,13 @@ async function createToken() {
 }
 
 async function copyText(value, successText) {
+  if (!alive) return
   try {
     await navigator.clipboard.writeText(value)
+    if (!alive) return
     ElMessage.success(successText)
   } catch (e) {
+    if (!alive) return
     ElMessage.warning('复制不了，请手动选中上面的内容复制')
   }
 }
@@ -202,7 +212,7 @@ function configurePrompt(token) {
 }
 
 async function deleteOne(row) {
-  if (deletingId.value !== null || creating.value) return
+  if (!alive || deletingId.value !== null || creating.value) return
   const tokenId = row.id
   deletingId.value = tokenId
   try {
@@ -215,8 +225,10 @@ async function deleteOne(row) {
     } catch (e) {
       return
     }
+    if (!alive) return
     try {
       await mcpApi.deleteMyToken(tokenId)
+      if (!alive) return
       ElMessage.success('已删除')
       await loadTokens()
     } catch (e) {

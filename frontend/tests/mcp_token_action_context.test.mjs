@@ -3,7 +3,8 @@
  *
  * 连续刷新只允许最后一趟写列表和错误态；生成与删除都会改变密钥集合，
  * 确认框和请求在途时必须互斥。删除固定在发起时锁定目标 id，取消确认
- * 正常释放状态，成功后才用新列表刷新。
+ * 正常释放状态，成功后才用新列表刷新。离页后晚到的读取、生成、删除与
+ * 复制结果都不能再改旧页或弹提示，文件夹里的操作也不能继续串下去。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -50,16 +51,17 @@ function makeLoadHarness(listMyTokens) {
     loadingTokens: { value: false },
     loadError: { value: '' },
   }
-  const loadTokens = new Function('deps', `
+  const functions = new Function('deps', `
     const { mcpTokens, loadingTokens, loadError, mcpApi } = deps
+    let alive = true
     let tokenLoadSeq = 0
     ${grabFn('loadTokens')}
-    return loadTokens
+    return { loadTokens, unmount() { alive = false } }
   `)({
     ...state,
     mcpApi: { listMyTokens },
   })
-  return { ...state, loadTokens }
+  return { ...state, loadTokens: functions.loadTokens, unmount: functions.unmount }
 }
 
 function makeActionHarness({
@@ -112,8 +114,12 @@ function makeActionHarness({
       mcpForm, creating, deletingId, createVisible, plainVisible, plainToken,
       agentPrompt, ElMessage, ElMessageBox, mcpApi, configurePrompt, loadTokens,
     } = deps
-    ${['createToken', 'deleteOne'].map(grabFn).join('\n')}
-    return { createToken, deleteOne }
+    let alive = true
+    ${['createToken', 'deleteOne', 'copyText'].map(grabFn).join('\n')}
+    return {
+      createToken, deleteOne, copyText,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -223,6 +229,108 @@ await test('删除固定发起时的密钥 id，确认期间列表对象变化�
   assert.equal(page.calls.loads, 1)
   assert.equal(page.calls.successes.includes('已删除'), true)
   assert.equal(page.deletingId.value, null)
+})
+
+console.log('== 离页后的读取、生成与删除 ==')
+
+await test('列表请求在途离页，晚到成功和失败都不回填旧页', async () => {
+  const success = deferred()
+  const page = makeLoadHarness(() => success.promise)
+  const loading = page.loadTokens()
+  assert.equal(page.loadingTokens.value, true)
+
+  page.unmount()
+  success.resolve([{ id: 2, name: '新密钥' }])
+  await loading
+
+  assert.deepEqual(page.mcpTokens.value, [{ id: 1, name: '旧' }])
+  assert.equal(page.loadError.value, '')
+  assert.equal(page.loadingTokens.value, false)
+
+  const failReply = deferred()
+  const failing = makeLoadHarness(() => failReply.promise)
+  const failedRun = failing.loadTokens()
+  failing.unmount()
+  failReply.reject(new Error('离页后失败'))
+  await failedRun
+
+  assert.deepEqual(failing.mcpTokens.value, [{ id: 1, name: '旧' }])
+  assert.equal(failing.loadError.value, '')
+  assert.equal(failing.loadingTokens.value, false)
+})
+
+await test('生成请求在途离页，不再关闭旧框、展示密钥或刷新', async () => {
+  const reply = deferred()
+  const page = makeActionHarness({ create: () => reply.promise })
+  const running = page.functions.createToken()
+  assert.equal(page.calls.creates.length, 1)
+
+  page.functions.unmount()
+  reply.resolve({ token: 'late-secret' })
+  await running
+
+  assert.equal(page.createVisible.value, true)
+  assert.equal(page.plainVisible.value, false)
+  assert.equal(page.plainToken.value, '')
+  assert.equal(page.agentPrompt.value, '')
+  assert.equal(page.calls.loads, 0)
+})
+
+await test('删除确认期间离页，确认后不再提交删除', async () => {
+  const answer = deferred()
+  const page = makeActionHarness({ confirm: () => answer.promise })
+  const running = page.functions.deleteOne({ id: 9, name: '旧密钥' })
+  assert.equal(page.calls.confirms, 1)
+
+  page.functions.unmount()
+  answer.resolve(true)
+  await running
+
+  assert.equal(page.calls.removes.length, 0)
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.loads, 0)
+})
+
+await test('删除请求在途离页，不再提示或刷新', async () => {
+  const reply = deferred()
+  const page = makeActionHarness({
+    confirm: async () => true,
+    remove: () => reply.promise,
+  })
+  const running = page.functions.deleteOne({ id: 9, name: '旧密钥' })
+  await Promise.resolve()
+  assert.deepEqual(page.calls.removes, [9])
+
+  page.functions.unmount()
+  reply.resolve({})
+  await running
+
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.loads, 0)
+})
+
+await test('离页后剪贴板晚到，不再弹成功或手动复制提示', async () => {
+  const clipboard = deferred()
+  const page = makeActionHarness()
+  page.navigator = { clipboard: { writeText: () => clipboard.promise } }
+  const mounting = new Function('deps', `
+    const { navigator, ElMessage } = deps
+    let alive = true
+    ${grabFn('copyText')}
+    return { copyText, unmount() { alive = false } }
+  `)(page)
+  const running = mounting.copyText('secret', '已复制')
+  mounting.unmount()
+  clipboard.resolve()
+  await running
+
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.warnings.length, 0)
+})
+
+await test('外部拓展页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('生成与删除入口在操作期间禁用', () => {
