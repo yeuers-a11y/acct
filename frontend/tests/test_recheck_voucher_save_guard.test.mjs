@@ -156,6 +156,7 @@ function saver(st, over = {}) {
     lastSaved: { value: '' },
     savedAt: { value: '' },
     voucherId: { value: 0 },
+    pageTarget: { value: 'voucher-new|||' },
     insertCtx: { value: null },
     formBookId: { value: 3 },
     voucherPeriod: { value: null },
@@ -163,7 +164,10 @@ function saver(st, over = {}) {
     entrySig: { value: 'sig-1' },
     newNonLeafRows: { value: [] },
     form: st.form,
-    store: { canWrite: true, bookId: 3, periods: [], createdVoucher: null },
+    store: {
+      canWrite: true, bookId: 3, periodId: 5, currentYear: 2026,
+      periods: [], createdVoucher: null,
+    },
     centsOf: st.centsOf,
     centsText: st.centsText,
     // **真的那一份**（不是 stub）：显示口径与提交口径共用它（审计 §3.23）
@@ -198,7 +202,10 @@ function saver(st, over = {}) {
   const factory = new Function(...Object.keys(ctx), `
     let savingPromise = null
     let autoSaveTimer = null
+    let viewAlive = true
     const AUTO_SAVE_DELAY = 700
+    ${grabFn('pageContext')}
+    ${grabFn('samePageContext')}
     ${grabFn('save')}
     ${grabFn('autoSave')}
     return { save, autoSave }`)

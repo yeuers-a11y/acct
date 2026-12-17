@@ -2279,10 +2279,12 @@ async function save() {
     // 那条路上的正确性由服务端的行锁兜着。
     version: voucherVersion.value || null
   }
-  const wasNew = !voucherId.value
   // 请求打到**这张表单所属的账套**，不是当下的 store.bookId：切账套那一瞬间
   // store.bookId 已经变成新的了，拿它发请求等于把上一个账套的凭证写进新账套。
   const bookId = formBookId.value || store.bookId
+  const voucherAtStart = voucherId.value
+  const wasNew = !voucherAtStart
+  const saveContext = { ...pageContext(), bookId, voucherId: voucherAtStart }
   saving.value = true
   const p = (async () => {
     try {
@@ -2297,7 +2299,7 @@ async function save() {
       //
       // 记号只对「同一段路里的重挂」有用：MainLayout 的路由 watcher 会在
       // 换页面时把它清掉（用户点「新增凭证」重新开一张时不该被带回刚才那张）。
-      if (wasNew) {
+      if (wasNew && store.bookId === bookId && pageTarget.value === saveContext.target) {
         store.createdVoucher = { bookId, id: 0, createKey: createKey.value }
       }
       let saved
@@ -2316,15 +2318,19 @@ async function save() {
           ? await api.updateVoucher(bookId, created.id, payload)
           : created
       } else {
-        saved = await api.updateVoucher(bookId, voucherId.value, payload)
+        saved = await api.updateVoucher(bookId, voucherAtStart, payload)
       }
-      voucherId.value = saved.id
+      const stillHere = samePageContext(saveContext)
       // 「这一张**已经建出来了**」—— 把 id 补进 store 的记号（审计 N5）：
       // 重挂之后凭证页能认出「这不是一张新凭证，是刚才建的那张」，
       // 下一趟自动保存走的是 PUT（改那张），不会再 POST 一张新的出来。
-      if (wasNew) {
+      if (wasNew && store.bookId === bookId && pageTarget.value === saveContext.target) {
         store.createdVoucher = { bookId, id: saved.id, createKey: createKey.value }
       }
+      // 请求已落到原账套，页面却已经换走：这趟只负责把原数据存完，
+      // 不再改新页面的凭证、版本、期间，也不动地址栏与标签。
+      if (!stillHere) return true
+      voucherId.value = saved.id
       // 换成**服务端刚给的新令牌** —— 令牌是一次性的：
       // 留着旧的，下一趟保存就会把自己判成「版本过期」。
       if (saved.version) voucherVersion.value = saved.version
@@ -2371,6 +2377,8 @@ async function save() {
     } catch (e) {
       // 这一版没存上，记下来：同一个签名不再自动重试（见 failedSig）。
       // 错误本身已经由 http 拦截器弹过了，这里不重复报一遍。
+      const stillHere = samePageContext(saveContext)
+      if (!stillHere) return false
       failedSig.value = sentSig
       // **409 = 版本冲突**：这一版的令牌作废了，后面自动保存会一路 409。
       // 掐掉它，并**多说一句**该做什么（拦截器那句是给「为什么失败」的，

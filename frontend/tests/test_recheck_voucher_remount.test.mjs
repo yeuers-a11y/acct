@@ -161,6 +161,7 @@ function page(store, over = {}) {
 
   const deps = {
     route: { params: { id: '' }, query: {} },
+    pageTarget: ref('voucher-new|||'),
     store,
     voucherId: ref(0),
     voucherPeriod: ref(null),
@@ -236,9 +237,11 @@ function page(store, over = {}) {
     ${(VOUCHER_EDIT.match(/let voucherOfPrevBook = 0/) || ['let voucherOfPrevBook = 0'])[0]}
     let savingPromise = null
     let autoSaveTimer = null
+    let viewAlive = true
     const AUTO_SAVE_DELAY = 700
     const stale = (seq) => seq !== loadSeq
     const route = d.route
+    const pageTarget = d.pageTarget
     const store = d.store
     const voucherId = d.voucherId
     const voucherPeriod = d.voucherPeriod
@@ -290,6 +293,8 @@ function page(store, over = {}) {
       const b = (store.books || []).find((x) => x.id === id)
       return b?.company_name || b?.name || ('账套 ' + id)
     }
+    ${grabFn('pageContext', VOUCHER_EDIT)}
+    ${grabFn('samePageContext', VOUCHER_EDIT)}
     ${grabFn('load', VOUCHER_EDIT)}
     ${grabFn('save', VOUCHER_EDIT)}
     return { load, save }`)

@@ -79,6 +79,7 @@ function saveFromSource(over = {}) {
     lastSaved: { value: 'sig' },
     savedAt: { value: '' },
     voucherId: { value: 1 },        // 有 id = 改老凭证（不是新建那条分支）
+    pageTarget: { value: 'voucher-edit|1||' },
     insertCtx: { value: null },
     formBookId: { value: 3 },
     voucherPeriod: { value: null },
@@ -89,7 +90,7 @@ function saveFromSource(over = {}) {
       { subject_id: 1, direction: 'DEBIT', amount: '100.00', summary: '' },
       { subject_id: 2, direction: 'CREDIT', amount: '100.00', summary: '' }
     ] },
-    store: { canWrite: true, bookId: 3, periods: [] },
+    store: { canWrite: true, bookId: 3, periodId: 5, currentYear: 2026, periods: [] },
     // 金额定点化在 voucher_balance.test.mjs 里有自己的口径；这里只关心 save() 的控制流，
     // 只需要 round-trip 成立就够，不重复测一遍金额本身。
     num: (s) => Number(s),
@@ -131,6 +132,9 @@ function saveFromSource(over = {}) {
   // savingPromise 在组件里是模块级 let，save() 会写它 —— 作用域里得先有
   const factory = new Function(...Object.keys(ctx),
     `let savingPromise = null
+     let viewAlive = true
+     ${grab('pageContext')}
+     ${grab('samePageContext')}
      ${src}
      return save`)
   const save = factory(...Object.values(ctx))
