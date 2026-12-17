@@ -1291,6 +1291,7 @@ async function loadAll() {
 let batchPollTimer = null
 let pollingBatchId = null
 let uploadSeq = 0
+let viewAlive = true
 
 function stopBatchPolling() {
   clearTimeout(batchPollTimer)
@@ -1304,6 +1305,7 @@ function stopBatchPolling() {
  * getBatch 必须跳过前端 GET 缓存；否则第一趟「解析中」会一直被当成最新状态。
  */
 async function pollBatch(id) {
+  if (!viewAlive) return false
   if (pollingBatchId !== id) return false
   const bookId = store.bookId
   if (!bookId) { stopBatchPolling(); return false }
@@ -1311,13 +1313,13 @@ async function pollBatch(id) {
   try {
     latest = await invoiceApi.getBatch(bookId, id)
   } catch (err) {
-    if (store.bookId !== bookId) { stopBatchPolling(); return false }
+    if (!viewAlive || store.bookId !== bookId) { stopBatchPolling(); return false }
     if (pollingBatchId === id) batchPollTimer = setTimeout(() => pollBatch(id), 2000)
     return false
   }
   // 在途切了账套：这趟查的是原账套的批次，不能再写进当前页、也不能续拨，
   // 否则下一跳会拿新账套的 id 去查旧批次的号。
-  if (store.bookId !== bookId) { stopBatchPolling(); return false }
+  if (!viewAlive || store.bookId !== bookId) { stopBatchPolling(); return false }
   if (pollingBatchId !== id || batch.value?.id !== id) return false
   batch.value = latest
   if (latest.status === 'PARSING') {
@@ -1337,6 +1339,7 @@ async function pollBatch(id) {
 }
 
 function startBatchPolling(id) {
+  if (!viewAlive) return
   stopBatchPolling()
   pollingBatchId = id
   void pollBatch(id)
@@ -1353,6 +1356,7 @@ async function upload() {
   try {
     uploaded = await invoiceApi.uploadBatch(bookId, uploadFiles)
   } finally { if (seq === uploadSeq) uploading.value = false }
+  if (!viewAlive) return false
   // 等待期间切了账套：这次上传属于原账套，不把批次写进新账套的页面。
   if (seq !== uploadSeq || store.bookId !== bookId) {
     if (store.bookId !== bookId) ElMessage.success('原账套已上传，正在后台解析')
@@ -1406,7 +1410,8 @@ async function autoRecalculate() {
     //
     // 认批次靠 id（`current.id` 此刻还在手上）。id 对不上就**丢掉这一趟** ——
     // 它算的是那个批次，不该贴在这儿；用户真要看它，再点开一次就是了。
-    if (seq !== previewSeq || store.bookId !== bookId || batch.value?.id !== batchId) return
+    if (!viewAlive || seq !== previewSeq
+        || store.bookId !== bookId || batch.value?.id !== batchId) return
     mergeBatchPayload(payload)
   } catch (err) {
     // 重算失败不挡着页面：批次详情已经显示出来了，用户照样能看能改。
@@ -1425,7 +1430,7 @@ async function loadBatch(row) {
   previewing.value = false
   stopBatchPolling()
   const loaded = await invoiceApi.getBatch(bookId, batchId)
-  if (seq !== batchLoadSeq || store.bookId !== bookId) return
+  if (!viewAlive || seq !== batchLoadSeq || store.bookId !== bookId) return
   batch.value = loaded
   tab.value = 'batches'
   if (batch.value.status === 'PARSING') {
@@ -1941,6 +1946,9 @@ watch(tab, (value) => {
 
 onMounted(loadAll)
 onBeforeUnmount(() => {
+  viewAlive = false
+  ++batchLoadSeq
+  ++previewSeq
   unmatchedSeq += 1
   stopBatchPolling()
   invalidatePageLoad()

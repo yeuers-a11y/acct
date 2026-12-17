@@ -85,8 +85,9 @@ function makeUploadHarness(handlers = {}) {
     const { uploading, files, skipped, store, batch, invoiceApi,
       ElMessage, startBatchPolling, loadAll, clearFiles } = deps
     let uploadSeq = 0
+    let viewAlive = true
     ${grabFn('upload')}
-    return upload
+    return { upload, unmount() { viewAlive = false } }
   `)({
     ...state,
     ElMessage: { success: (text) => calls.successes.push(text) },
@@ -94,7 +95,7 @@ function makeUploadHarness(handlers = {}) {
     loadAll: async () => { calls.loads++ },
     clearFiles: () => { calls.cleared++; state.files.value = []; state.skipped.value = [] },
   })
-  return { ...state, calls, upload: load }
+  return { ...state, calls, upload: load.upload, unmount: load.unmount }
 }
 
 console.log('== 发票上传上下文 ==')
@@ -141,6 +142,20 @@ await test('上传在途切账套：只提示原账套，不写批次、不启�
   assert.equal(page.calls.loads, 0)
   assert.equal(page.calls.successes.includes('原账套已上传，正在后台解析'), true)
   assert.equal(page.uploading.value, false)
+})
+
+await test('上传请求在途离开页面，成功返回也不写旧页或启动轮询', async () => {
+  const gate = deferred()
+  const page = makeUploadHarness({ upload: () => gate.promise })
+  const running = page.upload()
+  page.unmount()
+  gate.resolve({ id: 55, status: 'PARSING' })
+
+  assert.equal(await running, false)
+  assert.equal(page.batch.value, null)
+  assert.equal(page.calls.polls.length, 0)
+  assert.equal(page.calls.loads, 0)
+  assert.deepEqual(page.calls.successes, [])
 })
 
 await test('没有文件或只读账号不发上传请求', async () => {
@@ -193,12 +208,14 @@ function makePollHarness(handlers = {}) {
     const { store, batch, invoiceApi, ElMessage, loadAll, setTimeout, clearTimeout } = deps
     let batchPollTimer = null
     let pollingBatchId = null
+    let viewAlive = true
     ${grabFn('stopBatchPolling')}
     ${grabFn('pollBatch')}
     return {
       pollBatch, stopBatchPolling,
       startPolling: (id) => { pollingBatchId = id },
       pollingId: () => pollingBatchId,
+      unmount() { viewAlive = false },
     }
   `)(deps)
   return { ...state, calls, timers, ...out }
@@ -213,6 +230,21 @@ await test('轮询在途切账套：不写批次、停止轮询、不再排下�
   gate.resolve({ id: 55, status: 'PARSING' })
   assert.equal(await running, false)
   assert.deepEqual(page.calls.gets, [[7, 55]])
+  assert.equal(page.pollingId(), null)
+  assert.equal(page.calls.timers.length, 0)
+})
+
+await test('轮询请求在途离开页面，返回后不再写批次或续拨定时器', async () => {
+  const gate = deferred()
+  const page = makePollHarness({ getBatch: () => gate.promise })
+  page.startPolling(55)
+  const running = page.pollBatch(55)
+  page.unmount()
+  gate.resolve({ id: 55, status: 'PENDING', total: 9 })
+
+  assert.equal(await running, false)
+  assert.equal(page.batch.value.total, undefined)
+  assert.equal(page.batch.value.id, 55)
   assert.equal(page.pollingId(), null)
   assert.equal(page.calls.timers.length, 0)
 })
@@ -260,6 +292,55 @@ await test('非当前轮询的批次不发请求', async () => {
   page.startPolling(99)
   assert.equal(await page.pollBatch(55), false)
   assert.equal(page.calls.gets.length, 0)
+})
+
+console.log('')
+console.log('== 打开批次 ==')
+
+function makeLoadBatchHarness(handlers = {}) {
+  const calls = { gets: [], polls: [], recalcs: 0 }
+  const batch = { value: null }
+  const tab = { value: 'batches' }
+  const previewing = { value: false }
+  const store = { bookId: 7 }
+  const out = new Function('deps', `
+    const { batch, tab, previewing, store, invoiceApi,
+      stopBatchPolling, startBatchPolling, autoRecalculate } = deps
+    let previewSeq = 0
+    let batchLoadSeq = 0
+    let viewAlive = true
+    ${grabFn('loadBatch')}
+    return { loadBatch, unmount() { viewAlive = false } }
+  `)({
+    batch,
+    tab,
+    previewing,
+    store,
+    invoiceApi: {
+      getBatch(bookId, batchId) {
+        calls.gets.push([bookId, batchId])
+        return (handlers.getBatch || (async () => ({ id: batchId, status: 'PARSING' })))()
+      },
+    },
+    stopBatchPolling() {},
+    startBatchPolling(id) { calls.polls.push(id) },
+    autoRecalculate: async () => { calls.recalcs++ },
+  })
+  return { ...out, calls, batch, tab, previewing, store }
+}
+
+await test('打开批次的请求在途离开页面，返回后不写批次也不启动轮询', async () => {
+  const gate = deferred()
+  const page = makeLoadBatchHarness({ getBatch: () => gate.promise })
+  const opening = page.loadBatch({ id: 55 })
+  page.unmount()
+  gate.resolve({ id: 55, status: 'PARSING' })
+  await opening
+
+  assert.equal(page.batch.value, null)
+  assert.equal(page.tab.value, 'batches')
+  assert.deepEqual(page.calls.polls, [])
+  assert.equal(page.calls.recalcs, 0)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)

@@ -83,6 +83,7 @@ function makeRowHarness() {
       invoiceApi,
     } = deps
     let previewSeq = 0
+    let viewAlive = true
     ${[
       'saveBookDate', 'toggleIgnored', 'reparse', 'recalculate', 'autoRecalculate',
     ].map((name) => grabFn(name, SRC)).join('\n')}
@@ -127,6 +128,7 @@ function makeLoadBatchHarness() {
     } = deps
     let previewSeq = 0
     let batchLoadSeq = 0
+    let viewAlive = true
     ${grabFn('loadBatch', SRC)}
     return { loadBatch }
   `)({
