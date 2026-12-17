@@ -208,7 +208,8 @@ def query(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
           keyword: Optional[str] = None, min_amount: Optional[AmountFilter] = None,
           max_amount: Optional[AmountFilter] = None, subject_id: Optional[DbId] = None,
           sort: str = Query(svc.DEFAULT_SORT, pattern="^(no_asc|no_desc|date_asc|date_desc)$"),
-          page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+          page: int = Query(1, ge=1, le=2_147_483_647),
+          page_size: int = Query(50, ge=1, le=200)):
     # 总数与本页来自不同 SQL：固定同一快照，并发新增/删除不会让二者错位。
     begin_repeatable_read(db)
     fp = _book_period(db, book, from_period_id, "起始")

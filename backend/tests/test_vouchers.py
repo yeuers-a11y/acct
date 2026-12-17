@@ -1573,6 +1573,21 @@ def test_凭证查询的非法金额条件返回422(client, auth, book, field, b
     assert r.status_code == 422, f"{field}={bad} 返回 {r.status_code}：{r.text}"
 
 
+def test_凭证查询的超大页码返回422(client, auth, book):
+    r = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={"page": 10**30},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+    ok = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={"page": 2_147_483_647},
+    )
+    assert ok.status_code == 200, f"最大页码被误拒：{ok.status_code} {ok.text}"
+
+
 def test_前后凭证的非法金额条件返回422(client, auth, book):
     r = client.get(
         f"/api/books/{book.id}/vouchers/1/neighbour",
