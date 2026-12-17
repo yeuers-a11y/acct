@@ -179,6 +179,8 @@ import { formatDateTime } from '@/utils/datetime'
 const TIER_LABEL = { daily: '天', weekly: '周', monthly: '月' }
 const TIER_TAG = { daily: 'info', weekly: 'warning', monthly: 'success' }
 
+let alive = true
+
 const saving = ref(false)
 const loadingConfig = ref(false)
 const testing = ref(false)
@@ -234,11 +236,13 @@ function applySavedConfig(saved) {
 }
 
 async function loadConfig() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   loadingConfig.value = true
   try {
-    applySavedConfig(await api.getBackupConfig())
+    const saved = await api.getBackupConfig()
+    if (!alive) return false
+    applySavedConfig(saved)
     return true
   } catch {
     return false
@@ -249,6 +253,7 @@ async function loadConfig() {
 }
 
 async function persistConfig() {
+  if (!alive) return
   const payload = {
     endpoint: form.endpoint,
     bucket: form.bucket,
@@ -263,6 +268,7 @@ async function persistConfig() {
   if (akIdInput.value) payload.access_key_id = akIdInput.value
   if (akSecretInput.value) payload.access_key_secret = akSecretInput.value
   const saved = await api.saveBackupConfig(payload)
+  if (!alive) return saved
   applySavedConfig(saved)
   akIdInput.value = ''
   akSecretInput.value = ''
@@ -271,11 +277,12 @@ async function persistConfig() {
 
 let runsSeq = 0
 async function loadRuns() {
+  if (!alive) return false
   const mine = ++runsSeq
   loadingRuns.value = true
   try {
     const next = await api.getBackupRuns(100)
-    if (mine !== runsSeq) return false
+    if (!alive || mine !== runsSeq) return false
     runs.value = next
     return true
   } finally {
@@ -284,11 +291,12 @@ async function loadRuns() {
 }
 
 async function save() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   saving.value = true
   try {
     await persistConfig()
+    if (!alive) return false
     ElMessage.success('数据安全配置已保存')
     return true
   } catch {
@@ -300,7 +308,7 @@ async function save() {
 }
 
 async function testConnection() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   // 先把当前输入框里的内容存下去再测 —— 否则测的是磁盘上那份旧的，
   // 刚填完就点「测试」却因为用的是旧参数而失败，是最容易把人绕进去的一种。
@@ -308,15 +316,18 @@ async function testConnection() {
     saving.value = true
     try {
       await persistConfig()
+      if (!alive) return
       ElMessage.success('数据安全配置已保存')
     } catch {
       return
     } finally {
       saving.value = false
     }
+    if (!alive) return
     testing.value = true
     try {
       const r = await api.testBackupConnection()
+      if (!alive) return
       ElMessage.success(r.message || '连接正常')
     } catch {
       // 失败文案由全局拦截器给出，入口只负责释放状态。
@@ -329,7 +340,7 @@ async function testConnection() {
 }
 
 async function clearKey() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   try {
     try {
@@ -340,9 +351,11 @@ async function clearKey() {
     } catch {
       return
     }
+    if (!alive) return
     saving.value = true
     try {
       const saved = await api.saveBackupConfig({ clear_access_key: true })
+      if (!alive) return
       applySavedConfig(saved)
       akIdInput.value = ''
       akSecretInput.value = ''
@@ -358,7 +371,7 @@ async function clearKey() {
 }
 
 async function runNow() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   try {
     try {
@@ -369,9 +382,11 @@ async function runNow() {
     } catch {
       return
     }
+    if (!alive) return
     running.value = true
     try {
       const r = await api.triggerBackup()
+      if (!alive) return
       ElMessage.success(r.message || '已开始')
       // 备份在后台跑，这张表就是它的进度。轮询几轮就收工 —— 页面开着也不会一直转。
       poll()
@@ -417,7 +432,10 @@ function poll() {
 }
 
 onMounted(() => { void loadConfig(); loadRuns() })
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  alive = false
+  stopPolling()
+})
 </script>
 
 <style scoped>
