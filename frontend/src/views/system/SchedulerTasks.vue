@@ -58,6 +58,7 @@ const loading = ref(false), runsLoading = ref(false)
 const refreshing = ref(false)
 let tasksSeq = 0
 let runsSeq = 0
+let alive = true
 
 const WEEK = { 0: '日', 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
 
@@ -147,45 +148,46 @@ function durationText(row) {
 const taskNameOf = key => String(key || '').split(':').pop() || key || '—'
 
 async function loadTasks() {
-  if (loading.value) return false
+  if (!alive || loading.value) return false
   const seq = ++tasksSeq
   loading.value = true
   try {
     const data = await api.schedulerTasks()
-    if (seq !== tasksSeq) return false
+    if (!alive || seq !== tasksSeq) return false
     tasks.value = data
     return true
   } catch {
     /* 具体错误由拦截器提示 */
     return false
   }
-  finally { if (seq === tasksSeq) loading.value = false }
+  finally { if (alive && seq === tasksSeq) loading.value = false }
 }
 
 async function loadRuns(force = false) {
-  if (runsLoading.value && !force) return false
+  if (!alive || (runsLoading.value && !force)) return false
   const seq = ++runsSeq
   runsLoading.value = true
   try {
     const data = await api.schedulerRuns(50)
-    if (seq !== runsSeq) return false
+    if (!alive || seq !== runsSeq) return false
     runs.value = data
     return true
   } catch {
     /* 具体错误由拦截器提示 */
     return false
   }
-  finally { if (seq === runsSeq) runsLoading.value = false }
+  finally { if (alive && seq === runsSeq) runsLoading.value = false }
 }
 
 async function refresh() {
-  if (refreshing.value) return false
+  if (!alive || refreshing.value) return false
   refreshing.value = true
   try {
     const [tasksOk, runsOk] = await Promise.all([loadTasks(), loadRuns(true)])
+    if (!alive) return false
     return tasksOk && runsOk
   } finally {
-    refreshing.value = false
+    if (alive) refreshing.value = false
   }
 }
 
@@ -193,9 +195,13 @@ let timer
 onMounted(() => {
   void refresh()
   // 执行记录跟着时间往前走，定时补一次。
-  timer = setInterval(() => { void loadRuns() }, 20000)
+  timer = setInterval(() => {
+    if (!alive) return
+    void loadRuns()
+  }, 20000)
 })
 onUnmounted(() => {
+  alive = false
   clearInterval(timer)
   tasksSeq += 1
   runsSeq += 1

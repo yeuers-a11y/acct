@@ -64,6 +64,7 @@ function makeHarness(handlers = {}) {
     },
   }
   const functions = new Function('deps', `
+    let alive = true
     const { tasks, runs, loading, runsLoading, refreshing, api } = deps
     let tasksSeq = 0
     let runsSeq = 0
@@ -71,6 +72,11 @@ function makeHarness(handlers = {}) {
     return {
       loadTasks, loadRuns, refresh,
       invalidate() { tasksSeq += 1; runsSeq += 1 },
+      unmount() {
+        alive = false
+        tasksSeq += 1
+        runsSeq += 1
+      },
     }
   `)(state)
   return { ...state, calls, functions }
@@ -187,6 +193,40 @@ await test('卸载后在途响应失效，刷新按钮防重并正确清理轮�
   assert.match(button, /:loading="refreshing"/)
   assert.match(button, /:disabled="refreshing"/)
   assert.match(PAGE, /clearInterval\(timer\)[\s\S]*tasksSeq \+= 1[\s\S]*runsSeq \+= 1/)
+})
+
+await test('卸载后的排队轮询直接退出，不再发起请求或改加载态', async () => {
+  const page = makeHarness()
+  page.functions.unmount()
+  assert.equal(await page.functions.loadRuns(), false)
+  assert.equal(page.calls.runs, 0, '页面卸载后仍发出了执行记录请求')
+  assert.equal(page.runsLoading.value, false)
+})
+
+await test('手动刷新在途卸载：晚到收尾不再改写旧页面刷新锁', async () => {
+  const tasksReply = deferred()
+  const runsReply = deferred()
+  const page = makeHarness({
+    tasks: () => tasksReply.promise,
+    runs: () => runsReply.promise,
+  })
+  const running = page.functions.refresh()
+  assert.equal(page.refreshing.value, true)
+  page.functions.unmount()
+  tasksReply.resolve([{ task_key: 'daily:backup' }])
+  runsReply.resolve([{ run_id: 'late' }])
+  assert.equal(await running, false)
+  assert.equal(page.refreshing.value, true, '离页后收尾仍改写了旧页面刷新锁')
+  assert.deepEqual(page.tasks.value, [])
+  assert.deepEqual(page.runs.value, [])
+})
+
+await test('卸载钩子标记失活，轮询回调也检查存活', () => {
+  assert.match(PAGE, /setInterval\(\(\) => \{\s*if \(!alive\) return\s+void loadRuns\(\)/)
+  const unmount = PAGE.match(/onUnmounted\(\(\) => \{[\s\S]*?\n\}\)/)
+  assert.ok(unmount, '找不到计划任务页的卸载钩子')
+  assert.match(unmount[0], /alive = false/)
+  assert.match(unmount[0], /clearInterval\(timer\)/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
