@@ -15,6 +15,23 @@ const booksLoadSeq = new WeakMap()
 const bookGroupLoadSeq = new WeakMap()
 const initLoadSeq = new WeakMap()
 const initLoadEpoch = new WeakMap()
+const authFlowSeq = new WeakMap()
+const mfaResendInFlight = new WeakMap()
+
+function nextAuthFlowSeq(store) {
+  const seq = (authFlowSeq.get(store) || 0) + 1
+  authFlowSeq.set(store, seq)
+  mfaResendInFlight.delete(store)
+  return seq
+}
+
+function isLatestAuthFlow(store, seq) {
+  return authFlowSeq.get(store) === seq
+}
+
+function isCurrentMfaFlow(store, seq, challenge) {
+  return isLatestAuthFlow(store, seq) && store.mfa === challenge
+}
 
 function nextPeriodLoadSeq(store) {
   const seq = (periodLoadSeq.get(store) || 0) + 1
@@ -437,7 +454,15 @@ const useSessionStoreBase = defineStore('session', {
      * 「绕过二次验证也拿到了会话」。
      */
     async login(username, password) {
-      const data = await authApi.login(username, password)
+      const seq = nextAuthFlowSeq(this)
+      let data
+      try {
+        data = await authApi.login(username, password)
+      } catch (error) {
+        if (!isLatestAuthFlow(this, seq)) return { mfa_required: false, stale: true }
+        throw error
+      }
+      if (!isLatestAuthFlow(this, seq)) return { mfa_required: false, stale: true }
       if (data && data.mfa_required) {
         this.mfa = {
           challengeId: data.challenge_id,
@@ -449,6 +474,7 @@ const useSessionStoreBase = defineStore('session', {
         }
         return { mfa_required: true }
       }
+      this.mfa = null
       await this.applySession(data)
       return { mfa_required: false }
     },
@@ -495,16 +521,20 @@ const useSessionStoreBase = defineStore('session', {
      * 轮询一次挑战。**登录与重新验证共用这一份**（§4.5：同一个量只允许
      * 一个权威实现 —— 两处的「怎么算验证通过」必须一模一样）。
      *
-     * 验证通过时**只更新令牌**（``applyToken``），不碰账套列表。
+     * 验证通过时默认**只更新令牌**（``applyToken``），不碰账套列表。
+     * 调用方需要先确认挑战仍是当前那一封时传 ``deferToken``，拿到回执后
+     * 再由自己换令牌，避免取消之后晚回的成功响应改动当前会话。
      *
      * @param {{challengeId: number, clientSecret: string}|null} challenge
      * @returns {Promise<{status: 'VERIFIED'|'PENDING'|'IDLE'}>}
      */
-    async pollChallenge(challenge) {
+    async pollChallenge(challenge, { deferToken = false } = {}) {
       if (!challenge) return { status: 'IDLE' }
       const data = await authApi.mfaPoll(challenge.challengeId, challenge.clientSecret)
       if (data && data.access_token) {
-        this.applyToken({ access_token: data.access_token, user: data.user })
+        const session = { access_token: data.access_token, user: data.user }
+        if (deferToken) return { status: 'VERIFIED', session }
+        this.applyToken(session)
         return { status: 'VERIFIED' }
       }
       return { status: (data && data.status) || 'PENDING' }
@@ -523,14 +553,24 @@ const useSessionStoreBase = defineStore('session', {
     async pollMfa() {
       const m = this.mfa
       if (!m) return { status: 'IDLE' }
-      const r = await this.pollChallenge(m)
+      const seq = nextAuthFlowSeq(this)
+      let r
+      try {
+        r = await this.pollChallenge(m, { deferToken: true })
+      } catch (error) {
+        if (!isCurrentMfaFlow(this, seq, m)) return { status: 'IDLE', stale: true }
+        throw error
+      }
+      if (!isCurrentMfaFlow(this, seq, m)) return { status: 'IDLE', stale: true }
       if (r.status === 'VERIFIED') {
+        this.applyToken(r.session)
         this.mfa = null
         // 登录这条路上令牌是**刚拿到的**，账套列表得跟着拉一次 ——
         // 顶栏的账套下拉就是靠它填上的。
         await this.bootstrap()
+        if (!isLatestAuthFlow(this, seq)) return { status: 'VERIFIED', stale: true }
       }
-      return r
+      return { status: r.status }
     },
 
     /**
@@ -545,22 +585,41 @@ const useSessionStoreBase = defineStore('session', {
     async resendMfa() {
       const m = this.mfa
       if (!m) return { ok: false, reason: 'no_challenge' }
+      const pending = mfaResendInFlight.get(this)
+      if (pending) return pending
       const wait = this.mfaResendWait()
       if (wait > 0) return { ok: false, reason: 'too_soon', wait }
-      const data = await authApi.mfaResend(m.challengeId, m.clientSecret)
-      this.mfa = {
-        challengeId: data.challenge_id,
-        clientSecret: data.client_secret,
-        expiresIn: data.expires_in,
-        emailHint: data.email_hint || m.emailHint,
-        resendAfter: data.resend_after || 60,
-        sentAt: Date.now()
+      const seq = nextAuthFlowSeq(this)
+      const task = (async () => {
+        let data
+        try {
+          data = await authApi.mfaResend(m.challengeId, m.clientSecret)
+        } catch (error) {
+          if (!isCurrentMfaFlow(this, seq, m)) return { ok: false, reason: 'stale' }
+          throw error
+        }
+        if (!isCurrentMfaFlow(this, seq, m)) return { ok: false, reason: 'stale' }
+        this.mfa = {
+          challengeId: data.challenge_id,
+          clientSecret: data.client_secret,
+          expiresIn: data.expires_in,
+          emailHint: data.email_hint || m.emailHint,
+          resendAfter: data.resend_after || 60,
+          sentAt: Date.now()
+        }
+        return { ok: true, data }
+      })()
+      mfaResendInFlight.set(this, task)
+      try {
+        return await task
+      } finally {
+        if (mfaResendInFlight.get(this) === task) mfaResendInFlight.delete(this)
       }
-      return { ok: true, data }
     },
 
     /** 放弃这次二次验证，回到登录表单。**不清令牌** —— 此刻本来就没有令牌。 */
     cancelMfa() {
+      nextAuthFlowSeq(this)
       this.mfa = null
     },
 
@@ -667,8 +726,8 @@ const useSessionStoreBase = defineStore('session', {
     /**
      * 轮询一次「重新验证」的挑战。
      *
-     * 验证通过时**只换令牌**（``pollChallenge`` 里的 applyToken）——
-     * 账套列表不动：这个流程发生在一次请求的中途。
+     * 验证通过时只换令牌 —— 账套列表不动：这个流程发生在一次请求的中途。
+     * 换令牌前必须复核挑战归属，取消后晚回的成功响应不得改动当前会话。
      *
      * **失败分两类**（决定「还能不能继续等」）：
      *   · **4xx**（链接过期、挑战作废）—— 这条路走不通了，得重新发一封信；
@@ -679,7 +738,7 @@ const useSessionStoreBase = defineStore('session', {
       if (!c) return { status: 'IDLE' }
       this.mfaReauth = { ...this.mfaReauth, phase: 'verifying' }
       try {
-        const r = await this.pollChallenge(c)
+        const r = await this.pollChallenge(c, { deferToken: true })
         // **这一趟回来时，流程可能已经结束了**（管理员点了「取消该操作」、
         // 10 分钟超时兜底结算了、或者登出把它清了）。这时候**不许把状态
         // 写回去**：``{...null}`` 会凭空造出一个 ``{phase:'sent'}``，
@@ -690,11 +749,12 @@ const useSessionStoreBase = defineStore('session', {
         // 判据是「现在等的是不是还是同一封信」：流程一结束 mfaReauth 就没了；
         // 重发会换新的 challenge_id，那一趟也作废。
         if (!this.isCurrentMfaChallenge(c)) return { status: 'IDLE' }
+        if (r.status === 'VERIFIED') this.applyToken(r.session)
         if (r.status !== 'VERIFIED') {
           // 还没点链接是**正常状态**，不是错误 —— 别把 phase 改成 failed。
           this.mfaReauth = { ...this.mfaReauth, phase: 'sent' }
         }
-        return r
+        return { status: r.status }
       } catch (e) {
         if (!this.isCurrentMfaChallenge(c)) return { status: 'IDLE' }
         const status = e?.response?.status
@@ -912,6 +972,7 @@ const useSessionStoreBase = defineStore('session', {
      *  （被吊销 / 账号级撤销 / 密钥轮换），再报一次只是白跑一趟。
      */
     clearLocal() {
+      nextAuthFlowSeq(this)
       this.token = ''
       this.user = null
       this.books = []

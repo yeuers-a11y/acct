@@ -280,6 +280,35 @@ await t('取消之后在途的那趟轮询回来，不许把状态写回去', as
   } finally { http.post = realPost }
 })
 
+await t('取消之后在途轮询才拿到新令牌，也不得替换当前会话', async () => {
+  const s = freshStore()
+  s.token = 'tok-old'
+  localStorage.setItem('cwq_token', 'tok-old')
+  s.mfaReauth = {
+    phase: 'sent',
+    challenge: { challengeId: 7, clientSecret: 'sec', expiresIn: 600 },
+    emailHint: ''
+  }
+  let release
+  const realPost = http.post
+  http.post = () => new Promise((resolve) => { release = resolve })
+  try {
+    const polling = s.pollMfaReauth()
+    s.cancelMfaReauth()
+    release({
+      data: {
+        status: 'VERIFIED',
+        access_token: 'tok-new',
+        user: { id: 1, username: 'boss', is_admin: true },
+      },
+    })
+    const r = await polling
+    assert.equal(r.status, 'IDLE')
+    assert.equal(s.token, 'tok-old', '取消后旧轮询仍把令牌换掉了')
+    assert.equal(localStorage.getItem('cwq_token'), 'tok-old')
+  } finally { http.post = realPost }
+})
+
 await t('发信在途时取消 → 那封信回来也不许把状态写回去', async () => {
   // 「发送验证邮件」期间 cancel 被 busy 挡着，但**超时兜底、登出、401**
   // 随时可能先把流程结算掉。那之后发信响应回来照写，对话框会带着铺满窗口的

@@ -85,11 +85,12 @@
 
           <div class="mfa-actions">
             <el-button type="primary" size="large"
-                       :loading="polling" @click="submitPoll">
+                       :loading="polling" :disabled="polling || resending" @click="submitPoll">
               我已验证
             </el-button>
             <el-button size="large"
-                       :disabled="resendWait > 0" :loading="resending" @click="submitResend">
+                       :disabled="resendWait > 0 || polling || resending"
+                       :loading="resending" @click="submitResend">
               {{ resendWait > 0 ? `重新发送（${resendWait} 秒后可用）` : '重新发送' }}
             </el-button>
           </div>
@@ -118,7 +119,8 @@
                   <el-input v-model="password" type="password" placeholder="请输入密码" size="large"
                             show-password @keyup.enter="submitLogin" />
                 </el-form-item>
-                <el-button type="primary" size="large" class="submit-btn" :loading="busy" @click="submitLogin">
+                <el-button type="primary" size="large" class="submit-btn"
+                           :loading="busy" :disabled="busy" @click="submitLogin">
                   登录系统
                 </el-button>
               </el-form>
@@ -144,7 +146,8 @@
                   <el-input v-model="reg.confirm" type="password" placeholder="再输一次密码"
                             size="large" show-password @keyup.enter="submitRegister" />
                 </el-form-item>
-                <el-button type="primary" size="large" class="submit-btn" :loading="busy" @click="submitRegister">
+                <el-button type="primary" size="large" class="submit-btn"
+                           :loading="busy" :disabled="busy" @click="submitRegister">
                   提交注册
                 </el-button>
               </el-form>
@@ -247,10 +250,12 @@ onMounted(() => { ticker = setInterval(() => { now.value = Date.now() }, 1000) }
 onUnmounted(() => { if (ticker) clearInterval(ticker) })
 
 async function submitLogin() {
+  if (busy.value) return
   if (!username.value || !password.value) return ElMessage.warning('请填写账号和密码')
   busy.value = true
   try {
     const r = await store.login(username.value, password.value)
+    if (r?.stale) return
     if (r && r.mfa_required) {
       // 二次验证：**没有令牌**（服务端压根没发），切到「等邮件」那一屏。
       // 口令从内存里清掉 —— 它已经在服务端校验过了，留着没用。
@@ -268,9 +273,11 @@ async function submitLogin() {
 
 /** 点「我已验证」：问一次服务端。**没验证成功不算错误** —— 那只是「还没点链接」。 */
 async function submitPoll() {
+  if (polling.value || resending.value) return
   polling.value = true
   try {
     const r = await store.pollMfa()
+    if (r?.stale) return
     if (r.status === 'VERIFIED') {
       ElMessage.success('二次验证已完成')
       // 二次验证通过同样要回到审核深链接（如果是从那儿来的）。
@@ -286,9 +293,11 @@ async function submitPoll() {
 }
 
 async function submitResend() {
+  if (resending.value || polling.value) return
   resending.value = true
   try {
     const r = await store.resendMfa()
+    if (r?.reason === 'stale') return
     if (r.ok) ElMessage.success('验证邮件已重新发送')
     else if (r.reason === 'too_soon') ElMessage.warning(`请 ${r.wait} 秒后再试`)
   } catch (e) {
@@ -305,6 +314,7 @@ function backToLogin() {
 }
 
 async function submitRegister() {
+  if (busy.value) return
   // 前端先拦一道：当场提示比等一次往返舒服
   const phone = reg.username.trim()
   if (!PHONE_RE.test(phone))
