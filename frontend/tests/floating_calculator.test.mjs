@@ -96,6 +96,12 @@ test('computeDecimal 与计算器状态机：高精度十进制四则运算', ()
   assert.equal(computed.display, '150')
 })
 
+test('computeDecimal 在高精度左操作数下仍按完整商四舍五入', () => {
+  assert.equal(computeDecimal('0.000000500', '/', '1').value, '0.000001')
+  assert.equal(computeDecimal('0.000001500', '/', '1').value, '0.000002')
+  assert.equal(computeDecimal('-0.000000500', '/', '1').value, '-0.000001')
+})
+
 test('formatCalcDisplay：千分位与小数输入态保留', () => {
   assert.equal(formatCalcDisplay(''), '')
   assert.equal(formatCalcDisplay('0'), '0')

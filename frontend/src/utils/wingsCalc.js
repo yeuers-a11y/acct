@@ -90,12 +90,12 @@ export function computeDecimal(leftStr, op, rightStr) {
     const absB = b.coeff < 0n ? -b.coeff : b.coeff
     // 目标保留 DIV_SCALE 位小数：先缩放，再半入五舍
     const shift = DIV_SCALE + b.scale - a.scale
-    const scaledNum = shift >= 0
-      ? absA * (10n ** BigInt(shift))
-      : absA / (10n ** BigInt(-shift))
-    let q = scaledNum / absB
-    const r = scaledNum % absB
-    if (r * 2n >= absB) q += 1n
+    const factor = 10n ** BigInt(Math.abs(shift))
+    const numerator = shift >= 0 ? absA * factor : absA
+    const denominator = shift >= 0 ? absB : absB * factor
+    let q = numerator / denominator
+    const r = numerator % denominator
+    if (r * 2n >= denominator) q += 1n
     const signedQ = neg && q !== 0n ? -q : q
     return { ok: true, value: formatDecimal(signedQ, DIV_SCALE) }
   }
