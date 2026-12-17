@@ -192,7 +192,7 @@ import { voucherPeriodCheck } from '@/api/voucher'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
 import { failureText } from '@/utils/errorText'
-import { fmt } from '@/utils/format'
+import { reportNumber } from '@/utils/format'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SubjectChangeDialog from '@/components/SubjectChangeDialog.vue'
 import { Calendar, CircleCheck, Lock, Switch, Unlock, Warning } from '@element-plus/icons-vue'
@@ -981,7 +981,7 @@ async function doYearEnd() {
       // 利润没结转完时后端会**先补做结转损益、再重新生成结转本年利润** ——
       // 多出来的那张凭证必须说出来，否则用户只看到「账上凭空多了两张凭证」。
       const fixed = (r.uncarried_profit || []).length
-        ? `；利润没结转完（${r.uncarried_profit.map(x => `${x.code} ${x.name} ${fmt(x.amount)}`).join('、')}），已补做结转损益并重新生成结转本年利润凭证`
+        ? `；利润没结转完（${r.uncarried_profit.map(x => `${x.code} ${x.name} ${reportNumber(x.amount)}`).join('、')}），已补做结转损益并重新生成结转本年利润凭证`
         : ''
       // 删旧「结转本年利润」之后会按当前顺序压紧号段 —— 别人的号会挪，
       // 要说出来，别让人以为年度结转把号顶下去了。
