@@ -1273,6 +1273,7 @@ async function loadAll() {
 }
 let batchPollTimer = null
 let pollingBatchId = null
+let uploadSeq = 0
 
 function stopBatchPolling() {
   clearTimeout(batchPollTimer)
@@ -1286,29 +1287,36 @@ function stopBatchPolling() {
  * getBatch 必须跳过前端 GET 缓存；否则第一趟「解析中」会一直被当成最新状态。
  */
 async function pollBatch(id) {
-  if (pollingBatchId !== id) return
+  if (pollingBatchId !== id) return false
+  const bookId = store.bookId
+  if (!bookId) { stopBatchPolling(); return false }
   let latest
   try {
-    latest = await invoiceApi.getBatch(store.bookId, id)
+    latest = await invoiceApi.getBatch(bookId, id)
   } catch (err) {
+    if (store.bookId !== bookId) { stopBatchPolling(); return false }
     if (pollingBatchId === id) batchPollTimer = setTimeout(() => pollBatch(id), 2000)
-    return
+    return false
   }
-  if (pollingBatchId !== id || batch.value?.id !== id) return
+  // 在途切了账套：这趟查的是原账套的批次，不能再写进当前页、也不能续拨，
+  // 否则下一跳会拿新账套的 id 去查旧批次的号。
+  if (store.bookId !== bookId) { stopBatchPolling(); return false }
+  if (pollingBatchId !== id || batch.value?.id !== id) return false
   batch.value = latest
   if (latest.status === 'PARSING') {
     batchPollTimer = setTimeout(() => pollBatch(id), 1500)
-    return
+    return true
   }
   stopBatchPolling()
   await loadAll()
   if (latest.status === 'FAILED') {
     ElMessage.error(latest.message || '发票解析失败，请重新上传')
-    return
+    return true
   }
   ElMessage.success(`解析完成：${latest.total} 张发票`)
   if (latest.ignored_count) ElMessage.warning(`其中 ${latest.ignored_count} 张被忽略`)
   if (latest.error_count) ElMessage.warning(`${latest.error_count} 张需要核对后才能确认`)
+  return true
 }
 
 function startBatchPolling(id) {
@@ -1318,19 +1326,32 @@ function startBatchPolling(id) {
 }
 
 async function upload() {
-  if (!files.value.length) return
+  if (uploading.value || !files.value.length || !store.canWrite) return false
+  const bookId = store.bookId
+  if (!bookId) return false
+  const uploadFiles = files.value.slice()
+  const seq = ++uploadSeq
   uploading.value = true
   let uploaded
   try {
-    uploaded = await invoiceApi.uploadBatch(store.bookId, files.value)
-  } finally { uploading.value = false }
+    uploaded = await invoiceApi.uploadBatch(bookId, uploadFiles)
+  } finally { if (seq === uploadSeq) uploading.value = false }
+  // 等待期间切了账套：这次上传属于原账套，不把批次写进新账套的页面。
+  if (seq !== uploadSeq || store.bookId !== bookId) {
+    if (store.bookId !== bookId) ElMessage.success('原账套已上传，正在后台解析')
+    return false
+  }
   batch.value = uploaded
-  clearFiles()
+  // 上传期间可能又拖进来新文件：只清掉已经上传的那些，别把新选的也一并清掉。
+  const leftover = files.value.filter((item) => !uploadFiles.includes(item))
+  files.value = leftover
+  if (!leftover.length) skipped.value = []
   // 上传一成功就报成功 —— 解析在后台跑，别让用户盯着按钮以为还得等
   // （用户 2026-11-03 批注）。列表刷新放最后，不占着按钮。
   ElMessage.success('上传成功，正在后台解析')
   startBatchPolling(batch.value.id)
   await loadAll()
+  return true
 }
 /**
  * 打开批次页就**自动重新计算一次**（用户 2026-10-29 要求）。
