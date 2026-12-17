@@ -324,6 +324,7 @@ const stopQueryTracking = queryCache.subscribeAll((event) => {
 // 插件 manifest 按用户下发的副作用，内化之后由宿主自己问一句。
 // 问不到就当没有（拿不到授权就不摆菜单），页面本身另有后端那道 404。
 const grants = ref({ sharedcard: false, periodic: false })
+let grantsLoadSeq = 0
 
 /** 切回前台：授权与只读页一起对齐（编辑页不在只读白名单里，输入不受影响）。 */
 function onWindowFocus() {
@@ -335,8 +336,17 @@ function onWindowFocus() {
  *  只问一次的话，管理员给自己/正在用这台机器的人改完授权，侧栏要整页刷新
  *  才跟上，看着像没保存。 */
 function loadGrants() {
-  void sharedcardAccess().then((r) => { grants.value = { ...grants.value, sharedcard: !!r?.granted } }).catch(() => {})
-  void periodicAccess().then((r) => { grants.value = { ...grants.value, periodic: !!r?.granted } }).catch(() => {})
+  const seq = ++grantsLoadSeq
+  const applyGrant = (key, granted) => {
+    if (seq !== grantsLoadSeq) return
+    grants.value = { ...grants.value, [key]: !!granted }
+  }
+  void sharedcardAccess()
+    .then((r) => applyGrant('sharedcard', r?.granted))
+    .catch(() => {})
+  void periodicAccess()
+    .then((r) => applyGrant('periodic', r?.granted))
+    .catch(() => {})
 }
 
 const nav = computed(() => visibleNav(store.isAdmin, grants.value))
@@ -683,6 +693,8 @@ function onVisibilityChange() {
 }
 
 onUnmounted(() => {
+  grantsLoadSeq += 1
+  window.removeEventListener(GRANTS_CHANGED_EVENT, loadGrants)
   window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(routeLoadTimer)
