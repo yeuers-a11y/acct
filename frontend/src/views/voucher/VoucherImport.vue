@@ -39,7 +39,7 @@
         </el-upload>
 
         <div class="row">
-          <el-button type="primary" :disabled="!file" :loading="uploading" @click="upload">
+          <el-button type="primary" :disabled="!file || uploading" :loading="uploading" @click="upload">
             <el-icon><Upload /></el-icon>&nbsp;上传并解析
           </el-button>
           <el-button @click="downloadTemplate">
@@ -121,11 +121,13 @@
         </el-table>
 
         <div class="row mt">
-          <el-button type="success" :disabled="result.ok_count === 0" :loading="committing" @click="commit">
+          <el-button type="success" :disabled="result.ok_count === 0 || discarding || committing"
+                     :loading="committing" @click="commit">
             确认导入 {{ result.ok_count }} 张
           </el-button>
-          <el-button @click="step = 0">重新选择文件</el-button>
-          <el-button text @click="discard">丢弃该批次</el-button>
+          <el-button :disabled="committing || discarding" @click="step = 0">重新选择文件</el-button>
+          <el-button text :disabled="committing || discarding" :loading="discarding"
+                      @click="discard">丢弃该批次</el-button>
         </div>
       </div>
 
@@ -176,6 +178,7 @@ import { Upload, UploadFilled, Download } from '@element-plus/icons-vue'
 import * as voucherApi from '@/api/voucher'
 import { downloadFile } from '@/api/print'
 import { useSessionStore } from '@/stores/session'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { formatDateTime } from '@/utils/datetime'
 
 const store = useSessionStore()
@@ -194,7 +197,12 @@ const renumText = computed(() => {
 })
 const uploading = ref(false)
 const committing = ref(false)
+const discarding = ref(false)
 const history = ref([])
+const {
+  run: runHistoryLoad,
+  isStale: isHistoryStale,
+} = useLatestLoad('voucher-import/history')
 
 const statusText = (s) => ({ PENDING: '待确认', COMMITTED: '已入库', DISCARDED: '已丢弃' }[s] || s)
 const statusType = (s) => ({ PENDING: 'warning', COMMITTED: 'success', DISCARDED: 'info' }[s] || '')
@@ -208,10 +216,17 @@ function downloadTemplate() {
 }
 
 async function upload() {
+  if (uploading.value || !file.value) return
+  const bookId = store.bookId
+  const chosenFile = file.value
   uploading.value = true
   try {
-    result.value = await voucherApi.uploadImport(store.bookId, file.value)
+    const parsed = await voucherApi.uploadImport(bookId, chosenFile)
+    if (store.bookId !== bookId) return
+    result.value = parsed
     step.value = 1
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '上传解析失败')
   } finally {
     uploading.value = false
   }
@@ -236,26 +251,46 @@ const droppedLines = computed(() => {
 })
 
 async function commit() {
-  const bad = result.value.error_count || 0
+  const snapshot = result.value
+  const batchId = snapshot?.batch_id
+  if (!batchId || committing.value || discarding.value) return
+  const bookId = store.bookId
+  const bad = snapshot.error_count || 0
   const dropped = droppedLines.value.length
-  if (bad || dropped) {
-    const detail = [
-      bad ? `${bad} 张凭证校验不通过，不会导入` : '',
-      dropped ? `${dropped} 行数据被丢弃，不会出现在账上` : '',
-    ].filter(Boolean).join('；')
-    try {
-      await ElMessageBox.confirm(
-        `${detail}。仍然只导入通过的 ${result.value.ok_count} 张吗？`,
-        '确认部分导入',
-        { type: 'warning', confirmButtonText: `只导入 ${result.value.ok_count} 张`, cancelButtonText: '返回检查' }
-      )
-    } catch {
-      return   // 用户点了「返回检查」
-    }
-  }
+  const okCount = snapshot.ok_count || 0
   committing.value = true
   try {
-    const res = await voucherApi.commitImport(store.bookId, result.value.batch_id)
+    if (bad || dropped) {
+      const detail = [
+        bad ? `${bad} 张凭证校验不通过，不会导入` : '',
+        dropped ? `${dropped} 行数据被丢弃，不会出现在账上` : '',
+      ].filter(Boolean).join('；')
+      try {
+        await ElMessageBox.confirm(
+          `${detail}。仍然只导入通过的 ${okCount} 张吗？`,
+          '确认部分导入',
+          { type: 'warning', confirmButtonText: `只导入 ${okCount} 张`, cancelButtonText: '返回检查' }
+        )
+      } catch {
+        return   // 用户点了「返回检查」
+      }
+      if (store.bookId !== bookId) {
+        ElMessage.warning('账套已切换，未导入原批次')
+        return
+      }
+    }
+    let res
+    try {
+      res = await voucherApi.commitImport(bookId, batchId)
+    } catch (e) {
+      ElMessage.error(e?.response?.data?.detail || '确认导入失败')
+      return
+    }
+    const stillHere = store.bookId === bookId && result.value?.batch_id === batchId
+    if (!stillHere) {
+      ElMessage.success(`已导入原账套的 ${res.created} 张凭证`)
+      return
+    }
     done.value = res.created
     renumbered.value = res.renumbered || []
     step.value = 2
@@ -266,9 +301,23 @@ async function commit() {
 }
 
 async function discard() {
-  await voucherApi.discardImport(store.bookId, result.value.batch_id)
-  ElMessage.success('已丢弃')
-  reset()
+  const batchId = result.value?.batch_id
+  if (!batchId || discarding.value || committing.value) return
+  const bookId = store.bookId
+  discarding.value = true
+  try {
+    await voucherApi.discardImport(bookId, batchId)
+    if (store.bookId !== bookId || result.value?.batch_id !== batchId) {
+      ElMessage.success('已丢弃原账套的导入批次')
+      return
+    }
+    ElMessage.success('已丢弃')
+    reset()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '丢弃失败')
+  } finally {
+    discarding.value = false
+  }
 }
 
 function reset() {
@@ -276,11 +325,20 @@ function reset() {
   file.value = null
   result.value = { vouchers: [], total: 0, ok_count: 0, error_count: 0 }
   renumbered.value = []
-  loadHistory()
+  void loadHistory()
 }
 
 async function loadHistory() {
-  history.value = await voucherApi.listImports(store.bookId)
+  const bookId = store.bookId
+  if (!bookId) return
+  try {
+    const list = await runHistoryLoad(() => voucherApi.listImports(bookId))
+    if (isHistoryStale(list) || store.bookId !== bookId) return
+    history.value = list
+  } catch (e) {
+    if (store.bookId !== bookId) return
+    ElMessage.error(e?.response?.data?.detail || '导入历史加载失败')
+  }
 }
 
 onMounted(loadHistory)
