@@ -248,7 +248,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { extractApiError, fetchVoucherDetail } from '../api'
 import { bookTone, canWriteReconciliationGroup, cash, money } from '../model'
 
@@ -274,11 +274,13 @@ const loadError = ref('')
 const voucher = ref(null)
 const editingNoteGroupId = ref(null)
 const editingNoteDraft = ref('')
+let alive = true
 let reqSeq = 0
 
 const tone = computed(() => bookTone(props.bookId, props.books))
 
 async function loadDetail() {
+  if (!alive) return
   const seq = ++reqSeq
   voucher.value = null
   loadError.value = ''
@@ -286,13 +288,13 @@ async function loadDetail() {
   loading.value = true
   try {
     const data = await fetchVoucherDetail(Number(props.bookId), Number(props.voucherId))
-    if (seq !== reqSeq) return
+    if (!alive || seq !== reqSeq) return
     voucher.value = data
   } catch (err) {
-    if (seq !== reqSeq) return
+    if (!alive || seq !== reqSeq) return
     loadError.value = `完整凭证读取失败（${extractApiError(err)}），当前显示共享卡分录快照。`
   } finally {
-    if (seq === reqSeq) loading.value = false
+    if (alive && seq === reqSeq) loading.value = false
   }
 }
 
@@ -305,6 +307,11 @@ watch(
   },
   { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  alive = false
+  reqSeq += 1
+})
 
 function canEditGroupNote(group) {
   return !props.readonly && group?.active !== false && canWriteReconciliationGroup(group, props.canWriteBooks)
