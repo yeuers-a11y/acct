@@ -9,15 +9,17 @@ import fs from 'node:fs'
 
 const PAGE = fs.readFileSync(
   new URL('../src/views/book/BookManager.vue', import.meta.url), 'utf8')
+const ORDER_UTIL = fs.readFileSync(
+  new URL('../src/utils/bookOrder.js', import.meta.url), 'utf8')
 
-function grabFn(name) {
-  const match = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(PAGE)
+function grabFn(name, source = PAGE) {
+  const match = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(source)
   assert.ok(match, `源码里找不到 function ${name}(`)
-  const open = PAGE.indexOf('{', PAGE.indexOf('(', match.index))
+  const open = source.indexOf('{', source.indexOf('(', match.index))
   let depth = 0
   let quote = null
-  for (let index = open; index < PAGE.length; index++) {
-    const char = PAGE[index]
+  for (let index = open; index < source.length; index++) {
+    const char = source[index]
     if (quote) {
       if (char === '\\') { index++; continue }
       if (char === quote) quote = null
@@ -28,7 +30,7 @@ function grabFn(name) {
       continue
     }
     if (char === '{') depth++
-    if (char === '}' && --depth === 0) return PAGE.slice(match.index, index + 1)
+    if (char === '}' && --depth === 0) return source.slice(match.index, index + 1)
   }
   throw new Error(`${name} 的函数体没配平`)
 }
@@ -44,6 +46,10 @@ function deferred() {
 }
 
 function makeHarness(handlers = {}) {
+  const restoreOrder = new Function(`
+    ${grabFn('restoreOrder', ORDER_UTIL)}
+    return restoreOrder
+  `)()
   const calls = { saves: [], errors: [] }
   const store = { books: [{ id: 1 }, { id: 2 }, { id: 3 }] }
   const api = {
@@ -57,7 +63,8 @@ function makeHarness(handlers = {}) {
     let rollback = null
     let landed = false
     const { ref, store, api, ElMessage,
-      groupScope, mergeScope, moveBy, moveDelta, dropInto, orderIds, sameOrder } = deps
+      groupScope, mergeScope, moveBy, moveDelta, dropInto,
+      orderIds, restoreOrder, sameOrder } = deps
     const dragId = ref(0)
     const orderSaving = ref(false)
     ${grabFn('onDragStart')}
@@ -86,6 +93,7 @@ function makeHarness(handlers = {}) {
     moveDelta: (event) => event.altKey && event.key === 'ArrowUp' ? -1 : 0,
     dropInto: () => null,
     orderIds: (books) => books.map((book) => book.id),
+    restoreOrder,
     sameOrder: (left, right) => String(left.map((book) => book.id))
       === String(right.map((book) => book.id)),
   })
@@ -172,7 +180,7 @@ await test('排序失败前列表已被别的布局变化改写，不拿旧快�
   assert.match(page.calls.errors[0], /列表已变化/)
 })
 
-await test('排序失败前只是换了分组、顺序没变，也不能回退分组', async () => {
+await test('排序失败前只是换了分组，恢复顺序时保留新分组', async () => {
   const save = deferred()
   const page = makeHarness({ saveBookOrder: () => save.promise })
   page.onDragStart({ id: 2 }, dragEvent())
@@ -185,8 +193,8 @@ await test('排序失败前只是换了分组、顺序没变，也不能回退�
   save.reject(new Error('失败'))
   await dropping
 
-  assert.deepEqual(page.store.books.map((book) => book.id), [2, 1, 3])
-  assert.equal(page.store.books[0].group_id, 8)
+  assert.deepEqual(page.store.books.map((book) => book.id), [1, 2, 3])
+  assert.equal(page.store.books.find((book) => book.id === 2).group_id, 8)
 })
 
 await test('离开页面后排序失败只恢复仍匹配的共享顺序，不向新页面弹错', async () => {

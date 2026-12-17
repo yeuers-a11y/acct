@@ -81,6 +81,34 @@ export const sameOrder = (a, b) => {
 }
 
 /**
+ * 排序落库失败时，只把「账套的先后」恢复到失败前。
+ *
+ * 当前对象不能整份换成拖动前的快照：等待期间用户可能换了分组，
+ * 后端也可能刚返回了新的账套字段。这里按失败前的 id 顺序重排**当前**
+ * 对象，保留它们的最新属性；当前列表里新增的账套接在末尾。
+ */
+export function restoreOrder(current, previous) {
+  const rows = current || []
+  const byId = new Map(rows.map((row) => [String(row.id), row]))
+  const used = new Set()
+  const restored = []
+  for (const item of previous || []) {
+    const key = String(item.id)
+    const live = byId.get(key)
+    if (!live || used.has(key)) continue
+    restored.push(live)
+    used.add(key)
+  }
+  for (const item of rows) {
+    const key = String(item.id)
+    if (used.has(key)) continue
+    restored.push(item)
+    used.add(key)
+  }
+  return restored
+}
+
+/**
  * 键盘移动：把当前这本往前/往后挪一格。
  *
  *  为什么要有：原生 HTML5 拖拽**只对鼠标有效**，键盘和读屏用户拿不到。

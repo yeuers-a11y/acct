@@ -255,7 +255,9 @@ import { useLatestLoad } from '@/composables/useLatestLoad'
 import BookInitDialog from '@/components/BookInitDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import { hasInit, initStep, STEP_DONE } from '@/utils/bookInit'
-import { dropInto, moveBy, moveDelta, moveTo, orderIds, sameOrder } from '@/utils/bookOrder'
+import {
+  dropInto, moveBy, moveDelta, moveTo, orderIds, restoreOrder, sameOrder,
+} from '@/utils/bookOrder'
 import {
   groupScope, groupSections, mergeScope, UNGROUPED,
   INTERNAL_GROUP_ID, INTERNAL_GROUP_NAME,
@@ -365,10 +367,10 @@ async function onDrop() {
   } catch (e) {
     // 前端已经换了序，不退回去的话用户眼前是一套**存不住**的顺序，
     // 刷新一下就弹回原样 —— 那比一开始就不动更让人不信这个功能
-    // 只退掉「仍是这一趟写出的顺序」。等待期间分组或其他来源如果已经
-    // 改了布局，拿旧快照覆盖会把后来发生的变化也一起抹掉。
-    const stillMine = store.books === optimistic && sameOrder(store.books, next)
-    if (stillMine) store.books = prev
+    // 只退「账套先后」，当前对象上的分组等新状态原样保留；等待期间若
+    // 顺序已被另一趟改写，则不能拿旧快照覆盖。
+    const stillMine = sameOrder(store.books, next)
+    if (stillMine) store.books = restoreOrder(store.books, prev)
     if (viewAlive) {
       ElMessage.error(e?.response?.data?.detail
         || (stillMine ? '排序没存住，已还原' : '排序没存住，列表已变化，请刷新确认'))
@@ -405,8 +407,8 @@ async function onTileKeydown(row, event) {
   try {
     await api.saveBookOrder(orderIds(next), row.id)
   } catch (e) {
-    const stillMine = store.books === next && sameOrder(store.books, next)
-    if (stillMine) store.books = prev
+    const stillMine = sameOrder(store.books, next)
+    if (stillMine) store.books = restoreOrder(store.books, prev)
     if (viewAlive) {
       ElMessage.error(e?.response?.data?.detail
         || (stillMine ? '排序没存住，已还原' : '排序没存住，列表已变化，请刷新确认'))

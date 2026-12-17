@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const {
-  dropInto, moveBy, moveDelta, moveTo, orderIds, sameOrder
+  dropInto, moveBy, moveDelta, moveTo, orderIds, restoreOrder, sameOrder
 } = await createServer({
   root: ROOT, logLevel: 'error', server: { middlewareMode: true }
 }).then(s => s.ssrLoadModule('/src/utils/bookOrder.js'))
@@ -114,6 +114,25 @@ t('只要差一位就是不同', () => {
 t('空表不炸', () => {
   assert.deepEqual(orderIds(null), [])
   assert.equal(sameOrder([], []), true)
+})
+
+console.log('')
+console.log('== 失败恢复 ==')
+
+t('只还原先后，保留当前对象上的新字段', () => {
+  const current = [
+    { id: 2, group_id: 8 }, { id: 1, group_id: null }, { id: 3, group_id: 4 },
+  ]
+  const restored = restoreOrder(current, books(1, 2, 3))
+  assert.deepEqual(orderIds(restored), [1, 2, 3])
+  assert.equal(restored.find((row) => row.id === 2).group_id, 8)
+  assert.equal(restored.find((row) => row.id === 3).group_id, 4)
+})
+
+t('恢复时新增账套留在末尾，已消失的旧账套直接跳过', () => {
+  const current = [{ id: 3 }, { id: 4 }, { id: 1 }]
+  const restored = restoreOrder(current, books(1, 2, 3))
+  assert.deepEqual(orderIds(restored), [1, 3, 4])
 })
 
 console.log('')
