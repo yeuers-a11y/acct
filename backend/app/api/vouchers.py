@@ -17,7 +17,7 @@ import io
 import logging
 from datetime import date
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import (APIRouter, Depends, File, HTTPException, Query, Request,
                      Response, UploadFile)
@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.accounting import importer as svc_import
 from app.accounting import organize as svc_organize
 from app.accounting import vouchers as svc
-from app.accounting.util import constraint_name, find_period, money
+from app.accounting.util import MONEY_LIMIT, constraint_name, find_period, money
 from app.api.schemas import BatchIds, DbId, VoucherIn
 from app.core.business_time import business_today
 from app.core import idempotency as idem
@@ -43,6 +43,11 @@ from app.core.version_cache import book_version_stamp, cached_response
 from app.ledger.catalog import SubjectLabel, get_book_subject_labels
 from app.models import (Book, Entry, ImportBatch, Period, Subject, SysUser,
                      UserBook, Voucher)
+
+AmountFilter = Annotated[
+    Decimal,
+    Field(allow_inf_nan=False, ge=-MONEY_LIMIT, le=MONEY_LIMIT),
+]
 
 log = logging.getLogger("app.api.vouchers")
 
@@ -200,8 +205,8 @@ def query(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
           from_period_id: Optional[DbId] = None, to_period_id: Optional[DbId] = None,
           date_from: Optional[date] = None, date_to: Optional[date] = None,
           status: Optional[str] = None, source: Optional[str] = None,
-          keyword: Optional[str] = None, min_amount: Optional[Decimal] = None,
-          max_amount: Optional[Decimal] = None, subject_id: Optional[DbId] = None,
+          keyword: Optional[str] = None, min_amount: Optional[AmountFilter] = None,
+          max_amount: Optional[AmountFilter] = None, subject_id: Optional[DbId] = None,
           sort: str = Query(svc.DEFAULT_SORT, pattern="^(no_asc|no_desc|date_asc|date_desc)$"),
           page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
     # 总数与本页来自不同 SQL：固定同一快照，并发新增/删除不会让二者错位。
@@ -833,8 +838,8 @@ def _filtered_scope(db: Session, book_id: int, *, keyword: Optional[str] = None,
 @router.get("/{voucher_id}/neighbour")
 def neighbour(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
               _link: UserBook = Depends(get_book_link), user: SysUser = Depends(get_current_user),
-              keyword: Optional[str] = None, min_amount: Optional[Decimal] = None,
-              max_amount: Optional[Decimal] = None):
+              keyword: Optional[str] = None, min_amount: Optional[AmountFilter] = None,
+              max_amount: Optional[AmountFilter] = None):
     """前一张 / 后一张 —— 按**凭证号顺序**在列表那个结果集里前后挪。
 
     顺序键是 ``(期间先后, 号段数字, id)``，跟列表「凭证号顺序」那一档

@@ -1548,6 +1548,26 @@ def test_删除路径的越界凭证编号被拒_不是500(client, auth, book):
     assert ok.status_code == 404, f"最大合法编号应走不存在判断：{ok.status_code} {ok.text}"
 
 
+@pytest.mark.parametrize("field", ["min_amount", "max_amount"])
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", "1e30"])
+def test_凭证查询的非法金额条件返回422(client, auth, book, field, bad):
+    r = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={field: bad},
+    )
+    assert r.status_code == 422, f"{field}={bad} 返回 {r.status_code}：{r.text}"
+
+
+def test_前后凭证的非法金额条件返回422(client, auth, book):
+    r = client.get(
+        f"/api/books/{book.id}/vouchers/1/neighbour",
+        headers=auth,
+        params={"min_amount": "1e30"},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_金额量级越界时凭证没有落库(client, db, auth, book, subjects):
     """拒绝要干净：不能留下一张「半张凭证」。"""
     before = db.scalar(select(func.count()).select_from(Voucher))
