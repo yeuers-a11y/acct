@@ -218,6 +218,7 @@ watch(() => props.modelValue, (v) => { if (v == null) tab.value = 'all' })
 // 拼音字典是按需加载的：它到位之前按「搜不到首字母」过滤，到位后要把
 // 同一串输入重新过滤一次，否则先打后加载的用户就永远搜不到了
 const dictReady = ref(false)
+let alive = true
 
 /** parent_id → 子科目。建一次树，面板每次按它走 */
 const tree = computed(() => {
@@ -619,7 +620,9 @@ function onInput(e) {
   // 字典到位后把 dictReady 置起来 → tree 这个 computed 重算 →
   // 同一串输入重新过滤一次，否则「先打后加载」的用户就永远搜不到了。
   if (!dictReady.value && needsPinyin(keyword.value)) {
-    ensurePinyin().then(() => { dictReady.value = true })
+    ensurePinyin().then((loaded) => {
+      if (alive && loaded) dictReady.value = true
+    })
   }
   // 整格删空 = 这一行不要科目了。清空内容是允许的，光靠失焦回填的话，
   // 选错了科目就再也清不掉了 —— 只能换一个，不能没有。
@@ -801,6 +804,7 @@ onMounted(() => {
   autosize()
 })
 onBeforeUnmount(() => {
+  alive = false
   onResize.cancel()          // 还挂着的那一帧别再对着已卸载的 DOM 跑
   document.removeEventListener('mousedown', onDocClick)
   window.removeEventListener('resize', onResize)
