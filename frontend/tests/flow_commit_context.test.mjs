@@ -75,6 +75,7 @@ function harness(over = {}) {
     store: { bookId: 1 },
     activeStatementId: { value: 10 },
     committing: { value: false },
+    statementBusy: { value: false },
     plan: { value: { candidate_count: 2 } },
     api: {
       commitVouchers: async (bookId, statementId) => {
@@ -93,7 +94,7 @@ function harness(over = {}) {
   }
   const doCommit = new Function('deps', `
     const {
-      store, activeStatementId, committing, plan, api,
+      store, activeStatementId, committing, statementBusy, plan, api,
       loadRows, loadAll, ElMessage,
     } = deps
     ${COMMIT_SRC}
@@ -190,4 +191,22 @@ test('生成请求本身失败时保留当前计划并允许重试', async () =>
   assert.equal(page.calls.rows, 0)
   assert.equal(page.calls.all, 0)
   assert.equal(page.committing.value, false)
+})
+
+test('人工改行或保存对方科目仍在途时不开始生成', async () => {
+  const page = harness()
+  page.statementBusy.value = true
+
+  await page.doCommit()
+
+  assert.equal(page.calls.commit.length, 0)
+  assert.equal(page.committing.value, false)
+  assert.equal(page.plan.value.candidate_count, 2)
+})
+
+test('生成入口在整份对账单写入期间禁用', () => {
+  assert.match(
+    VIEW,
+    /:disabled="!store\.canWrite \|\| !canCommit\(plan\) \|\| statementBusy"[\s\S]*?@click="doCommit"/,
+  )
 })

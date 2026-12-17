@@ -258,7 +258,7 @@
               <template #default="{ row }">
                 <el-button link type="primary" @click="openRows(row)">查看流水</el-button>
                 <el-button link type="primary"
-                           :disabled="!store.canWrite || reparsing || deletingStatementId"
+                           :disabled="!store.canWrite || statementBusy"
                            @click="doReparse(row)">
                   重新解析
                 </el-button>
@@ -271,7 +271,7 @@
                   下载原件
                 </el-button>
                 <el-button link type="danger"
-                           :disabled="!store.canWrite || reparsing || deletingStatementId"
+                           :disabled="!store.canWrite || statementBusy"
                            @click="doDelete(row)">
                   删除
                 </el-button>
@@ -343,7 +343,7 @@
               <div class="diag-actions">
                 <el-button
                   type="primary"
-                  :disabled="!store.canWrite || !manualMappingCount"
+                  :disabled="!store.canWrite || !manualMappingCount || statementBusy"
                   :loading="reparsing"
                   @click="applyManualMapping"
                 >
@@ -614,7 +614,7 @@
             </el-button>
             <el-button
               type="primary"
-              :disabled="!store.canWrite || !canCommit(plan)"
+              :disabled="!store.canWrite || !canCommit(plan) || statementBusy"
               :loading="committing"
               @click="doCommit"
             >
@@ -713,7 +713,7 @@
                         placeholder="指定方向"
                         class="flow-direction"
                         :loading="directionBusy.has(row.id)"
-                        :disabled="!store.canWrite || directionBusy.has(row.id)"
+                        :disabled="!store.canWrite || statementStructureBusy || directionBusy.has(row.id)"
                         @change="(v) => doSetDirection(row, v)"
                       >
                         <el-option label="收入" value="IN" />
@@ -746,7 +746,7 @@
                         link
                         type="primary"
                         size="small"
-                        :disabled="!canEditPlanSubject(row)"
+                        :disabled="!canEditPlanSubject(row) || statementStructureBusy"
                         @click="openPlan(row)"
                       >
                         {{ row.plan_subjects?.length ? '调整' : '指定' }}
@@ -762,6 +762,7 @@
                         link
                         type="warning"
                         size="small"
+                        :disabled="!store.canWrite || statementStructureBusy"
                         @click="openReclassify(row)"
                       >
                         可改科目
@@ -781,7 +782,7 @@
                           link
                           type="primary"
                           size="small"
-                          :disabled="!store.canWrite || rowDecisionBusy.has(row.id)"
+                          :disabled="!store.canWrite || statementStructureBusy || rowDecisionBusy.has(row.id)"
                           @click="doConfirmReview(row)"
                         >
                           是同一笔，标为已入账
@@ -790,7 +791,7 @@
                           link
                           type="warning"
                           size="small"
-                          :disabled="!store.canWrite || rowDecisionBusy.has(row.id)"
+                          :disabled="!store.canWrite || statementStructureBusy || rowDecisionBusy.has(row.id)"
                           @click="doDismissReview(row)"
                         >
                           不是同一笔
@@ -802,7 +803,7 @@
                       <el-button
                         link
                         type="danger"
-                        :disabled="!store.canWrite || !canToggleIgnore(row) || rowDecisionBusy.has(row.id)"
+                        :disabled="!store.canWrite || statementStructureBusy || !canToggleIgnore(row) || rowDecisionBusy.has(row.id)"
                         @click="doIgnore(row)"
                       >
                         {{ row.status === 'IGNORED' ? '恢复' : '忽略' }}
@@ -1356,6 +1357,16 @@ const savingPlan = ref(false)
 const reclassifying = ref(false)
 /** 正在人工判断的行，忽略与两种复核结论共用，避免同一行互相覆盖。 */
 const rowDecisionBusy = ref(new Set())
+const statementStructureBusy = computed(() => (
+  committing.value || reparsing.value || deletingStatementId.value !== null
+))
+const statementBusy = computed(() => (
+  statementStructureBusy.value
+  || directionBusy.value.size > 0
+  || rowDecisionBusy.value.size > 0
+  || savingPlan.value
+  || reclassifying.value
+))
 const pickedFile = ref(null)
 const diagPanels = ref([])
 const manualMapping = reactive({})
@@ -2154,7 +2165,7 @@ function sameBankContext(context) {
 }
 
 async function doReparse(statement) {
-  if (reparsing.value || deletingStatementId.value) return
+  if (statementBusy.value) return
   const bookId = store.bookId
   const selectedStatementId = activeStatementId.value
   reparsing.value = true
@@ -2211,7 +2222,7 @@ async function doDownload(statement) {
 }
 
 async function doDelete(statement) {
-  if (deletingStatementId.value || reparsing.value) return
+  if (statementBusy.value) return
   const bookId = store.bookId
   deletingStatementId.value = statement.id
   try {
@@ -2244,7 +2255,7 @@ async function doDelete(statement) {
 }
 
 async function doSetDirection(row, direction) {
-  if (directionBusy.value.has(row.id) || !store.canWrite) return false
+  if (statementStructureBusy.value || directionBusy.value.has(row.id) || !store.canWrite) return false
   const context = currentBankContext()
   directionBusy.value = new Set(directionBusy.value).add(row.id)
   try {
@@ -2271,6 +2282,7 @@ async function doSetDirection(row, direction) {
  * 每一行一个科目 + 一份金额 + **一句自己的凭证摘要**。
  */
 function openPlan(row) {
+  if (statementStructureBusy.value) return
   planDialog.row = row
   // **摘要框默认带上「按规则算出来的那句」** —— 用户先看见「不改会是什么」，
   // 要改再改。（人工写过的优先；后端给的两样都在这里。）
@@ -2337,7 +2349,7 @@ function onPlanSubjectChange(item) {
 
 async function savePlan() {
   const row = planDialog.row
-  if (!row || !planTotalOk.value || savingPlan.value) return
+  if (!row || !planTotalOk.value || savingPlan.value || statementStructureBusy.value) return
   const context = currentBankContext()
   const items = planDialog.items.map((item) => ({ ...item }))
   savingPlan.value = true
@@ -2376,13 +2388,14 @@ async function savePlan() {
 
 /** 打开「改科目」弹窗：账上可能与这一行是同一笔的分录。 */
 function openReclassify(row) {
+  if (statementStructureBusy.value) return
   reclassifyDialog.row = row
   reclassifyDialog.open = true
 }
 
 async function doReclassify(item) {
   const row = reclassifyDialog.row
-  if (!row || reclassifying.value) return
+  if (!row || reclassifying.value || statementStructureBusy.value) return
   const context = currentBankContext()
   const entryId = item?.entry_id
   if (!entryId) return
@@ -2432,7 +2445,7 @@ async function doReclassify(item) {
 }
 
 async function doIgnore(row) {
-  if (!row || rowDecisionBusy.value.has(row.id)) return
+  if (!row || statementStructureBusy.value || rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
   const next = row.status === 'IGNORED' ? 'OPEN' : 'IGNORED'
   rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
@@ -2464,7 +2477,7 @@ async function doConfirmReview(row) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
     return
   }
-  if (rowDecisionBusy.value.has(row.id)) return
+  if (statementStructureBusy.value || rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
   rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
@@ -2499,7 +2512,7 @@ async function doDismissReview(row) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
     return
   }
-  if (rowDecisionBusy.value.has(row.id)) return
+  if (statementStructureBusy.value || rowDecisionBusy.value.has(row.id)) return
   const context = currentBankContext()
   rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
@@ -2541,7 +2554,7 @@ async function doDismissReview(row) {
 async function doCommit() {
   const bookId = store.bookId
   const statementId = activeStatementId.value
-  if (!bookId || !statementId || committing.value) return
+  if (!bookId || !statementId || committing.value || statementBusy.value) return
   committing.value = true
   try {
     let result
@@ -2676,7 +2689,7 @@ function resetManualMapping() {
 }
 
 async function applyManualMapping() {
-  if (!current.value || reparsing.value || deletingStatementId.value) return
+  if (!current.value || statementBusy.value) return
   const bookId = store.bookId
   const statementId = current.value.id
   const selectedStatementId = activeStatementId.value

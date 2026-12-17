@@ -51,16 +51,20 @@ function makeHarness(handlers = {}) {
     },
   }
   const page = new Function('deps', `
-    const { ref, store, activeStatementId, api, ElMessage, loadRows } = deps
+    const {
+      ref, store, activeStatementId, statementStructureBusy,
+      api, ElMessage, loadRows,
+    } = deps
     const directionBusy = ref(new Set())
     ${grabFn('currentBankContext')}
     ${grabFn('sameBankContext')}
     ${grabFn('doSetDirection')}
-    return { doSetDirection, directionBusy }
+    return { doSetDirection, directionBusy, statementStructureBusy }
   `)({
     ref: (value) => ({ value }),
     store,
     activeStatementId,
+    statementStructureBusy: { value: false },
     api,
     ElMessage: { error(message) { calls.errors.push(message) } },
     loadRows: async () => { calls.rowLoads++ },
@@ -142,13 +146,25 @@ await test('指定方向失败后释放该行，并可在原上下文重试', as
   assert.deepEqual(page.calls.writes.map((args) => args[2]), ['IN', 'OUT'])
 })
 
+await test('生成、解析或删除对账单在途时不指定方向', async () => {
+  const page = makeHarness()
+  page.statementStructureBusy.value = true
+
+  assert.equal(await page.doSetDirection({ id: 33 }, 'IN'), false)
+  assert.equal(page.calls.writes.length, 0)
+  assert.equal(page.directionBusy.value.size, 0)
+})
+
 await test('方向下拉在对应行保存期间禁用并显示加载态', () => {
   const at = PAGE.indexOf('@change="(v) => doSetDirection')
   assert.ok(at > 0, '找不到方向下拉')
   const start = PAGE.lastIndexOf('<el-select', at)
   const select = PAGE.slice(start, PAGE.indexOf('</el-select>', at))
   assert.match(select, /:loading="directionBusy\.has\(row\.id\)"/)
-  assert.match(select, /:disabled="!store\.canWrite \|\| directionBusy\.has\(row\.id\)"/)
+  assert.match(
+    select,
+    /:disabled="!store\.canWrite \|\| statementStructureBusy \|\| directionBusy\.has\(row\.id\)"/,
+  )
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  flow_direction_context: ${pass} passed, ${fail} failed`)

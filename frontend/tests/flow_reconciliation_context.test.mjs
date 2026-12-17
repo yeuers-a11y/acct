@@ -78,6 +78,8 @@ function makeActionHarness() {
     store: { bookId: 7 },
     activeStatementId: { value: 101 },
     rowDecisionBusy: { value: new Set() },
+    statementBusy: { value: false },
+    statementStructureBusy: { value: false },
     reclassifying: { value: false },
     reclassifyDialog: { row, open: true },
     reparsing: { value: false },
@@ -114,7 +116,8 @@ function makeActionHarness() {
   }
   const functions = new Function('deps', `
     const {
-      store, activeStatementId, rowDecisionBusy, reclassifying,
+      store, activeStatementId, rowDecisionBusy,
+      statementBusy, statementStructureBusy, reclassifying,
       reclassifyDialog, reparsing, deletingStatementId,
       current, statements, api, ElMessage, ElMessageBox,
       manualMapping, toColumnMapping,
@@ -267,6 +270,24 @@ await test('不同流水可并行判断，先完成的一行不会释放另一�
   assert.equal(harness.rowDecisionBusy.value.size, 0)
 })
 
+await test('生成凭证在途时，人工复核、忽略与改挂都不再发出', async () => {
+  const harness = makeActionHarness()
+  harness.statementStructureBusy.value = true
+
+  await harness.doConfirmReview(harness.row)
+  await harness.doDismissReview(harness.row)
+  await harness.doIgnore(harness.row)
+  await harness.doReclassify({ entry_id: 801 })
+
+  assert.equal(harness.calls.confirmReviews.length, 0)
+  assert.equal(harness.calls.dismissReviews.length, 0)
+  assert.equal(harness.calls.ignores.length, 0)
+  assert.equal(harness.calls.reclassifies.length, 0)
+  assert.equal(harness.calls.modals.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.size, 0)
+  assert.equal(harness.reclassifying.value, false)
+})
+
 await test('忽略失败后释放该行，并可在原上下文重试', async () => {
   const harness = makeActionHarness()
   harness.requests.ignore.reject(new Error('失败'))
@@ -358,6 +379,21 @@ await test('对方科目保存与改挂请求期间冻结弹窗关闭和重复�
 
 console.log('\n== 重新解析与流水加载 ==')
 
+await test('行级写入未完成时，重新解析、删除与手动映射都不开始', async () => {
+  const harness = makeActionHarness()
+  harness.statementBusy.value = true
+
+  await harness.doReparse({ id: 201, filename: '银行.xlsx' })
+  await harness.doDelete({ id: 201, filename: '银行.xlsx' })
+  await harness.applyManualMapping()
+
+  assert.equal(harness.calls.reparses.length, 0)
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.calls.modals.length, 0)
+  assert.equal(harness.reparsing.value, false)
+  assert.equal(harness.deletingStatementId.value, null)
+})
+
 await test('重新解析确认期间切账套，不发请求', async () => {
   const harness = makeActionHarness()
   const running = harness.doReparse({ id: 201, filename: '银行.xlsx' })
@@ -421,6 +457,17 @@ await test('手动列映射晚回时不覆盖已经切到的新账套', async ()
   assert.equal(harness.calls.loadsAll, 0)
   assert.equal(harness.reparsing.value, false)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('整份对账单写锁覆盖生成、解析、删除与全部行级写入', () => {
+  assert.match(
+    SRC,
+    /const statementStructureBusy = computed\(\(\) => \([\s\S]*?committing\.value \|\| reparsing\.value \|\| deletingStatementId\.value !== null/,
+  )
+  assert.match(
+    SRC,
+    /const statementBusy = computed\(\(\) => \([\s\S]*?statementStructureBusy\.value[\s\S]*?directionBusy\.value\.size > 0[\s\S]*?rowDecisionBusy\.value\.size > 0[\s\S]*?savingPlan\.value[\s\S]*?reclassifying\.value/,
+  )
 })
 
 await test('流水加载期间切账套，旧流水不能覆盖新页面', async () => {
