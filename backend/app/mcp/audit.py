@@ -255,10 +255,9 @@ def _flush_batch(batch: list[dict[str, Any]]) -> None:
 
 def _audit_worker_loop() -> None:
     while True:
-        try:
-            first = _audit_queue.get(timeout=_AUDIT_FLUSH_INTERVAL_S)
-        except queue.Empty:
-            continue
+        # 空闲时阻塞等第一条，不轮询（从前每 0.5 秒空醒一次）；攒批的时限
+        # 从拿到第一条开始算。
+        first = _audit_queue.get()
         if first is None:
             _audit_queue.task_done()
             return
@@ -312,6 +311,24 @@ def enqueue_read_audit(payload: dict[str, Any]) -> None:
         write_read_audit_sync(payload)
 
 
+def record_read_audit(payload: dict[str, Any]) -> None:
+    """记一条 MCP 读取审计：开关、走异步队列还是同步直写，只在这里判。
+
+    工具（``tools/base.py``）与资源（``resources.py``）都从这里进。生产默认异步
+    批量落库；单测环境（``PYTEST_CURRENT_TEST``）同步直写，保证审计查询用例即时可见。
+    ``mcp_audit_reads`` 关掉时什么都不做。
+    """
+    if not settings.mcp_audit_reads:
+        return
+    import os
+
+    if (bool(getattr(settings, "mcp_audit_reads_async", True))
+            and not os.environ.get("PYTEST_CURRENT_TEST")):
+        enqueue_read_audit(payload)
+    else:
+        write_read_audit_sync(payload)
+
+
 def flush_read_audit(timeout: float = 5.0) -> None:
     """等待后台队列中的审计全部落库（用于进程退出或单测显式同步）。"""
     deadline = time.monotonic() + max(0.0, float(timeout))
@@ -324,5 +341,6 @@ atexit.register(flush_read_audit)
 
 __all__ = [
     "AUDITABLE_ARGS", "Timer", "WRITE_TOOLS",
-    "enqueue_read_audit", "flush_read_audit", "log_read", "write_read_audit_sync",
+    "enqueue_read_audit", "flush_read_audit", "log_read", "record_read_audit",
+    "write_read_audit_sync",
 ]

@@ -32,6 +32,7 @@
 """
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Annotated, Literal, Optional
 
 from fastapi import HTTPException
@@ -110,6 +111,19 @@ def _ctx(tc) -> Ctx:
     return Ctx(tc.db, user)
 
 
+def _require_access(tc) -> int:
+    """当前主体有没有共享卡授权；有就返回其用户 id。
+
+    **只查授权行，不加载整行用户**：``require_sharedcard_access`` 只读 ``user.id``，
+    而 id 就在已鉴权的主体上（鉴权中间件本次请求刚核过账号仍启用）。只为拿 id
+    去读一整行 ``sys_user``（连密码哈希）是白付一次往返 —— 账套总览、现金科目的
+    明细账、全局检索每次都要走这里。要宿主上下文（``Ctx``）的路径仍走 :func:`_ctx`。
+    """
+    user_id = int(tc.principal.user_id)
+    require_sharedcard_access(tc.db, SimpleNamespace(id=user_id))
+    return user_id
+
+
 @contextmanager
 def _write_ctx(tc):
     """共享卡写操作用的独立数据库会话（先归还只读连接，避免小连接池嵌套耗尽）。"""
@@ -142,7 +156,7 @@ def _write_ctx(tc):
         db.close()
 
 
-def cards_of(tc) -> list[dict]:
+def cards_of(tc, *, statements: bool = True) -> list[dict]:
     """共享卡的卡列表（连成员）。
 
     **不可用就报错，不回空列表** —— 空的列表会被 agent 读成「没有共享卡」。
@@ -151,7 +165,7 @@ def cards_of(tc) -> list[dict]:
     最大的一组数据，而 MCP 只用卡、成员与「有没有对账单」。
     """
     with _host_errors():
-        return list(service.list_cards_for_mcp(_ctx(tc)).get("cards") or [])
+        return list(service.list_cards_for_mcp(_ctx(tc), statements=statements).get("cards") or [])
 
 
 _DEFAULT_CARDS_OF = cards_of
@@ -180,24 +194,21 @@ def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
                     return card
         return None
     with _host_errors():
-        user = tc.db.get(SysUser, int(tc.principal.user_id))
-        if user is None:
-            return None
-        require_sharedcard_access(tc.db, user)
+        user_id = _require_access(tc)
         from app.sharedcard.ctx import visible_card_clause
 
         card = tc.db.scalar(
             select(SharedCardCard)
             .join(SharedCardMember, SharedCardMember.card_id == SharedCardCard.id)
             .where(
-                visible_card_clause(user.id),
+                visible_card_clause(user_id),
                 SharedCardMember.book_id == int(book_id),
                 SharedCardMember.subject_code == code,
                 SharedCardMember.enabled.is_(True),
             )
             # 同一科目恰好既在我自己的卡上、又在别人可见的卡上时，先给我的卡：
             # 那张是我能改的那张。
-            .order_by((SharedCardCard.owner_user_id != user.id).asc())
+            .order_by((SharedCardCard.owner_user_id != user_id).asc())
             .limit(1)
         )
         if card is None:
@@ -224,10 +235,7 @@ def cards_for_book_mcp(tc, book_id: int) -> list[dict]:
                    for m in (card.get("members") or []))
         ]
     with _host_errors():
-        user = tc.db.get(SysUser, int(tc.principal.user_id))
-        if user is None:
-            return []
-        require_sharedcard_access(tc.db, user)
+        user_id = _require_access(tc)
         from sqlalchemy import func
         from app.models import Book, SharedCardStmt
         from app.sharedcard.ctx import visible_card_clause
@@ -236,7 +244,7 @@ def cards_for_book_mcp(tc, book_id: int) -> list[dict]:
             select(SharedCardCard)
             .join(SharedCardMember, SharedCardMember.card_id == SharedCardCard.id)
             .where(
-                visible_card_clause(user.id),
+                visible_card_clause(user_id),
                 SharedCardMember.book_id == int(book_id),
                 SharedCardMember.enabled.is_(True),
             )

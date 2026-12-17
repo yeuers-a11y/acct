@@ -928,7 +928,8 @@ def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: boo
     try:
         from app.mcp.tools.sharedcard import cards_of
 
-        cards = cards_of(tc)
+        # 只用卡与成员（按卡名/银行/账号/成员账套定位），不要「最近一份对账单」。
+        cards = cards_of(tc, statements=False)
     except (McpNotFoundError, McpNotSupportedError):
         # 这两种才是「这个账号 / 这次部署没有共享卡」：空列表是事实。
         # 权限（403）、内部错误与超时不能吞 —— 吞掉就是「整片 bank 维度静默消失」。

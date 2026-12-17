@@ -18,6 +18,7 @@ from app.mcp.tools.base import (
     current_tool_context,
     envelope,
     mcp_tool,
+    shared_read_session,
 )
 
 MAX_BATCH_CALLS = 8
@@ -147,11 +148,13 @@ def batch_query(
     if len(calls) > MAX_BATCH_CALLS:
         raise McpBadRequest(f"batch_query 单次最多执行 {MAX_BATCH_CALLS} 条调用，本次收到 {len(calls)} 条")
 
-    # 释放外层只读连接：每条子调用各自开会话，不嵌套占双连接。
-    tc.release_db()
+    # 子调用**共用**外层这条只读会话（不嵌套占双连接，也不每条各开一条）：
+    # 省掉每条的建连探测/BEGIN/SET/ROLLBACK，同一本账的授权、期间表等会话内
+    # 记忆也在子调用之间沿用。失败的子调用会把它回滚，不拖累下一条。
     server = _server_of(ctx)
-    results = [_run_one(ctx, server, idx, item, include_raw, tc.request_id)
-               for idx, item in enumerate(calls)]
+    with shared_read_session(tc.db):
+        results = [_run_one(ctx, server, idx, item, include_raw, tc.request_id)
+                   for idx, item in enumerate(calls)]
     succeeded = sum(1 for r in results if r["ok"])
     failed = len(results) - succeeded
 

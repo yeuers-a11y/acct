@@ -566,17 +566,32 @@ def test_cwq_artifact_resource_owner_isolation_and_audit(client, auth, db, admin
     # 2) 他人读 artifact 失败 + 缺失 meta 的产物 fail-closed 拒绝（HTTP 端到端拒绝 + 函数精确报错消息）
     from app.mcp import resources as mcp_resources
 
-    with pytest.raises(Exception):
-        anyio.run(_read_res, token_other, f"cwq://artifacts/{aid}")
-    with pytest.raises(Exception):
-        anyio.run(_read_res, token_owner, f"cwq://artifacts/{orphan_id}")
+    # 拒绝的**原因**要到达客户端：资源读取抛的必须是 SDK 认的 ``ResourceError``，
+    # 否则客户端只拿到一句「Error creating resource from template …」。
+    from mcp.server.mcpserver.exceptions import ResourceError
+
+    def _read_error(tok: str, uri: str) -> str:
+        """读一个应当被拒的资源，返回客户端拿到的全部错误文案（展开异常组）。"""
+        try:
+            anyio.run(_read_res, tok, uri)
+        except BaseException as exc:  # noqa: BLE001 - anyio 把客户端异常包在 ExceptionGroup 里
+            texts, stack = [], [exc]
+            while stack:
+                cur = stack.pop()
+                texts.append(str(cur))
+                stack.extend(getattr(cur, "exceptions", ()) or ())
+            return " | ".join(texts)
+        raise AssertionError(f"{uri} 本应被拒绝")
+
+    assert "无权" in _read_error(token_other, f"cwq://artifacts/{aid}")
+    assert "属主元信息" in _read_error(token_owner, f"cwq://artifacts/{orphan_id}")
 
     with monkeypatch.context() as m:
         m.setattr(mcp_resources, "current_request_capability", lambda: {"principal": make_principal(user_id=other_user.id)})
-        with pytest.raises(ValueError, match="无权"):
+        with pytest.raises(ResourceError, match="无权"):
             mcp_resources.read_artifact_resource(aid)
         m.setattr(mcp_resources, "current_request_capability", lambda: {"principal": make_principal(user_id=admin_user.id)})
-        with pytest.raises(ValueError, match="属主元信息"):
+        with pytest.raises(ResourceError, match="属主元信息"):
             mcp_resources.read_artifact_resource(orphan_id)
 
     # 3) Resource 读取产生审计日志

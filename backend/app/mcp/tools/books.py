@@ -25,13 +25,13 @@ from app.mcp.auth import (
 from app.mcp.caliber import (
     CASH_SUBJECT_PREFIXES,
     all_periods,
-    current_period,
     get_subject_catalogs,
     iso,
-    known_years,
     period_dict,
     split_keywords_with_overflow,
+    subject_counts_by_year,
 )
+from app.mcp.memo import session_memo
 from app.mcp.errors import (
     McpBadRequest,
     McpForbiddenError,
@@ -77,19 +77,25 @@ _VALID_OVERVIEW_SECTIONS = ("context", "periods", "fund_sources")
 
 # --------------------------------------------------------------------- 公共聚合助手
 
-def _voucher_counts(db, book_id: int, periods: list) -> dict[int, int]:
-    totals: dict[int, int] = {}
-    period_ids = [p.id for p in periods]
-    if not period_ids:
-        return totals
-    rows = db.execute(
+def _book_voucher_counts(db, book_id: int) -> dict[int, int]:
+    """这本账**每一期**的凭证张数（``{period_id: n}``，没凭证的期不出现）。
+
+    **同一次请求内只查一次。** 账套总览要的「各期凭证数」「各年凭证数」「当前在记
+    期间」都是这一张表的不同汇总 —— 从前是三条查询。
+    """
+    rows = session_memo(db, ("book_voucher_counts", int(book_id)), lambda: db.execute(
         select(Voucher.period_id, func.count(Voucher.id))
-        .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
+        .where(Voucher.book_id == book_id)
         .group_by(Voucher.period_id)
-    ).all()
-    for period_id, count in rows:
-        totals[period_id] = int(count)
-    return totals
+    ).all())
+    return {int(pid): int(n) for pid, n in rows}
+
+
+def _voucher_counts(db, book_id: int, periods: list) -> dict[int, int]:
+    if not periods:
+        return {}
+    counts = _book_voucher_counts(db, book_id)
+    return {p.id: counts[p.id] for p in periods if p.id in counts}
 
 
 def _carry_forward_voucher_counts(db, book_id: int, periods: list) -> dict[int, int]:
@@ -167,6 +173,32 @@ def _available_templates(db, book_id: int) -> list[dict[str, Any]]:
     ]
 
 
+def _year_progress_rows(year: int, total: int, closed: int, vouchers: int) -> dict:
+    fully_closed = closed >= total
+    return {
+        "year": year,
+        "total": total,
+        "closed": closed,
+        "vouchers": vouchers,
+        "carried": fully_closed,
+        "year_fully_closed": fully_closed,
+    }
+
+
+def _year_progress_of(periods: list, voucher_counts: dict[int, int]) -> list[dict]:
+    """单本账的逐年进度，**从已经取到的期间表与各期凭证数现算**（零查询）。
+
+    与 :func:`_year_progress`（多本账一次查，``list_books`` 用）同一形状、同一口径。
+    """
+    by_year: dict[int, list[int]] = {}
+    for p in periods:
+        acc = by_year.setdefault(int(p.year), [0, 0, 0])
+        acc[0] += 1
+        acc[1] += 1 if p.locked else 0
+        acc[2] += voucher_counts.get(p.id, 0)
+    return [_year_progress_rows(y, *acc) for y, acc in sorted(by_year.items())]
+
+
 def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
     if not book_ids:
         return {}
@@ -192,16 +224,8 @@ def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
     }
     progress: dict[int, list[dict]] = {}
     for book_id, year, total_p, closed_p in period_rows:
-        total_v = counts.get((book_id, year), 0)
-        fully_closed = int(closed_p or 0) >= int(total_p or 0)
-        progress.setdefault(book_id, []).append({
-            "year": year,
-            "total": int(total_p or 0),
-            "closed": int(closed_p or 0),
-            "vouchers": total_v,
-            "carried": fully_closed,
-            "year_fully_closed": fully_closed,
-        })
+        progress.setdefault(book_id, []).append(_year_progress_rows(
+            year, int(total_p or 0), int(closed_p or 0), counts.get((book_id, year), 0)))
     return progress
 
 
@@ -331,7 +355,10 @@ def build_books_list_payload(
         })
 
     notes: list[str] = []
-    if is_readonly_all_books(db, principal.user_id):
+    readonly_all = principal.is_readonly_all_books
+    if readonly_all is None:
+        readonly_all = is_readonly_all_books(db, principal.user_id)
+    if readonly_all:
         notes.append("当前为全局只读查询账号：可见全部账套且均只读。")
     if tokens and not items:
         notes.append(
@@ -547,13 +574,10 @@ def build_book_overview_payload(
     }
 
     if "context" in sections:
-        years = known_years(db, book_id)
-        progress = {row["year"]: row for row in _year_progress(db, [book_id]).get(book_id, [])}
-        subj_counts: dict[int, int] = dict(db.execute(
-            select(Subject.year, func.count(Subject.id))
-            .where(Subject.book_id == book_id, Subject.year.in_(years))
-            .group_by(Subject.year)
-        ).all()) if years else {}
+        subj_counts = subject_counts_by_year(db, book_id)
+        years = sorted(subj_counts, reverse=True)
+        book_counts = _book_voucher_counts(db, book_id)
+        progress = {row["year"]: row for row in _year_progress_of(all_periods_list, book_counts)}
         year_rows: list[dict[str, Any]] = []
         for y in sorted(years):
             row = dict(progress.get(y) or {
@@ -565,11 +589,11 @@ def build_book_overview_payload(
 
         with_v_years = [y for y, info in progress.items() if (info.get("vouchers") or 0) > 0]
         cur_year = max(with_v_years) if with_v_years else int(book.start_year)
-        now = (
-            current_period(db, book_id)
-            if with_v_years
-            else (all_periods_list[-1] if all_periods_list else None)
-        )
+        # 「当前在记期间」= 最近一期有凭证的期间（与 ``caliber.current_period`` 同一
+        # 口径）；各期凭证数已在手，不必再发一条 JOIN。
+        with_v_periods = [p for p in all_periods_list if book_counts.get(p.id)]
+        now = (with_v_periods[-1] if with_v_periods
+               else (all_periods_list[-1] if all_periods_list else None))
         locked_periods = [p for p in all_periods_list if p.locked]
         closed = locked_periods[-1] if locked_periods else None
 
