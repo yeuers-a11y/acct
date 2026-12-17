@@ -401,6 +401,15 @@ def test_授权项缺book_id是400不是500(client, auth, book):
     assert 500 != r.status_code
 
 
+def test_授权项越界book_id在入口返回422(client, auth):
+    r = client.post("/api/system/users", headers=auth, json={
+        "username": f"越界授权{uuid.uuid4().hex[:6]}",
+        "password": "abcd1234",
+        "books": [{"book_id": 2147483648, "role": "OWNER"}],
+    })
+    assert r.status_code == 422, r.text
+
+
 def test_合法授权仍然正常生效(client, auth, book, db):
     """补上缺字段的防御不能把正常授权路径也堵了。"""
     name = f"正常授权{uuid.uuid4().hex[:6]}"

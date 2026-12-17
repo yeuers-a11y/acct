@@ -232,7 +232,7 @@ class BookLinkIn(BaseModel):
     缺哪个字段：那才是这类错误该有的样子，也不用在下游到处防 ``KeyError``。
     """
 
-    book_id: int
+    book_id: DbId
     role: str
 
 
