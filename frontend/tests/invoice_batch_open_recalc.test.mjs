@@ -73,9 +73,11 @@ t('回来晚了、批次已经换掉了就丢掉这一趟', () => {
   // 「打开就自动重算」让这个竞态比从前容易撞上：连开两个批次就有两趟在路上。
   const m = VIEW.match(/async function autoRecalculate\(\) \{[\s\S]*?\n\}/)
   assert.ok(m, '找不到 autoRecalculate')
-  assert.match(m[0], /batch\.value\?\.id !== current\.id/)
+  // 入口已把批次号固定为 batchId（同一个对象引用在入口后可能被替换），
+  // 回来时核对该快照而不是重新读 batch.value。
+  assert.match(m[0], /batch\.value\?\.id !== batchId/)
   assert.ok(
-    m[0].indexOf('batch.value?.id !== current.id') < m[0].indexOf('mergeBatchPayload(payload)'),
+    m[0].indexOf('batch.value?.id !== batchId') < m[0].indexOf('mergeBatchPayload(payload)'),
     '校验必须排在合并之前')
 })
 
