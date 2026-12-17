@@ -182,8 +182,11 @@ def iso_day(value: Any, what: str) -> date:
         return value
     if not isinstance(value, str) or not value.strip():
         raise HTTPException(400, "%s无效" % what)
+    text = value.strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        raise HTTPException(400, "%s必须是 YYYY-MM-DD" % what)
     try:
-        return date.fromisoformat(value.strip()[:10])
+        return date.fromisoformat(text)
     except ValueError:
         raise HTTPException(400, "%s必须是 YYYY-MM-DD" % what)
 
