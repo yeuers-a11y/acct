@@ -169,6 +169,26 @@ def test_期间接口的越界期间编号返回422(client, auth, book):
     assert ok.status_code == 200, f"未传期间的期初读取被误拒：{ok.status_code} {ok.text}"
 
 
+def test_发票接口的越界批次与记录编号返回422(client, auth, book):
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/invoices/batches/2147483648",
+            headers=auth),
+        lambda: client.get(
+            f"/api/books/{book.id}/invoices/records/2147483648/original",
+            headers=auth),
+        lambda: client.get(
+            f"/api/books/{book.id}/invoices/batches/2147483648/file",
+            headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界发票编号没有在请求层被拒：" + "；".join(failures)
+
+
 def test_超长账套编码规则返回422(client, auth):
     """``book.subject_code_rule varchar(32)``。"""
     r = client.post("/api/books", headers=auth, json={

@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.accounting.util import money
-from app.api.schemas import (InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
+from app.api.schemas import (DbId, InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
                              InvoiceRuleIn, InvoiceRulePatch)
 from app.core.config import settings
 from app.core.db import begin_repeatable_read, get_db
@@ -128,7 +128,7 @@ def post_invoice_rule(payload: InvoiceRuleIn, request: Request, book: Book = Dep
 
 
 @router.patch("/rules/{rule_id}")
-def patch_invoice_rule(rule_id: int, payload: InvoiceRulePatch, request: Request, book: Book = Depends(get_my_book),
+def patch_invoice_rule(rule_id: DbId, payload: InvoiceRulePatch, request: Request, book: Book = Depends(get_my_book),
                        db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write),
                        user: SysUser = Depends(get_current_user)):
     try:
@@ -142,7 +142,7 @@ def patch_invoice_rule(rule_id: int, payload: InvoiceRulePatch, request: Request
 
 
 @router.delete("/rules/{rule_id}")
-def remove_invoice_rule(rule_id: int, request: Request, book: Book = Depends(get_my_book),
+def remove_invoice_rule(rule_id: DbId, request: Request, book: Book = Depends(get_my_book),
                         db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write),
                         user: SysUser = Depends(get_current_user)):
     try:
@@ -290,7 +290,7 @@ def search_invoices(request: Request, book: Book = Depends(get_my_book),
 
 
 @router.get("/records/{record_id}/original")
-def get_invoice_original(record_id: int, request: Request, book: Book = Depends(get_my_book),
+def get_invoice_original(record_id: DbId, request: Request, book: Book = Depends(get_my_book),
                          db: Session = Depends(get_db)):
     """这张发票的**原件**（它在那份批次 PDF 里的那几页，渲染成图片）。
 
@@ -353,7 +353,7 @@ def list_unmatched_invoices(year: int = Query(..., ge=2000, le=2200),
 
 
 @router.get("/batches/{batch_id}")
-def get_invoice_batch(batch_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+def get_invoice_batch(batch_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     begin_repeatable_read(db)
     batch = _batch(book, db, batch_id)
     records = db.scalars(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id).order_by(InvoiceRecord.page_index)).all()
@@ -372,7 +372,7 @@ def get_invoice_batch(batch_id: int, book: Book = Depends(get_my_book), db: Sess
 
 
 @router.get("/batches/{batch_id}/exceptions.xlsx")
-def export_invoice_exceptions(batch_id: int, request: Request,
+def export_invoice_exceptions(batch_id: DbId, request: Request,
                               book: Book = Depends(get_my_book),
                               db: Session = Depends(get_db)):
     """导出这一批**还没入账**的发票明细（未入账、异常、可能重复记账、已忽略）。
@@ -409,7 +409,7 @@ def export_invoice_exceptions(batch_id: int, request: Request,
 
 
 @router.post("/batches/{batch_id}/preview")
-def preview_invoice_batch(batch_id: int, request: Request, payload: InvoicePreviewIn | None = None,
+def preview_invoice_batch(batch_id: DbId, request: Request, payload: InvoicePreviewIn | None = None,
                           book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                           _link: UserBook = Depends(require_book_write)):
     batch = _batch(book, db, batch_id)
@@ -424,7 +424,7 @@ def preview_invoice_batch(batch_id: int, request: Request, payload: InvoicePrevi
 
 
 @router.post("/batches/{batch_id}/records/{record_id}/preview")
-def preview_invoice_record(batch_id: int, record_id: int, request: Request,
+def preview_invoice_record(batch_id: DbId, record_id: DbId, request: Request,
                            payload: InvoicePreviewIn | None = None,
                            book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                            _link: UserBook = Depends(require_book_write)):
@@ -453,7 +453,7 @@ def preview_invoice_record(batch_id: int, record_id: int, request: Request,
 
 
 @router.post("/batches/{batch_id}/records/{record_id}/ignore")
-def set_invoice_record_ignored(batch_id: int, record_id: int, request: Request,
+def set_invoice_record_ignored(batch_id: DbId, record_id: DbId, request: Request,
                                payload: InvoiceIgnoreIn,
                                book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                                _link: UserBook = Depends(require_book_write)):
@@ -483,7 +483,7 @@ def set_invoice_record_ignored(batch_id: int, record_id: int, request: Request,
 
 
 @router.post("/batches/{batch_id}/records/{record_id}/reparse")
-def reparse_invoice_record(batch_id: int, record_id: int, request: Request,
+def reparse_invoice_record(batch_id: DbId, record_id: DbId, request: Request,
                            payload: InvoicePreviewIn | None = None,
                            book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                            _link: UserBook = Depends(require_book_write)):
@@ -512,7 +512,7 @@ def reparse_invoice_record(batch_id: int, record_id: int, request: Request,
 
 
 @router.post("/batches/{batch_id}/commit")
-def commit_invoice_batch(batch_id: int, request: Request, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def commit_invoice_batch(batch_id: DbId, request: Request, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                          _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     batch = _batch(book, db, batch_id)
     try:
@@ -530,7 +530,7 @@ def commit_invoice_batch(batch_id: int, request: Request, book: Book = Depends(g
 
 
 @router.post("/batches/{batch_id}/discard")
-def discard_invoice_batch(batch_id: int, request: Request, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def discard_invoice_batch(batch_id: DbId, request: Request, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                           _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     batch = _batch(book, db, batch_id)
     try:
@@ -545,7 +545,7 @@ def discard_invoice_batch(batch_id: int, request: Request, book: Book = Depends(
 
 
 @router.get("/batches/{batch_id}/file")
-def download_invoice_file(batch_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+def download_invoice_file(batch_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     batch = _batch(book, db, batch_id)
     try:
         path = storage.path_for(batch.file_path)
