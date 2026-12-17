@@ -346,7 +346,7 @@ def _target_period_code(db: Session, v: Voucher, voucher_date: date | None) -> s
 
 
 @router.put("/{voucher_id}")
-def update(voucher_id: int, payload: VoucherIn, book: Book = Depends(get_my_book),
+def update(voucher_id: DbId, payload: VoucherIn, book: Book = Depends(get_my_book),
            db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write),
            user: SysUser = Depends(get_current_user)):
     v = db.get(Voucher, voucher_id)
@@ -837,7 +837,7 @@ def _filtered_scope(db: Session, book_id: int, *, keyword: Optional[str] = None,
 
 
 @router.get("/{voucher_id}/neighbour")
-def neighbour(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def neighbour(voucher_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
               _link: UserBook = Depends(get_book_link), user: SysUser = Depends(get_current_user),
               keyword: Optional[str] = None, min_amount: Optional[AmountFilter] = None,
               max_amount: Optional[AmountFilter] = None):
@@ -987,7 +987,7 @@ class SplitIn(BaseModel):
 
 
 @router.get("/{voucher_id}/split-preview")
-def split_preview(voucher_id: int, book: Book = Depends(get_my_book),
+def split_preview(voucher_id: DbId, book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db),
                   _link: UserBook = Depends(require_book_write),
                   user: SysUser = Depends(get_current_user)):
@@ -1008,7 +1008,7 @@ def split_preview(voucher_id: int, book: Book = Depends(get_my_book),
 
 
 @router.post("/{voucher_id}/split")
-def split(voucher_id: int, payload: SplitIn, book: Book = Depends(get_my_book),
+def split(voucher_id: DbId, payload: SplitIn, book: Book = Depends(get_my_book),
           db: Session = Depends(get_db), _link: UserBook = Depends(require_book_write),
           user: SysUser = Depends(get_current_user)):
     """在第 ``at_line`` 条分录之后把一张凭证拆成两张。
@@ -1036,7 +1036,7 @@ def split(voucher_id: int, payload: SplitIn, book: Book = Depends(get_my_book),
 
 
 @router.get("/{voucher_id}")
-def detail(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+def detail(voucher_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     v = db.get(Voucher, voucher_id)
     if v is None or v.book_id != book.id:
         raise HTTPException(404, "凭证不存在")

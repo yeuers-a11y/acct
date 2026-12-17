@@ -1562,6 +1562,39 @@ def test_删除路径的越界凭证编号被拒_不是500(client, auth, book):
     assert ok.status_code == 404, f"最大合法编号应走不存在判断：{ok.status_code} {ok.text}"
 
 
+def test_凭证详情编辑拆分等路径的越界编号被拒_不是500(client, auth, book, subjects):
+    payload = {
+        "voucher_date": "2026-01-15",
+        "entries": _entries(
+            subjects,
+            [("1001", 100, "借")],
+            [("5001", 100, "贷")],
+        ),
+    }
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/vouchers/2147483648", headers=auth),
+        lambda: client.put(
+            f"/api/books/{book.id}/vouchers/2147483648",
+            headers=auth, json=payload),
+        lambda: client.get(
+            f"/api/books/{book.id}/vouchers/2147483648/neighbour",
+            headers=auth),
+        lambda: client.get(
+            f"/api/books/{book.id}/vouchers/2147483648/split-preview",
+            headers=auth),
+        lambda: client.post(
+            f"/api/books/{book.id}/vouchers/2147483648/split",
+            headers=auth, json={"at_line": 1}),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界凭证编号没有在请求层被拒：" + "；".join(failures)
+
+
 @pytest.mark.parametrize("field", ["min_amount", "max_amount"])
 @pytest.mark.parametrize("bad", ["NaN", "Infinity", "1e30"])
 def test_凭证查询的非法金额条件返回422(client, auth, book, field, bad):
