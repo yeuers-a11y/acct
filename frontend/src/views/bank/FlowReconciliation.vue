@@ -1141,7 +1141,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Check, Download, Refresh, Upload } from '@element-plus/icons-vue'
@@ -1175,6 +1175,11 @@ import { useSessionStore } from '@/stores/session'
 const store = useSessionStore()
 const router = useRouter()
 const route = useRoute()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 /** 这一页的四个页签（合法值）。 */
 const TAB_NAMES = ['statements', 'rows', 'rules', 'suspicious']
@@ -2167,7 +2172,7 @@ function sameBankContext(context) {
 }
 
 async function doReparse(statement) {
-  if (statementBusy.value) return
+  if (!alive || statementBusy.value) return
   const bookId = store.bookId
   const selectedStatementId = activeStatementId.value
   reparsing.value = true
@@ -2179,17 +2184,19 @@ async function doReparse(statement) {
     } catch {
       return
     }
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，未重新解析原对账单')
       return
     }
     const updated = await api.reparse(bookId, statement.id, {})
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已重新解析原账套的对账单')
       return
     }
     await loadAll()
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     if (activeStatementId.value !== selectedStatementId) {
       ElMessage.success('已重新解析原对账单')
       return
@@ -2198,9 +2205,11 @@ async function doReparse(statement) {
     resetManualMapping()
     ElMessage.success('已重新解析')
   } catch (e) {
-    ElMessage.error(store.bookId === bookId
-      ? (e?.response?.data?.detail || '重新解析失败')
-      : `原账套重新解析失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    if (alive) {
+      ElMessage.error(store.bookId === bookId
+        ? (e?.response?.data?.detail || '重新解析失败')
+        : `原账套重新解析失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    }
   } finally {
     reparsing.value = false
   }
@@ -2224,7 +2233,7 @@ async function doDownload(statement) {
 }
 
 async function doDelete(statement) {
-  if (statementBusy.value) return
+  if (!alive || statementBusy.value) return
   const bookId = store.bookId
   deletingStatementId.value = statement.id
   try {
@@ -2235,22 +2244,27 @@ async function doDelete(statement) {
     } catch {
       return
     }
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，未删除原对账单')
       return
     }
     await api.deleteStatement(bookId, statement.id)
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已删除原账套的对账单')
       return
     }
     if (current.value?.id === statement.id) current.value = null
     await loadAll()
+    if (!alive) return
     ElMessage.success(store.bookId === bookId ? '已删除' : '已删除原账套的对账单')
   } catch (e) {
-    ElMessage.error(store.bookId === bookId
-      ? (e?.response?.data?.detail || '删除失败')
-      : `原账套删除失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    if (alive) {
+      ElMessage.error(store.bookId === bookId
+        ? (e?.response?.data?.detail || '删除失败')
+        : `原账套删除失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    }
   } finally {
     deletingStatementId.value = null
   }
@@ -2406,7 +2420,8 @@ function openReclassify(row) {
 
 async function doReclassify(item) {
   const row = reclassifyDialog.row
-  if (!row || reclassifying.value || statementStructureBusy.value || rowWriteBusy(row.id)) return
+  if (!alive || !row || reclassifying.value
+    || statementStructureBusy.value || rowWriteBusy(row.id)) return
   const context = currentBankContext()
   const entryId = item?.entry_id
   if (!entryId) return
@@ -2429,12 +2444,14 @@ async function doReclassify(item) {
       } catch {
         return   // 用户点了「再想想」—— 什么都不做
       }
+      if (!alive) return
       if (!sameBankContext(context)) {
         ElMessage.warning('对账单已切换，未改挂原流水')
         return
       }
     }
     const result = await api.reclassifyRow(context.bookId, row.id, entryId)
+    if (!alive) return
     const stillHere = sameBankContext(context) && reclassifyDialog.row?.id === row.id
     if (!stillHere) {
       ElMessage.success(`已把原对账单的 ${result.from_subject.code} 改成 ${result.to_subject.code}`)
@@ -2442,14 +2459,16 @@ async function doReclassify(item) {
     }
     reclassifyDialog.open = false
     await loadRows()
-    if (!sameBankContext(context)) return
+    if (!alive || !sameBankContext(context)) return
     await loadAll()
-    if (!sameBankContext(context)) return
+    if (!alive || !sameBankContext(context)) return
     ElMessage.success(
       `已把 ${result.from_subject.code} 改成 ${result.to_subject.code}，这条流水算已入账`)
   } catch (e) {
-    const detail = e?.response?.data?.detail || '改科目失败'
-    ElMessage.error(sameBankContext(context) ? detail : `原对账单改科目失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '改科目失败'
+      ElMessage.error(sameBankContext(context) ? detail : `原对账单改科目失败：${detail}`)
+    }
   } finally {
     reclassifying.value = false
   }
@@ -2518,6 +2537,7 @@ async function doConfirmReview(row) {
  * 判错方向的代价太大，所以这一步要用户明确点头。
  */
 async function doDismissReview(row) {
+  if (!alive) return
   const candidate = row?.review_candidate
   if (!candidate) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
@@ -2537,22 +2557,24 @@ async function doDismissReview(row) {
     return   // 用户点了「再想想」—— 什么都不做
   }
   try {
+    if (!alive) return
     if (!sameBankContext(context)) {
       ElMessage.warning('对账单已切换，未排除原复核')
       return
     }
     await api.dismissRowReview(context.bookId, row.id, candidate.voucher_id)
+    if (!alive) return
     if (!sameBankContext(context)) {
       ElMessage.success('已处理原对账单的复核')
       return
     }
     await loadRows()
-    if (!sameBankContext(context)) return
+    if (!alive || !sameBankContext(context)) return
     // **说清楚是哪一张被排除了** —— 判过的东西不许再冒出来（用户要能看见
     // 「我刚点的那个确实没再回来」）。
     ElMessage.success(`已排除${reviewVoucherLabel(candidate) || '那张凭证'}，这一行可以正常制证了`)
   } catch (e) {
-    if (sameBankContext(context)) {
+    if (alive && sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
   } finally {

@@ -66,6 +66,7 @@ function makeActionHarness() {
     ignore: deferred(),
     reclassify: deferred(),
     reparse: deferred(),
+    deleteStatement: deferred(),
   }
   const calls = {
     modals: [], confirmReviews: [], dismissReviews: [],
@@ -114,7 +115,7 @@ function makeActionHarness() {
     },
     deleteStatement(...args) {
       calls.deletes.push(args)
-      return Promise.resolve()
+      return requests.deleteStatement.promise
     },
   }
   const functions = new Function('deps', `
@@ -129,6 +130,7 @@ function makeActionHarness() {
       reviewDismissConfirm, reviewVoucherLabel,
       loadRows, loadAll, resetManualMapping,
     } = deps
+    let alive = true
     ${HELPERS}
     ${grabFn('rowWriteBusy', SRC)}
     ${[
@@ -138,6 +140,7 @@ function makeActionHarness() {
     return {
       doReclassify, doConfirmReview, doDismissReview, doIgnore, doReparse,
       doDelete, applyManualMapping,
+      unmount() { alive = false },
     }
   `)({
     ...state,
@@ -480,6 +483,156 @@ await test('手动列映射晚回时不覆盖已经切到的新账套', async ()
   assert.equal(harness.calls.loadsAll, 0)
   assert.equal(harness.reparsing.value, false)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+console.log('\n== 离页后的确认与写入 ==')
+
+await test('重新解析确认期间离页，不发请求也不刷新旧页', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReparse({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开重新解析确认')
+
+  harness.unmount()
+  harness.requests.modal.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.requests.reparse.resolve({ id: 201 })
+  await running
+
+  assert.equal(harness.calls.reparses.length, 0)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.warnings.length, 0)
+  assert.equal(harness.reparsing.value, false)
+})
+
+await test('重新解析请求在途离页，不拉旧列表也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReparse({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开重新解析确认')
+  harness.requests.modal.resolve()
+  await waitUntil(() => harness.calls.reparses.length === 1, '没有发出重新解析')
+
+  harness.unmount()
+  harness.requests.reparse.resolve({ id: 201 })
+  await running
+
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.resets, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.reparsing.value, false)
+})
+
+await test('删除确认期间离页，不删除也不回写旧页', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doDelete({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开删除确认')
+
+  harness.unmount()
+  harness.requests.modal.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.requests.deleteStatement.resolve({})
+  await running
+
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.warnings.length, 0)
+  assert.equal(harness.deletingStatementId.value, null)
+})
+
+await test('删除请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doDelete({ id: 201, filename: '银行.xlsx' })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开删除确认')
+  harness.requests.modal.resolve()
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有发出删除对账单')
+
+  harness.unmount()
+  harness.current.value = { id: 201 }
+  harness.requests.deleteStatement.resolve({})
+  await running
+
+  assert.equal(harness.current.value.id, 201)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.deletingStatementId.value, null)
+})
+
+await test('跨期改科目确认期间离页，不改挂也不刷新旧页', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReclassify({ entry_id: 801 })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开跨期改科目确认')
+
+  harness.unmount()
+  harness.requests.modal.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.requests.reclassify.resolve({
+    from_subject: { code: '1002' },
+    to_subject: { code: '1122' },
+  })
+  await running
+
+  assert.equal(harness.calls.reclassifies.length, 0)
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.warnings.length, 0)
+  assert.equal(harness.reclassifying.value, false)
+})
+
+await test('改挂请求在途离页，不关闭旧页也不刷新', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doReclassify({ entry_id: 801 })
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开跨期改科目确认')
+  harness.requests.modal.resolve()
+  await waitUntil(() => harness.calls.reclassifies.length === 1, '没有发出改挂请求')
+
+  harness.unmount()
+  harness.requests.reclassify.resolve({
+    from_subject: { code: '1002' },
+    to_subject: { code: '1122' },
+  })
+  await running
+
+  assert.equal(harness.reclassifyDialog.open, true)
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.reclassifying.value, false)
+})
+
+await test('排除复核确认期间离页，不提交也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doDismissReview(harness.row)
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开排除复核确认')
+
+  harness.unmount()
+  harness.requests.modal.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.requests.dismissReview.resolve({})
+  await running
+
+  assert.equal(harness.calls.dismissReviews.length, 0)
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.warnings.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
+})
+
+await test('排除复核请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doDismissReview(harness.row)
+  await waitUntil(() => harness.calls.modals.length === 1, '没有打开排除复核确认')
+  harness.requests.modal.resolve()
+  await waitUntil(() => harness.calls.dismissReviews.length === 1, '没有发出排除复核')
+
+  harness.unmount()
+  harness.requests.dismissReview.resolve({})
+  await running
+
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
+})
+
+await test('流水对账页卸载时关闭存活标记', () => {
+  assert.match(SRC, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('整份对账单写锁覆盖生成、上传、解析、删除、格式画像与全部行级写入', () => {
