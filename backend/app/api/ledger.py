@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounting import vouchers as svc
+from app.api.schemas import DbId
 from app.ledger import queries
 from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_my_book
@@ -59,8 +60,8 @@ def _period(db: Session, book_id: int, period_id: int | None) -> Period:
 
 
 @router.get("/balance")
-def balance(book_id: int, period_id: Optional[int] = None,
-            from_period_id: Optional[int] = None,
+def balance(book_id: int, period_id: Optional[DbId] = None,
+            from_period_id: Optional[DbId] = None,
             book: Book = Depends(get_my_book),
             db: Session = Depends(get_db), include_unposted: bool = Query(True),
             request: Request = None):
@@ -107,8 +108,9 @@ def balance(book_id: int, period_id: Optional[int] = None,
 
 
 @router.get("/general")
-def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optional[int] = None,
-            subject_id: Optional[int] = None,
+def general(book_id: int, period_id: Optional[DbId] = None,
+            from_period_id: Optional[DbId] = None,
+            subject_id: Optional[DbId] = None,
             book: Book = Depends(get_my_book), db: Session = Depends(get_db),
             include_unposted: bool = Query(True), leaf_only: bool = Query(False),
             request: Request = None):
@@ -172,10 +174,10 @@ def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optio
 
 
 @router.get("/detail")
-def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
-           from_period_id: Optional[int] = None, book: Book = Depends(get_my_book),
+def detail(book_id: int, subject_id: DbId, period_id: Optional[DbId] = None,
+           from_period_id: Optional[DbId] = None, book: Book = Depends(get_my_book),
            db: Session = Depends(get_db), include_unposted: bool = Query(True),
-           from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
+           from_subject_id: Optional[DbId] = None, to_subject_id: Optional[DbId] = None,
            request: Request = None):
     """明细账。倒置区间由 ``queries.detail_ledger`` 自己挡（400，同一条消息）。"""
     begin_repeatable_read(db)
@@ -239,9 +241,9 @@ def _voucher_seq(db: Session, book_id: int, period_id: int, voucher_id: int) -> 
 
 
 @router.get("/voucher-balances")
-def voucher_balances(book_id: int, period_id: Optional[int] = None,
-                     voucher_id: Optional[int] = Query(None),
-                     insert_after: Optional[int] = Query(None),
+def voucher_balances(book_id: int, period_id: Optional[DbId] = None,
+                     voucher_id: Optional[DbId] = Query(None),
+                     insert_after: Optional[DbId] = Query(None),
                      insert_position: str = Query("before"),
                      book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                      request: Request = None):

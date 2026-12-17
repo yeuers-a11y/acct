@@ -62,6 +62,27 @@ def test_明细账拒绝不存在的科目(client, auth, db, book):
     assert r.status_code == 404, f"不存在的科目返回了 {r.status_code}"
 
 
+def test_账簿查询的越界编号返回422(client, auth, book):
+    cases = (
+        ("balance", "period_id"),
+        ("balance", "from_period_id"),
+        ("general", "subject_id"),
+        ("detail", "subject_id"),
+        ("voucher-balances", "voucher_id"),
+        ("voucher-balances", "insert_after"),
+    )
+    failures = []
+    for endpoint, field in cases:
+        r = client.get(
+            f"/api/books/{book.id}/ledger/{endpoint}",
+            headers=auth,
+            params={field: 2_147_483_648},
+        )
+        if r.status_code != 422:
+            failures.append(f"{endpoint}.{field}={r.status_code}: {r.text}")
+    assert not failures, "越界编号没有在请求层被拒：" + "；".join(failures)
+
+
 def test_明细账拒绝本账套的非明细科目也不报错(client, auth, db, book, subjects):
     """非明细科目本身是合法 ID，只是没有自己的分录 —— 该返回空页而不是 404。
 
