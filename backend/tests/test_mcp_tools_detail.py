@@ -728,6 +728,40 @@ def test_tool_accepts_valid_period_id(db, book, ctx):
     assert not isinstance(result, CallToolResult)
 
 
+@pytest.mark.parametrize(("fn", "extra"), [
+    pytest.param(balance.ledger_balance,
+                 {"subject_ids": [2147483648]}, id="余额科目列表"),
+    pytest.param(ledger_detail.query_ledger_detail,
+                 {"subject_id": 2147483648}, id="明细科目编号"),
+    pytest.param(ledger_detail.query_ledger_detail,
+                 {"subject_ids": [2147483648]}, id="明细科目列表"),
+    pytest.param(vouchers.search_vouchers,
+                 {"subject_ids": [2147483648]}, id="检索科目列表"),
+    pytest.param(vouchers.search_vouchers,
+                 {"voucher_ids": [2147483648]}, id="检索凭证列表"),
+])
+def test_tool_rejects_out_of_range_subject_or_voucher_id(
+        db, book, ctx, fn, extra):
+    result = _call(fn, ctx=ctx, book_id=book.id, **extra)
+    assert result.is_error is True
+    assert error_of(result)["code"] == "bad_request"
+
+
+def test_tool_accepts_valid_subject_and_voucher_ids(
+        db, book, subjects, make_voucher, ctx):
+    voucher = make_voucher(
+        "2026-10-08", dr=[("560207", "10.00", "测试")],
+        cr=[("1002", "10.00", "测试")], posted=True)
+    by_subject = _call(
+        balance.ledger_balance, ctx=ctx, book_id=book.id,
+        subject_ids=[subjects["1002"].id])
+    by_voucher = _call(
+        vouchers.search_vouchers, ctx=ctx, book_id=book.id,
+        voucher_ids=[voucher.id])
+    assert not isinstance(by_subject, CallToolResult)
+    assert not isinstance(by_voucher, CallToolResult)
+
+
 def test_tool_hides_unknown_book_behind_forbidden(db, ctx):
     """账套不存在 ⇒ 也是 403，不是 404。
 

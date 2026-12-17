@@ -45,6 +45,9 @@ def _subject_map(db, subject_ids) -> dict[int, Subject]:
     ids = {int(s) for s in subject_ids if s is not None}
     if not ids:
         return {}
+    for subject_id in ids:
+        if not 1 <= subject_id <= DB_INT_MAX:
+            raise McpBadRequest("科目编号超出数据库整数范围")
     rows = db.scalars(select(Subject).where(Subject.id.in_(ids))).all()
     return {s.id: s for s in rows}
 

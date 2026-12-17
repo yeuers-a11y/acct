@@ -17,6 +17,7 @@ from sqlalchemy import any_, func, not_, select
 from app.accounting.organize import carry_forward_clause
 from app.bankstatement import fundline
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.core.voucher_no import seq_expr
 from app.ledger.engine import display_side
 from app.ledger.queries import detail_ledger
@@ -261,7 +262,10 @@ def run_account_ledger(
         check_range(start_period, target_period)
 
     if subject_id is not None:
-        subject = db.get(Subject, int(subject_id))
+        subject_id = int(subject_id)
+        if not 1 <= subject_id <= DB_INT_MAX:
+            raise McpBadRequest("科目编号超出数据库整数范围")
+        subject = db.get(Subject, subject_id)
         if subject is None or subject.book_id != book_id:
             raise McpNotFoundError("科目不存在或不属于该账套；请先用 find_subjects 确认")
     elif subject_code and str(subject_code).strip():
@@ -640,6 +644,9 @@ def _run_prefix_detail(
         notes.append(f"未指定期间，取账套当前期 {target_period.code}。")
 
     ids = [int(v) for v in (subject_ids or []) if v is not None]
+    for subject_id in ids:
+        if not 1 <= subject_id <= DB_INT_MAX:
+            raise McpBadRequest("科目编号超出数据库整数范围")
     if len(ids) > _max_subjects():
         raise McpBadRequest(f"传了 {len(ids)} 个科目，超过上限 {_max_subjects()}")
 
@@ -785,9 +792,9 @@ def query_ledger_detail(
     ctx: Context,
     book: BookRef,
     subject_code: Annotated[LooseText, Field(description="单末级科目编码（跨年首选，自动进入单科目滚动明细模式）")] = None,
-    subject_id: Annotated[Optional[int], Field(description="单末级科目 id（年度专属、不可跨年；跨年请传 subject_code）")] = None,
+    subject_id: Annotated[Optional[DbId], Field(description="单末级科目 id（年度专属、不可跨年；跨年请传 subject_code）")] = None,
     code_prefix: Annotated[LooseText, Field(description="科目编码前缀（如 '5602'，自动进入多科目月度明细+父级小计模式）")] = None,
-    subject_ids: Annotated[Optional[list[int]], Field(
+    subject_ids: Annotated[Optional[list[DbId]], Field(
         max_length=settings.mcp_max_subjects,
         description=f"多科目 id 列表（最多 {settings.mcp_max_subjects} 个，自动进入多科目月度明细模式）",
     )] = None,

@@ -135,7 +135,7 @@ def ledger_balance(
         description="科目范围：all/top/leaf（默认 all）",
         json_schema_extra={"enum": ["all", "top", "leaf"]},
     )] = "all",
-    subject_ids: Annotated[Optional[list[int]], Field(
+    subject_ids: Annotated[Optional[list[DbId]], Field(
         max_length=settings.mcp_max_subjects,
         description=f"限定本年度科目 id 列表（最多 {settings.mcp_max_subjects} 个）",
     )] = None,

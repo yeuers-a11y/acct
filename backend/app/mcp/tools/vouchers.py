@@ -22,6 +22,7 @@ from app.accounting.vouchers import (
 )
 from app.accounting.years import subjects_of
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.core.voucher_no import seq_expr
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
@@ -70,6 +71,7 @@ from app.mcp.tools._detail_common import (
 from app.mcp.tools.base import (
     DETAIL_PAGE_SIZE,
     BookRef,
+    DbId,
     DateStr,
     LooseText,
     Page,
@@ -702,14 +704,14 @@ def search_vouchers(
     period: Annotated[Optional[str], Field(description="限定单期间 YYYY-MM")] = None,
     from_date: DateStr = None,
     to_date: DateStr = None,
-    subject_ids: Annotated[Optional[list[int]], Field(
+    subject_ids: Annotated[Optional[list[DbId]], Field(
         max_length=settings.mcp_max_subjects,
         description=f"科目 id 列表（最多 {settings.mcp_max_subjects} 个，父科目自动展开末级）",
     )] = None,
     subject_keyword: Annotated[LooseText, Field(description="科目编码/名称子串（空格 AND）")] = None,
     keyword: Annotated[LooseText, Field(description="凭证号/备注/摘要关键词（空格 AND，不搜科目名）")] = None,
     any_keyword: Annotated[LooseText, Field(description="同时搜凭证文字与科目名/编码（空格 AND）")] = None,
-    voucher_ids: Annotated[Optional[list[int]], Field(max_length=200, description="按凭证 id 批量精确反查（最多 200）")] = None,
+    voucher_ids: Annotated[Optional[list[DbId]], Field(max_length=200, description="按凭证 id 批量精确反查（最多 200）")] = None,
     min_amount: Annotated[Optional[Union[str, Decimal]], Field(description="单条分录金额下界")] = None,
     max_amount: Annotated[Optional[Union[str, Decimal]], Field(description="单条分录金额上界")] = None,
     match_abs_amount: Annotated[bool, Field(description="true=按金额绝对值匹配（含红字）")] = False,
@@ -981,7 +983,15 @@ def search_vouchers(
 
     wanted_vids: Optional[list[int]] = None
     if voucher_ids is not None:
-        wanted_vids = list(dict.fromkeys(int(v) for v in voucher_ids if v is not None))
+        wanted_vids = []
+        for raw_vid in voucher_ids:
+            if raw_vid is None:
+                continue
+            voucher_id = int(raw_vid)
+            if not 1 <= voucher_id <= DB_INT_MAX:
+                raise McpBadRequest("凭证编号超出数据库整数范围")
+            wanted_vids.append(voucher_id)
+        wanted_vids = list(dict.fromkeys(wanted_vids))
         if len(wanted_vids) > 200:
             raise McpBadRequest("voucher_ids 单次最多传 200 个凭证 id")
 
