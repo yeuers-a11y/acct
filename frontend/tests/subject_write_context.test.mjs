@@ -179,9 +179,10 @@ function makeImportHarness() {
       props, step, file, result, committed, previewing, committing,
       targetBookId, targetYear, canCommit, api, ElMessageBox, ElMessage, emit,
     } = deps
+    let alive = true
     let importSeq = 0
     ${['preview', 'beforeClose', 'commit', 'reset'].map((name) => grabFn(name, IMPORT)).join('\n')}
-    return { preview, beforeClose, commit, reset }
+    return { preview, beforeClose, commit, reset, unmount() { alive = false } }
   `)({
     ...state,
     targetBookId,
@@ -441,6 +442,73 @@ await test('覆盖请求在途切换账套时仍写原目标，但不完成或�
   assert.equal(harness.calls.emits, 0)
   assert.equal(harness.committing.value, false)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('科目导入预览离页后不再推进已卸载弹窗', async () => {
+  const harness = makeImportHarness()
+  const originalResult = harness.result.value
+  const running = harness.preview()
+  harness.unmount()
+  harness.previewGate.resolve({ ok: true, current: { can_overwrite: true } })
+  await running
+
+  assert.equal(harness.step.value, 'upload')
+  assert.equal(harness.result.value, originalResult)
+  assert.equal(harness.previewing.value, false)
+})
+
+await test('覆盖确认框等待期间离页，不再发出删除并覆盖科目的请求', async () => {
+  const harness = makeImportHarness()
+  harness.step.value = 'preview'
+  const running = harness.commit()
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开覆盖确认框')
+  harness.unmount()
+  harness.confirmGate.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.importGate.resolve({ deleted: 1, created: 2, code_rule: '4-2-2' })
+  await running
+
+  assert.equal(harness.calls.imports.length, 0)
+  assert.equal(harness.step.value, 'preview')
+  assert.equal(harness.calls.emits, 0)
+  assert.equal(harness.committing.value, false)
+})
+
+await test('覆盖导入请求离页后不再进入完成态或通知当前页面', async () => {
+  const harness = makeImportHarness()
+  harness.step.value = 'preview'
+  const running = harness.commit()
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开覆盖确认框')
+  harness.confirmGate.resolve()
+  await waitUntil(() => harness.calls.imports.length === 1, '没有发出覆盖导入')
+  harness.unmount()
+  harness.importGate.resolve({ deleted: 1, created: 2, code_rule: '4-2-2' })
+  await running
+
+  assert.notEqual(harness.step.value, 'done')
+  assert.equal(harness.calls.emits, 0)
+  assert.equal(harness.committing.value, false)
+})
+
+await test('覆盖导入请求离页且目标已变时，不再弹原账套成功提示', async () => {
+  const harness = makeImportHarness()
+  harness.step.value = 'preview'
+  const running = harness.commit()
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开覆盖确认框')
+  harness.confirmGate.resolve()
+  await waitUntil(() => harness.calls.imports.length === 1, '没有发出覆盖导入')
+  harness.unmount()
+  harness.props.bookId = 8
+  harness.importGate.resolve({ deleted: 1, created: 2, code_rule: '4-2-2' })
+  await running
+
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.calls.emits, 0)
+  assert.equal(harness.committing.value, false)
+})
+
+await test('科目导入弹窗卸载钩子会停止迟到回包副作用', () => {
+  assert.match(IMPORT, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 console.log('== 科目树 ==')

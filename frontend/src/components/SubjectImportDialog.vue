@@ -122,7 +122,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, Refresh, UploadFilled, View } from '@element-plus/icons-vue'
 import * as api from '@/api/subject'
@@ -167,6 +167,11 @@ const previewing = ref(false)
 const committing = ref(false)
 /** 一次上传、预览、确认都属于同一份导入会话；关闭重开或换目标后旧晚回作废。 */
 let importSeq = 0
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 const visibleErrors = computed(() => (result.value.errors || []).slice(0, 12))
 const previewRows = computed(() => (result.value.subjects || []).slice(0, 250))
@@ -195,7 +200,7 @@ function onFile(uploadFile) {
 }
 
 async function preview() {
-  if (!file.value || previewing.value || committing.value) return
+  if (!alive || !file.value || previewing.value || committing.value) return
   const seq = ++importSeq
   const bookId = targetBookId.value
   const year = targetYear.value
@@ -203,7 +208,7 @@ async function preview() {
   previewing.value = true
   try {
     const parsed = await api.previewSubjectImport(bookId, selectedFile, year)
-    if (seq !== importSeq || file.value !== selectedFile
+    if (!alive || seq !== importSeq || file.value !== selectedFile
       || targetBookId.value !== bookId || targetYear.value !== year) return
     result.value = parsed
     step.value = 'preview'
@@ -215,7 +220,7 @@ async function preview() {
 }
 
 async function commit() {
-  if (previewing.value || committing.value || !canCommit.value) return
+  if (!alive || previewing.value || committing.value || !canCommit.value) return
   const seq = ++importSeq
   const bookId = targetBookId.value
   const year = targetYear.value
@@ -239,6 +244,10 @@ async function commit() {
     if (seq === importSeq) committing.value = false
     return
   }
+  if (!alive) {
+    if (seq === importSeq) committing.value = false
+    return
+  }
   if (seq !== importSeq || file.value !== selectedFile
     || targetBookId.value !== bookId || targetYear.value !== year) {
     ElMessage.warning('账套、年度或文件已变化，未执行覆盖导入')
@@ -247,6 +256,7 @@ async function commit() {
   }
   try {
     const imported = await api.importSubjects(bookId, selectedFile, year)
+    if (!alive) return
     if (seq !== importSeq || file.value !== selectedFile
       || targetBookId.value !== bookId || targetYear.value !== year) {
       ElMessage.success('原账套的科目表已覆盖导入')
