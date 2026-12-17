@@ -134,6 +134,19 @@ def test_加行时超大缩进按既有范围夹取(client, auth, db, book, tpl)
     assert row.indent == 6
 
 
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("rows", {"row_no": 2147483648}),
+    ("cols", {"col_no": 2147483648}),
+])
+def test_加行加列的越界序号返回422(client, auth, book, tpl, kind, payload):
+    r = client.post(
+        f"/api/reports/templates/{tpl}/{kind}?book_id={book.id}",
+        headers=auth,
+        json=payload,
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_加行加列的字段名与语义没有变(client, auth, db, book, tpl):
     """前端 ``ReportView.vue`` 只发 ``{row_no, label}`` / ``{col_no, label}``。
 

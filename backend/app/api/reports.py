@@ -572,7 +572,7 @@ class ReportRowAddIn(BaseModel):
 
     #: 插在第几行。不给就插到最后一行之后（与原来 ``payload.get("row_no")
     #: or 默认值`` 的口径一致：0 也当没给）。
-    row_no: Optional[int] = None
+    row_no: Optional[DbInt] = None
     label: Optional[str] = None
     indent: int = 0
     bold: bool = False
@@ -587,7 +587,7 @@ class ReportColAddIn(BaseModel):
     ``width`` 不给时用默认列宽 140。
     """
 
-    col_no: Optional[int] = None
+    col_no: Optional[DbInt] = None
     label: Optional[str] = None
     #: 取数口径。不给就沿用左边最近的那个数值列。
     kind: Optional[str] = None
