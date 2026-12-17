@@ -4,6 +4,7 @@
     :title="`账套初始化 · ${year} 年度`"
     width="620px"
     :close-on-click-modal="false"
+    :before-close="beforeClose"
     @closed="reset"
   >
     <div class="muted mb">{{ initSummaryText }}</div>
@@ -150,17 +151,20 @@ const footerAction = computed(() => initFooterAction(init.value))
 const footerLabel = computed(() => FOOTER_LABEL[footerAction.value])
 
 /** 打开时拉一份最新的，任一步做完再刷新 —— 父组件拿账套列表那份可能已经过期 */
+let refreshSeq = 0
 async function refresh() {
   if (actionBusy.value) return false
   const bookId = targetId.value
   const currentYear = year.value
   if (!bookId || !currentYear) return false
+  const seq = ++refreshSeq
   actionBusy.value = true
   try {
     const loaded = await store.loadInit(bookId, currentYear)
+    if (seq !== refreshSeq) return false
     return !!loaded && targetId.value === bookId && year.value === currentYear
   } finally {
-    actionBusy.value = false
+    if (seq === refreshSeq) actionBusy.value = false
   }
 }
 
@@ -168,6 +172,11 @@ watch(visible, (open) => {
   if (!open) return
   void refresh()
 })
+
+function beforeClose(done) {
+  if (actionBusy.value) return
+  done()
+}
 
 /**
  * 底部主按钮的三种去向。
@@ -195,6 +204,7 @@ function close() {
 }
 
 function reset() {
+  ++refreshSeq
   actionBusy.value = false
   keeping.value = false
   skipping.value = false

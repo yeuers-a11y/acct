@@ -120,10 +120,11 @@ function makeHarness(handlers = {}) {
       navigating, actionBusy, importVisible, visible, FOOTER_DONE,
       FOOTER_OPENINGS, store, router, api, ElMessage, ElMessageBox, emit,
     } = deps
-    ${['refresh', 'onFooterClick', 'close', 'reset', 'keepChart',
+    let refreshSeq = 0
+    ${['refresh', 'beforeClose', 'onFooterClick', 'close', 'reset', 'keepChart',
       'onSubjectsImported', 'skipOpenings', 'goOpenings'].map(grabFn).join('\n')}
     return {
-      refresh, onFooterClick, close, reset, keepChart, onSubjectsImported,
+      refresh, beforeClose, onFooterClick, close, reset, keepChart, onSubjectsImported,
       skipOpenings, goOpenings,
     }
   `)(state)
@@ -167,6 +168,43 @@ await test('刷新在途时所有写入口都让路，结束后恢复且只发�
   assert.equal(await running, true)
   assert.equal(page.actionBusy.value, false)
   assert.equal(page.calls.loads.length, 1)
+})
+
+await test('忙碌期间不能从关闭入口离开，完成后恢复关闭', async () => {
+  const reply = deferred()
+  const page = makeHarness({ loadInit: () => reply.promise })
+  const running = page.functions.refresh()
+  let closed = 0
+  page.functions.beforeClose(() => { closed += 1 })
+  assert.equal(closed, 0)
+
+  reply.resolve({ book_id: 7, year: 2026 })
+  await running
+  page.functions.beforeClose(() => { closed += 1 })
+  assert.equal(closed, 1)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('关闭重开后旧读取晚回，不能释放新读取的入口锁', async () => {
+  const oldReply = deferred()
+  const newReply = deferred()
+  let loads = 0
+  const page = makeHarness({
+    loadInit: () => (++loads === 1 ? oldReply.promise : newReply.promise),
+  })
+  const oldRun = page.functions.refresh()
+  page.functions.reset()
+  const newRun = page.functions.refresh()
+  assert.equal(page.actionBusy.value, true)
+
+  oldReply.resolve({ book_id: 7, year: 2026 })
+  assert.equal(await oldRun, false)
+  assert.equal(page.actionBusy.value, true)
+  assert.equal(await page.functions.keepChart(), false)
+
+  newReply.resolve({ book_id: 7, year: 2026 })
+  assert.equal(await newRun, true)
+  assert.equal(page.actionBusy.value, false)
 })
 
 await test('沿用科目表固定目标并在成功后回写，失败同样释放状态', async () => {
@@ -259,6 +297,7 @@ await test('科目导入完成只回刷点击时的目标，刷新失败不误�
 })
 
 await test('模板控件在统一入口锁下禁用，写按钮显示各自加载态', () => {
+  assert.match(PAGE, /:before-close="beforeClose"/)
   assert.match(PAGE, /:disabled="!canImport \|\| actionBusy"/)
   assert.match(PAGE, /<el-button :loading="keeping" :disabled="!canKeep \|\| actionBusy"/)
   assert.match(PAGE, /<el-button type="primary" :loading="navigating" :disabled="actionBusy" @click="goOpenings">/)
