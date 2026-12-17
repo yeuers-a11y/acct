@@ -129,10 +129,22 @@ t('**行为**：体检请求失败 → RENUM 被按住，执行时并说清楚�
     const strategy = deps.strategy
     const loading = deps.loading
     const plan = deps.plan
+    const planContext = deps.planContext
+    const runCheck = deps.runCheck
+    const isCheckStale = deps.isCheckStale
+    const invalidateCheck = deps.invalidateCheck
+    const runPreview = deps.runPreview
+    const isPreviewStale = deps.isPreviewStale
+    const invalidatePreview = deps.invalidatePreview
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
+    ${grabFn('currentContext', src)}
+    ${grabFn('sameContext', src)}
+    ${grabFn('samePlanContext', src)}
     ${grabFn('payload', src)}
+    ${grabFn('clearPlan', src)}
     ${grabFn('loadCheck', src)}
+    ${grabFn('loadPlan', src)}
     ${grabFn('preview', src)}
     return { loadCheck, preview }
   `)
@@ -150,6 +162,13 @@ t('**行为**：体检请求失败 → RENUM 被按住，执行时并说清楚�
     strategy: { value: 'RENUM' },
     loading: { value: false },
     plan: { value: null },
+    planContext: { value: null },
+    runCheck: async (task) => task(),
+    isCheckStale: () => false,
+    invalidateCheck: () => {},
+    runPreview: async (task) => task(),
+    isPreviewStale: () => false,
+    invalidatePreview: () => {},
     voucherApi: {
       voucherPeriodCheck: async () => { throw new Error('500') },
       organizePreview: async () => { calls.preview++; return { total_changed: 0, total_gaps: 0 } },
@@ -181,8 +200,13 @@ t('体检成功 → checkFailed 归位', async () => {
     const strategy = deps.strategy
     const loading = deps.loading
     const plan = deps.plan
+    const runCheck = deps.runCheck
+    const isCheckStale = deps.isCheckStale
+    const invalidateCheck = deps.invalidateCheck
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
+    ${grabFn('currentContext', src)}
+    ${grabFn('sameContext', src)}
     ${grabFn('payload', src)}
     ${grabFn('loadCheck', src)}
     return loadCheck
@@ -197,6 +221,9 @@ t('体检成功 → checkFailed 归位', async () => {
     strategy: { value: 'KEEP' },
     loading: { value: false },
     plan: { value: null },
+    runCheck: async (task) => task(),
+    isCheckStale: () => false,
+    invalidateCheck: () => {},
     voucherApi: { voucherPeriodCheck: async () => ({ time_out_of_order: [] }) },
     ElMessage: { warning: () => {}, success: () => {} },
   }

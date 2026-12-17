@@ -15,6 +15,7 @@ export const STALE = Symbol('stale-response')
  *   · views/ledger/BalanceSheet.vue    'ledger/balance'
  *   · views/report/ReportView.vue      'report/render'
  *   · views/voucher/VoucherList.vue    'voucher/list'
+ *   · views/voucher/VoucherOrganize.vue 'voucher/organize-check / preview'
  *   · views/voucher/InvoiceImport.vue  'invoice/page'
  *   · views/system/AuditLog.vue        'system/audit'
  *   · views/subject/SubjectTree.vue    'subject/tree'
@@ -117,8 +118,17 @@ export function useLatestLoad(key) {
     }
   }
 
-  /** 把在途的一趟直接作废（换账套时把上一个人的表抹干净用）。 */
-  function invalidate() { ++seq; error.value = '' }
+  /**
+   * 把在途的一趟直接作废（换账套时把上一个人的表抹干净用）。
+   *
+   * 被作废的旧 `finally` 已经无权再碰状态；这里必须顺手熄灯，否则调用方若
+   * 没有马上开始下一趟，loading 会一直亮到下一次请求结束。
+   */
+  function invalidate() {
+    ++seq
+    loading.value = false
+    error.value = ''
+  }
 
   const isStale = (v) => v === STALE
 

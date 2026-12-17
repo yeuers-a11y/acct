@@ -117,6 +117,13 @@ function organize(over = {}) {
     strategy: { value: 'RENUM' },
     loading: { value: false },
     plan: { value: null },
+    planContext: { value: null },
+    runCheck: async (task) => task(),
+    isCheckStale: () => false,
+    invalidateCheck: () => {},
+    runPreview: async (task) => task(),
+    isPreviewStale: () => false,
+    invalidatePreview: () => {},
     voucherApi: {
       voucherPeriodCheck: async () => { calls.check++; return { time_out_of_order: [] } },
       organizePreview: async () => { calls.preview++; return { total_changed: 0, total_gaps: 0 } }
@@ -136,14 +143,26 @@ function organize(over = {}) {
     const strategy = deps.strategy
     const loading = deps.loading
     const plan = deps.plan
+    const planContext = deps.planContext
+    const runCheck = deps.runCheck
+    const isCheckStale = deps.isCheckStale
+    const invalidateCheck = deps.invalidateCheck
+    const runPreview = deps.runPreview
+    const isPreviewStale = deps.isPreviewStale
+    const invalidatePreview = deps.invalidatePreview
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
     ${grabComputed('checkState', ORGANIZE)}
     ${grabComputed('hasOrderIssue', ORGANIZE)}
     ${grabComputed('outOfOrder', ORGANIZE)}
     ${grabComputed('renumBlocked', ORGANIZE)}
+    ${grabFn('currentContext', ORGANIZE)}
+    ${grabFn('sameContext', ORGANIZE)}
+    ${grabFn('samePlanContext', ORGANIZE)}
     ${grabFn('payload', ORGANIZE)}
+    ${grabFn('clearPlan', ORGANIZE)}
     ${grabFn('loadCheck', ORGANIZE)}
+    ${grabFn('loadPlan', ORGANIZE)}
     ${grabFn('preview', ORGANIZE)}
     return { checkState, hasOrderIssue, outOfOrder, renumBlocked, loadCheck, preview }`)
   const fns = factory(deps)

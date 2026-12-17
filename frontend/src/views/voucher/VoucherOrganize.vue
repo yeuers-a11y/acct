@@ -122,6 +122,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Select } from '@element-plus/icons-vue'
 import * as voucherApi from '@/api/voucher'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
 
@@ -140,7 +141,19 @@ const { restore } = useUrlConditions({
   strategy: { ref: strategy, type: 'str', def: 'SORT_DATE' },
 })
 const plan = ref(null)
-const loading = ref(false)
+/** 当前方案对应的账套、期间和策略；确认执行时只能使用这一份上下文。 */
+const planContext = ref(null)
+const {
+  run: runCheck,
+  isStale: isCheckStale,
+  invalidate: invalidateCheck,
+} = useLatestLoad('voucher/organize-check')
+const {
+  loading,
+  run: runPreview,
+  isStale: isPreviewStale,
+  invalidate: invalidatePreview,
+} = useLatestLoad('voucher/organize-preview')
 const applying = ref(false)
 /** 当前范围的「整理就绪」体检：断号 + 时序。决定「按当前顺序重新编号」能不能用。 */
 const check = ref(null)
@@ -192,27 +205,73 @@ function sourceLabel(s) {
 /** 只整理顶栏那个期间。「整个账套」这个范围撤了：
  *  改号是会把已经打印出来的纸质凭证作废重印的操作，横跨十二个月一起改，
  *  没人会在看都没看全的时候点确认。范围还是由顶栏的年月决定。 */
-function payload() {
-  return { period_id: store.periodId, strategy: strategy.value }
+function currentContext() {
+  return { bookId: store.bookId, periodId: store.periodId, strategy: strategy.value }
+}
+
+function sameContext(context) {
+  return context.bookId === store.bookId && context.periodId === store.periodId
+}
+
+function samePlanContext(context) {
+  return sameContext(context) && context.strategy === strategy.value
+}
+
+function payload(context = currentContext()) {
+  return { period_id: context.periodId, strategy: context.strategy }
+}
+
+/** 清掉当前方案，同时也作废还在路上的预览；旧结果不能再被点成新操作。 */
+function clearPlan() {
+  plan.value = null
+  planContext.value = null
+  invalidatePreview()
 }
 
 async function loadCheck() {
-  if (!store.bookId || !store.periodId) { check.value = null; checkFailed.value = false; return }
+  const context = currentContext()
+  if (!context.bookId || !context.periodId) {
+    invalidateCheck()
+    check.value = null
+    checkFailed.value = false
+    return
+  }
   // **在途也是一个状态**：这一档下 RENUM 不给用（审计 N5），
   // 页面上要看得见「体检还在跑」，不能让人以为已经查过了。
   check.value = { __state: 'loading' }
   checkFailed.value = false
   try {
+    const result = await runCheck(() =>
+      voucherApi.voucherPeriodCheck(context.bookId, context.periodId))
+    if (isCheckStale(result) || !sameContext(context)) return
     check.value = {
       __state: 'ok',
-      ...await voucherApi.voucherPeriodCheck(store.bookId, store.periodId)
+      ...result
     }
     checkFailed.value = false
   } catch {
+    // 账套/期间已经换走时，旧请求失败不能给新范围贴上「体检失败」。
+    if (!sameContext(context)) return
     // 失败**不等于**「没有时序问题」—— 见 checkFailed 的说明。
     check.value = { __state: 'failed' }
     checkFailed.value = true
   }
+}
+
+async function loadPlan(context, { announce = true } = {}) {
+  const next = await runPreview(() =>
+    voucherApi.organizePreview(context.bookId, payload(context)))
+  if (isPreviewStale(next) || !samePlanContext(context)) return false
+  plan.value = next
+  planContext.value = context
+  if (announce) {
+    if (next.total_changed === 0 && next.total_gaps === 0) {
+      ElMessage.success('号段连续，无需整理')
+    } else if (next.total_gaps > 0 && next.total_changed === 0) {
+      ElMessage.warning(`发现 ${next.total_gaps} 个断号`)
+    }
+  }
+  return true
 }
 
 async function preview() {
@@ -229,19 +288,17 @@ async function preview() {
         : st === 'idle'
           ? '还没做体检，不知道时序对不对，先等体检结果再整理'
           : '这个月的凭证号和日期对不上，请改用「按日期升序重排并编号」')
+    clearPlan()
     return
   }
-  loading.value = true
-  try {
-    plan.value = await voucherApi.organizePreview(store.bookId, payload())
-    if (plan.value.total_changed === 0 && plan.value.total_gaps === 0) {
-      ElMessage.success('号段连续，无需整理')
-    } else if (plan.value.total_gaps > 0 && plan.value.total_changed === 0) {
-      ElMessage.warning(`发现 ${plan.value.total_gaps} 个断号`)
-    }
-  } finally {
-    loading.value = false
+  const context = currentContext()
+  if (!context.bookId || !context.periodId) {
+    clearPlan()
+    return
   }
+  // 新方案返回前不能继续拿上一份方案执行；预览失败后也不该保留旧方案。
+  clearPlan()
+  await loadPlan(context)
 }
 
 // 打开页面先体检一次；换了期间/账套要重测 —— 上个月的结论不能拿来管这个月
@@ -250,10 +307,19 @@ onMounted(() => {
   restore()
   loadCheck()
 })
-watch(() => [store.bookId, store.periodId], loadCheck)
+watch(() => [store.bookId, store.periodId], () => {
+  clearPlan()
+  loadCheck()
+})
+watch(strategy, clearPlan)
 
 async function apply() {
-  if (!plan.value?.total_changed) return
+  if (applying.value) return
+  const context = planContext.value ? { ...planContext.value } : null
+  if (!context || !plan.value?.total_changed || !samePlanContext(context)) {
+    clearPlan()
+    return
+  }
   try {
     await ElMessageBox.confirm(
       `将修改 ${plan.value.total_changed} 张凭证的编号。改号后已经打印的纸质凭证会与系统不一致，确定继续吗？`,
@@ -263,11 +329,29 @@ async function apply() {
   } catch {
     return
   }
+  // 确认框打开期间切换账套、期间或策略，都不能把刚才看到的旧方案提交出去。
+  if (!samePlanContext(context)) {
+    clearPlan()
+    return
+  }
   applying.value = true
   try {
-    const res = await voucherApi.organize(store.bookId, payload())
+    const res = await voucherApi.organize(context.bookId, payload(context))
     ElMessage.success(`已整理 ${res.total_changed} 张凭证`)
-    await preview()
+    if (planContext.value?.bookId === context.bookId
+      && planContext.value?.periodId === context.periodId
+      && planContext.value?.strategy === context.strategy) {
+      clearPlan()
+    }
+    // 已成功落库的请求不能因页面上下文已经切走，再把结果带进新页面。
+    if (!samePlanContext(context)) return
+    try {
+      await loadPlan(context)
+    } catch {
+      if (samePlanContext(context)) {
+        ElMessage.warning(`已整理 ${res.total_changed} 张凭证，但最新方案刷新失败，请重新查看方案`)
+      }
+    }
   } finally {
     applying.value = false
   }
