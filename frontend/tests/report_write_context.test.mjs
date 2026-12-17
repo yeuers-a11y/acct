@@ -300,5 +300,61 @@ await test('公式保存在途时，插删行列入口直接拒绝', async () =>
   assert.equal(state.structureBusy.value, false)
 })
 
+await test('行样式写入在途时，结构操作与第二次样式点击都不会发出', async () => {
+  const gate = deferred()
+  const updates = []
+  const state = sharedState()
+  state.api = {
+    ...state.api,
+    updateRow(...args) {
+      updates.push(args)
+      return gate.promise
+    },
+  }
+  const { toggleRow, insertRow } = buildFunctions([
+    'withStructureBusy', 'toggleRow', 'insertRow',
+  ], state)
+
+  const saving = toggleRow({ row_no: 5, indent: 0 }, 'indent', 1)
+  assert.equal(state.reportWriteBusy.value, true)
+  await insertRow(2)
+  await toggleRow({ row_no: 5, indent: 1 }, 'bold')
+
+  assert.equal(state.calls.addRows.length, 0, '在途时仍发出了插行请求')
+  assert.equal(updates.length, 1, '同一行样式被重复提交')
+  assert.deepEqual(updates[0], [11, 5, { indent: 1 }, 7])
+
+  gate.resolve({})
+  await saving
+  assert.equal(state.reportWriteBusy.value, false)
+  assert.equal(state.calls.loads.length, 1)
+})
+
+await test('行样式写入失败后释放共用的写锁', async () => {
+  const gate = deferred()
+  const state = sharedState()
+  state.api = {
+    ...state.api,
+    updateRow: () => gate.promise,
+  }
+  const { toggleRow } = buildFunctions(['withStructureBusy', 'toggleRow'], state)
+
+  const saving = toggleRow({ row_no: 5, bold: false }, 'bold')
+  gate.reject(new Error('保存失败'))
+  await assert.rejects(saving, /保存失败/)
+
+  assert.equal(state.structureBusy.value, false)
+  assert.equal(state.reportWriteBusy.value, false)
+})
+
+await test('行样式按钮在共用写锁期间全部禁用', () => {
+  const clicks = [...SRC.matchAll(/@click="toggleRow\(/g)]
+  assert.equal(clicks.length, 4)
+  for (const click of clicks) {
+    const start = SRC.lastIndexOf('<el-button', click.index)
+    assert.match(SRC.slice(start, click.index), /:disabled="reportWriteBusy/)
+  }
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  report_write_context: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

@@ -1158,13 +1158,15 @@ async function saveSideLabel(row, side, label) {
 }
 
 async function toggleRow(row, field, delta = null) {
-  const context = currentReportSelection()
-  const payload = {}
-  if (field === 'indent') payload.indent = Math.max(0, (row.indent || 0) + delta)
-  else payload[field] = !row[field]
-  await api.updateRow(context.templateId, row.row_no, payload, context.bookId)
-  if (!sameReportSelection(context)) return
-  await load()
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    const payload = {}
+    if (field === 'indent') payload.indent = Math.max(0, (row.indent || 0) + delta)
+    else payload[field] = !row[field]
+    await api.updateRow(context.templateId, row.row_no, payload, context.bookId)
+    if (!sameReportSelection(context)) return
+    await load()
+  })
 }
 
 // ------------------------------------------------------------------ 列操作

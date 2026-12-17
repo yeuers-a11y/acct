@@ -234,22 +234,21 @@ t('体检成功 → checkFailed 归位', async () => {
 // ======================================================= §3.30 报表设计模式
 console.log('== §3.30 报表设计的插行/删行不能并发 ==')
 
-t('四个结构动作共用一个 busy，且有早退', () => {
+t('结构动作与行样式共用一个写锁，且有早退', () => {
   const s = scriptOf(REPORT)
   assert.match(s, /const structureBusy = ref\(false\)/)
   const fn = grabFn('withStructureBusy', s)
-  assert.match(fn, /if \(structureBusy\.value\) return/)
-  for (const name of ['insertRow', 'removeRow', 'insertCol', 'removeCol']) {
+  assert.match(fn, /if \(reportWriteBusy\.value\) return/)
+  for (const name of ['insertRow', 'removeRow', 'insertCol', 'removeCol', 'toggleRow']) {
     assert.match(grabFn(name, s), /withStructureBusy\(/, `${name} 没走 withStructureBusy`)
   }
 })
 
 t('执行期间相关按钮是灰的', () => {
-  const hits = REPORT.match(/:disabled="structureBusy"/g) || []
-  assert.equal(hits.length, 5, `结构按钮有 ${hits.length} 处被按住（应为 5：插行/删行各两处 + 插列/删列）`)
   // 四个结构动作各自的按钮都要按住
   for (const op of ['insertCol', 'removeCol', 'insertRow', 'removeRow']) {
-    const line = REPORT.split('\n').find(l => l.includes(`:disabled="structureBusy"`) && l.includes(op))
+    const line = REPORT.split('\n').find(
+      l => l.includes(':disabled="reportWriteBusy') && l.includes(op))
     assert.ok(line, `${op} 的按钮没被按住`)
   }
 })
@@ -263,6 +262,10 @@ t('**行为**：双击「＋行」只发一次 POST', async () => {
     const ElMessage = deps.ElMessage
     const templateId = deps.templateId
     const store = deps.store
+    const reportWriteBusy = deps.reportWriteBusy
+    let viewAlive = true
+    ${grabFn('currentReportSelection', s)}
+    ${grabFn('sameReportSelection', s)}
     ${grabFn('withStructureBusy', s)}
     ${grabFn('insertRow', s)}
     return insertRow
@@ -270,13 +273,15 @@ t('**行为**：双击「＋行」只发一次 POST', async () => {
   let release
   const gate = new Promise((r) => { release = r })
   const calls = { addRow: 0, load: 0 }
+  const structureBusy = { value: false }
   const deps = {
-    structureBusy: { value: false },
+    structureBusy,
     api: { addRow: async () => { calls.addRow++; await gate } },
     load: async () => { calls.load++ },
     ElMessage: { success: () => {} },
     templateId: { value: 5 },
     store: { bookId: 7 },
+    reportWriteBusy: { get value() { return structureBusy.value } },
   }
   const insertRow = factory(deps)
   const p1 = insertRow(3)
