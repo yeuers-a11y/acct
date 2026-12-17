@@ -164,6 +164,8 @@ const result = ref({ errors: [], subjects: [], total: 0, current: {} })
 const committed = ref({ deleted: 0, created: 0, code_rule: '' })
 const previewing = ref(false)
 const committing = ref(false)
+/** 一次上传、预览、确认都属于同一份导入会话；关闭重开或换目标后旧晚回作废。 */
+let importSeq = 0
 
 const visibleErrors = computed(() => (result.value.errors || []).slice(0, 12))
 const previewRows = computed(() => (result.value.subjects || []).slice(0, 250))
@@ -192,44 +194,77 @@ function onFile(uploadFile) {
 }
 
 async function preview() {
-  if (!file.value) return
+  if (!file.value || previewing.value || committing.value) return
+  const seq = ++importSeq
+  const bookId = targetBookId.value
+  const year = targetYear.value
+  const selectedFile = file.value
   previewing.value = true
   try {
-    result.value = await api.previewSubjectImport(targetBookId.value, file.value, targetYear.value)
+    const parsed = await api.previewSubjectImport(bookId, selectedFile, year)
+    if (seq !== importSeq || file.value !== selectedFile
+      || targetBookId.value !== bookId || targetYear.value !== year) return
+    result.value = parsed
     step.value = 'preview'
+  } catch {
+    // 接口失败由请求拦截器说明原因，保留上传页方便重试。
   } finally {
-    previewing.value = false
+    if (seq === importSeq) previewing.value = false
   }
 }
 
 async function commit() {
-  const remap = result.value.current?.opening_remap
-    ? `该年度已有 ${result.value.current.opening_count} 条期初余额，导入后会按科目编码搬到新科目上；`
+  if (previewing.value || committing.value || !canCommit.value) return
+  const seq = ++importSeq
+  const bookId = targetBookId.value
+  const year = targetYear.value
+  const selectedFile = file.value
+  const preview = result.value
+  committing.value = true
+  const remap = preview.current?.opening_remap
+    ? `该年度已有 ${preview.current.opening_count} 条期初余额，导入后会按科目编码搬到新科目上；`
       + `新科目表里没有的编码若还有余额，导入会被拒绝并列出差异。`
     : ''
   try {
     await ElMessageBox.confirm(
-      `确认覆盖 ${result.value.current.year ?? targetYear.value} 年度的科目表？`
-      + `这会删除该年度的 ${result.value.current.subject_count} 个旧科目并导入 `
-      + `${result.value.total} 个科目。${remap}`
+      `确认覆盖 ${preview.current.year ?? year} 年度的科目表？`
+      + `这会删除该年度的 ${preview.current.subject_count} 个旧科目并导入 `
+      + `${preview.total} 个科目。${remap}`
       + `该操作只适用于该年度还没有凭证和分录的时候。`,
       '确认覆盖导入',
       { type: 'warning', confirmButtonText: '确认覆盖', cancelButtonText: '返回检查' }
     )
   } catch {
+    if (seq === importSeq) committing.value = false
     return
   }
-  committing.value = true
+  if (seq !== importSeq || file.value !== selectedFile
+    || targetBookId.value !== bookId || targetYear.value !== year) {
+    ElMessage.warning('账套、年度或文件已变化，未执行覆盖导入')
+    if (seq === importSeq) committing.value = false
+    return
+  }
   try {
-    committed.value = await api.importSubjects(targetBookId.value, file.value, targetYear.value)
+    const imported = await api.importSubjects(bookId, selectedFile, year)
+    if (seq !== importSeq || file.value !== selectedFile
+      || targetBookId.value !== bookId || targetYear.value !== year) {
+      ElMessage.success('原账套的科目表已覆盖导入')
+      return
+    }
+    committed.value = imported
     step.value = 'done'
     emit('imported')
+  } catch {
+    // 接口失败由请求拦截器说明原因，停留当前预览以便重新确认。
   } finally {
-    committing.value = false
+    if (seq === importSeq) committing.value = false
   }
 }
 
 function reset() {
+  ++importSeq
+  previewing.value = false
+  committing.value = false
   step.value = 'upload'
   file.value = null
   result.value = { errors: [], subjects: [], total: 0, current: {} }

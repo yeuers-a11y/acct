@@ -143,6 +143,9 @@ function makeEnv() {
       confirm: async (msg, title) => { calls.confirm.push([msg, title]) },
     },
     store: { bookId: 7 },
+    year: { value: 2026 },
+    ledgerCache: { invalidateBook() {} },
+    notifyBookChanged() {},
     load: async () => { calls.load++ },
     // 写动作之后走这个口子：作废本地副本 + 通知别的页面 + 重载树
     // （它内部会调 load()，这里用同一个计数，断言不用改）。
@@ -156,6 +159,9 @@ function makeEnv() {
     const ElMessage = deps.ElMessage
     const ElMessageBox = deps.ElMessageBox
     const store = deps.store
+    const year = deps.year
+    const ledgerCache = deps.ledgerCache
+    const notifyBookChanged = deps.notifyBookChanged
     const load = deps.load
     const onSubjectsChanged = deps.onSubjectsChanged
     ${src}

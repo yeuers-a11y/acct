@@ -74,8 +74,8 @@
          @saved="load" 把树重载一遍 —— 新科目要立刻出现在表里，
          下一个号也才接得上（接号看的是树里同级最大的那个号）。 -->
     <SubjectFormDialog v-model="visible" :tree="tree" :parent-id="parentId" :year="year"
-                       continuous @saved="onSubjectsChanged" />
-    <SubjectEditDialog v-model="editVisible" :subject="editingSubject" @saved="onSubjectsChanged" />
+                       continuous @saved="onSubjectsChanged()" />
+    <SubjectEditDialog v-model="editVisible" :subject="editingSubject" @saved="onSubjectsChanged()" />
     <SubjectImportDialog v-model="importVisible" :year="year" @imported="onImported" />
   </div>
 </template>
@@ -364,10 +364,12 @@ const hitCount = computed(() => {
 })
 
 async function load() {
-  if (!store.bookId || !year.value) return
+  const bookId = store.bookId
+  const targetYear = year.value
+  if (!bookId || !targetYear) return
   let d
   try {
-    d = await run(() => api.subjectTree(store.bookId, { year: year.value }))
+    d = await run(() => api.subjectTree(bookId, { year: targetYear }))
   } catch (e) {
     // 加载失败**不是**「没有科目」：这两件事在页面上长得一模一样。
     // 拦截器已经弹过提示了，这里只要别让它变成一个没人接的 rejection ——
@@ -375,7 +377,7 @@ async function load() {
     return
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「树上还是旧账套的科目」。
-  if (isStale(d)) return
+  if (isStale(d) || store.bookId !== bookId || year.value !== targetYear) return
   tree.value = d
 }
 
@@ -392,9 +394,10 @@ async function load() {
  * · ``notifyBookChanged`` —— 告诉同浏览器别的标签页，以及别的设备
  *   （靠版本轮询那条路）。
  */
-async function onSubjectsChanged() {
-  ledgerCache.invalidateBook(store.bookId)
-  notifyBookChanged(store.bookId, 'subject-changed')
+async function onSubjectsChanged(bookId = store.bookId, targetYear = year.value) {
+  ledgerCache.invalidateBook(bookId)
+  notifyBookChanged(bookId, 'subject-changed')
+  if (store.bookId !== bookId || year.value !== targetYear) return
   await load()
 }
 
@@ -409,9 +412,12 @@ function openEdit(subject) {
 }
 
 async function onImported() {
+  const bookId = store.bookId
+  const targetYear = year.value
   await store.loadBooks()
-  await onSubjectsChanged()
-  ElMessage.success('科目表已覆盖导入')
+  await onSubjectsChanged(bookId, targetYear)
+  if (store.bookId === bookId && year.value === targetYear) ElMessage.success('科目表已覆盖导入')
+  else ElMessage.success('原账套的科目表已覆盖导入')
 }
 
 /**
@@ -432,23 +438,36 @@ async function withBusy(fn) {
 }
 
 async function remove(row) {
+  const bookId = store.bookId
+  const targetYear = year.value
+  if (!bookId || !targetYear) return
   await withBusy(async () => {
     try {
       await ElMessageBox.confirm(`确认删除科目 ${row.code} ${row.name}？`, '删除', { type: 'warning' })
     } catch {
       return // 用户点了「取消」—— 不是错误
     }
+    if (store.bookId !== bookId || year.value !== targetYear) {
+      ElMessage.warning('账套或年度已切换，未删除原科目')
+      return
+    }
     removingId.value = row.id
     try {
-      await api.deleteSubject(store.bookId, row.id)
+      await api.deleteSubject(bookId, row.id)
     } catch {
       // 拦截器已经弹过原因了（科目已被凭证使用 / 存在下级 / 有期初余额）。
       // 这里吞掉，别让「删除失败」变成一个没人接的 promise rejection ——
       // 否则控制台里躺一条红字，而用户看到的是「已删除」。
       return
     }
+    ledgerCache.invalidateBook(bookId)
+    notifyBookChanged(bookId, 'subject-changed')
+    if (store.bookId !== bookId || year.value !== targetYear) {
+      ElMessage.success('已删除原账套的科目')
+      return
+    }
     ElMessage.success('已删除')
-    await onSubjectsChanged()
+    await load()
   })
 }
 

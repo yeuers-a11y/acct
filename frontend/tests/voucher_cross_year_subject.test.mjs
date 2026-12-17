@@ -199,8 +199,10 @@ t('弹窗收 year，凭证页把它自己的年度传进去', () => {
 })
 
 t('新增科目按传入的年度提交，不是顶栏那一年', () => {
-  assert.ok(/createSubject\([\s\S]{0,300}?year: targetYear\.value/.test(DIALOG_SRC),
+  assert.match(DIALOG_SRC, /const year = targetYear\.value/,
     '新增科目还在按顶栏那一年提交 —— 往年凭证页新增的科目会落到错的那张表上')
+  assert.match(DIALOG_SRC, /createSubject\([\s\S]{0,360}?year,/,
+    '新增科目请求没有带固定下来的年度')
   assert.ok(!/createSubject\([\s\S]{0,300}?year: store\.currentYear/.test(DIALOG_SRC),
     '新增科目还在用 store.currentYear')
 })

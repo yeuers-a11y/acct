@@ -98,8 +98,8 @@ t('科目表页传了 continuous，且保存后重载树', () => {
   assert.match(tag, /\bcontinuous\b/, '科目表页没开连续添加 —— 一次只能建一个')
   // 保存后走 onSubjectsChanged（作废本地副本 + 通知别的页面 + 重载树）——
   // 它内部会调 load()，效果与直接 @saved="load" 一样，另多两件事。
-  assert.match(tag, /@saved="onSubjectsChanged"/, '保存后不重载树 —— 新科目不出现在表里，接号也接不上')
-  const fn = TREE_PAGE.match(/async function onSubjectsChanged\(\)[\s\S]*?\n}/)?.[0] || ''
+  assert.match(tag, /@saved="onSubjectsChanged\(\)"/, '保存后不重载树 —— 新科目不出现在表里，接号也接不上')
+  const fn = TREE_PAGE.match(/async function onSubjectsChanged\([^)]*\)[\s\S]*?\n}/)?.[0] || ''
   assert.match(fn, /await load\(\)/, 'onSubjectsChanged 里没有重载树')
 })
 

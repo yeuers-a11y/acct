@@ -271,19 +271,22 @@ watch(() => form.parent_id, (id) => {
 })
 
 async function submit() {
+  if (saving.value) return
   // 新增科目是个**写**动作。凭证页的科目格在只读时是关着的，但这个弹窗还有
   // 别的入口（科目余额表的「下级」），VIEWER 照样能走到这里 ——
   // 挡在发请求之前，别让人白等一趟 403。
   // 认的是 store 那份写权限白名单，与后端的 ROLES 是同一份名单。
   const bad = validateSubjectForm(store, form, '这个账套是只读的，不能新增科目')
   if (bad !== true) return ElMessage.warning(bad)
+  const bookId = store.bookId
+  const year = targetYear.value
   saving.value = true
   try {
-    const created = await api.createSubject(store.bookId, {
+    const created = await api.createSubject(bookId, {
       // **年度必带**：科目表每个年度各有一份（后端迁移 0032）——
       // 新增的科目落在**调用方指定的那一年**（凭证页是这张凭证所属的那一年），
       // 别的年度不受影响。
-      year: targetYear.value,
+      year,
       parent_id: form.parent_id || null,
       code: form.code.trim(), name: form.name.trim(),
       category: form.category, direction: form.direction,
@@ -293,6 +296,10 @@ async function submit() {
       // 以前这里写死 false，于是界面上新增的损益科目全都不参与结转。
       is_leaf: true, sort_no: 0
     })
+    if (store.bookId !== bookId || targetYear.value !== year) {
+      ElMessage.success(`已在原账套新增科目 ${created.code} ${created.name}`)
+      return
+    }
     ElMessage.success(`已新增科目 ${created.code} ${created.name}`)
     if (!props.continuous) {
       visible.value = false

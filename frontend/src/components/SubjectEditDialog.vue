@@ -45,13 +45,21 @@ watch(() => props.modelValue, (open) => {
 })
 
 async function submit() {
+  if (saving.value) return
   const bad = validateSubjectForm(store, form, '这个账套是只读的，不能编辑科目')
   if (bad !== true) return ElMessage.warning(bad)
+  const bookId = store.bookId
+  const subjectId = props.subject?.id
+  if (!bookId || !subjectId) return
   saving.value = true
   try {
-    const updated = await api.updateSubject(store.bookId, props.subject.id, {
+    const updated = await api.updateSubject(bookId, subjectId, {
       code: form.code.trim(), name: form.name.trim()
     })
+    if (store.bookId !== bookId || props.subject?.id !== subjectId) {
+      ElMessage.success(`已保存原账套的科目 ${updated.code} ${updated.name}`)
+      return
+    }
     ElMessage.success(`已保存科目 ${updated.code} ${updated.name}`)
     visible.value = false
     emit('saved')
