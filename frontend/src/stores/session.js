@@ -11,11 +11,40 @@ import { isWritableRole } from '@/utils/roles'
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
 const periodLoadSeq = new WeakMap()
+const initLoadSeq = new WeakMap()
+const initLoadEpoch = new WeakMap()
 
 function nextPeriodLoadSeq(store) {
   const seq = (periodLoadSeq.get(store) || 0) + 1
   periodLoadSeq.set(store, seq)
   return seq
+}
+
+function initLoadKey(bookId, year) {
+  return `${Number(bookId) || 0}:${year ?? ''}`
+}
+
+function nextInitLoadSeq(store, bookId, year) {
+  let byKey = initLoadSeq.get(store)
+  if (!byKey) {
+    byKey = new Map()
+    initLoadSeq.set(store, byKey)
+  }
+  const key = initLoadKey(bookId, year)
+  const seq = (byKey.get(key) || 0) + 1
+  byKey.set(key, seq)
+  return seq
+}
+
+// 每趟读取在入口记下当时的 epoch；登出清理与 bootstrap 回写都会推进 epoch，
+// 在途的旧 init 即使按 key 仍是最新一趟，epoch 对不上也会被作废，不会落回新会话。
+function isLatestInitLoad(store, bookId, year, seq, epoch) {
+  return (initLoadEpoch.get(store) || 0) === epoch
+    && initLoadSeq.get(store)?.get(initLoadKey(bookId, year)) === seq
+}
+
+function invalidateInitLoads(store) {
+  initLoadEpoch.set(store, (initLoadEpoch.get(store) || 0) + 1)
 }
 
 /** 上下文快照的存储键。一个用户一份。 */
@@ -765,6 +794,7 @@ const useSessionStoreBase = defineStore('session', {
     applyBootstrap(data = {}) {
       ensureBookSwitchWatch(this)
       nextPeriodLoadSeq(this)
+      invalidateInitLoads(this)
       if (data.user) {
         this.user = data.user
         localStorage.setItem('cwq_user', JSON.stringify(data.user))
@@ -870,6 +900,7 @@ const useSessionStoreBase = defineStore('session', {
       this.user = null
       this.books = []
       nextPeriodLoadSeq(this)
+      invalidateInitLoads(this)
       // 分组也是**这个人的账**：下一个登录的人不该接着看他的分组。
       this.bookGroups = []
       // 二次验证进行中的状态也是**这个人的账**：上一个用户停在「等邮件」
@@ -1089,11 +1120,15 @@ const useSessionStoreBase = defineStore('session', {
      */
     async loadInit(bookId, year) {
       if (!bookId) return null
+      const seq = nextInitLoadSeq(this, bookId, year)
+      const epoch = initLoadEpoch.get(this) || 0
       try {
         const init = await bookApi.getInit(bookId, year)
+        if (!isLatestInitLoad(this, bookId, year, seq, epoch)) return null
         if (init) this.markInit(bookId, init)
         return init || null
       } catch (e) {
+        if (!isLatestInitLoad(this, bookId, year, seq, epoch)) return null
         console.warn('[session] 初始化状态拉取失败，沿用账套列表里的那份', e)
         return null
       }

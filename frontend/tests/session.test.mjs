@@ -296,6 +296,102 @@ await t('清登录态与 bootstrap 回写都会作废在途的期间读取', asy
   }
 })
 
+console.log('== 初始化状态读取只认最新一趟 ==')
+
+await t('同账套同年度连续拉 init 时，先发后到的旧响应不能覆盖新响应', async () => {
+  const s = fresh({
+    bookId: 7,
+    books: [{ id: 7, role: 'OWNER', latest_year: 2026 }],
+  })
+  const oldReply = deferred()
+  const newReply = deferred()
+  let call = 0
+  const originalGet = http.get
+  http.get = () => (call++ === 0 ? oldReply.promise : newReply.promise)
+  try {
+    const oldRun = s.loadInit(7, 2026)
+    const newRun = s.loadInit(7, 2026)
+    newReply.resolve({
+      data: { book_id: 7, year: 2026, subjects_ready: true },
+    })
+    const freshInit = await newRun
+    oldReply.resolve({
+      data: { book_id: 7, year: 2026, subjects_ready: false },
+    })
+    const staleInit = await oldRun
+    assert.equal(staleInit, null)
+    assert.equal(freshInit.subjects_ready, true)
+    assert.equal(s.initOf(7, 2026).subjects_ready, true)
+    assert.equal(s.books[0].init.subjects_ready, true)
+  } finally {
+    http.get = originalGet
+  }
+})
+
+await t('同账套不同年度的 init 读取互不作废', async () => {
+  const s = fresh({
+    bookId: 7,
+    books: [{ id: 7, role: 'OWNER', latest_year: 2026 }],
+  })
+  const y26 = deferred()
+  const y27 = deferred()
+  let call = 0
+  const originalGet = http.get
+  http.get = () => (call++ === 0 ? y26.promise : y27.promise)
+  try {
+    const run26 = s.loadInit(7, 2026)
+    const run27 = s.loadInit(7, 2027)
+    y27.resolve({ data: { book_id: 7, year: 2027, subjects_ready: true } })
+    y26.resolve({ data: { book_id: 7, year: 2026, subjects_ready: false } })
+    assert.equal((await run26).subjects_ready, false)
+    assert.equal((await run27).subjects_ready, true)
+    assert.equal(s.initOf(7, 2026).subjects_ready, false)
+    assert.equal(s.initOf(7, 2027).subjects_ready, true)
+  } finally {
+    http.get = originalGet
+  }
+})
+
+await t('清登录态与 bootstrap 回写都会作废在途的 init 读取', async () => {
+  const s = fresh({
+    bookId: 7,
+    books: [{ id: 7, role: 'OWNER', latest_year: 2026 }],
+  })
+  const late = deferred()
+  const originalGet = http.get
+  http.get = () => late.promise
+  try {
+    const oldRun = s.loadInit(7, 2026)
+    s.clearLocal()
+    late.resolve({ data: { book_id: 7, year: 2026, subjects_ready: true } })
+    assert.equal(await oldRun, null)
+    assert.deepEqual(s.initByBook, {})
+    assert.deepEqual(s.books, [])
+  } finally {
+    http.get = originalGet
+  }
+
+  const bootReply = deferred()
+  const booted = fresh({
+    bookId: 7,
+    books: [{ id: 7, role: 'OWNER', latest_year: 2026 }],
+  })
+  http.get = () => bootReply.promise
+  try {
+    const oldRun = booted.loadInit(7, 2026)
+    booted.applyBootstrap({
+      selected_book_id: 7,
+      books: [{ id: 7, role: 'OWNER', latest_year: 2026, init: { book_id: 7, year: 2026, subjects_ready: false } }],
+      periods: [{ id: 9, year: 2026, month: 9, locked: false }],
+    })
+    bootReply.resolve({ data: { book_id: 7, year: 2026, subjects_ready: true } })
+    assert.equal(await oldRun, null)
+    assert.equal(booted.initOf(7, 2026).subjects_ready, false)
+  } finally {
+    http.get = originalGet
+  }
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

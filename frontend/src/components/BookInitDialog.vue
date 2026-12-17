@@ -27,10 +27,10 @@
       </div>
       <template v-else>
         <div class="entry-row">
-          <el-button type="primary" :disabled="!canImport" @click="importVisible = true">
+          <el-button type="primary" :disabled="!canImport || actionBusy" @click="importVisible = true">
             导入科目表（用友等）
           </el-button>
-          <el-button :loading="keeping" :disabled="!canKeep" @click="keepChart">沿用系统标准科目表</el-button>
+          <el-button :loading="keeping" :disabled="!canKeep || actionBusy" @click="keepChart">沿用系统标准科目表</el-button>
         </div>
         <div v-if="!canKeep" class="entry-note">
           「沿用标准科目表」要账上已经装好了科目才可用；本账套没有科目时先导入一份。
@@ -57,11 +57,11 @@
           <span>{{ openingLabel }}</span>
         </div>
         <div v-else class="entry-row">
-          <el-button type="primary" @click="goOpenings">导入期初余额</el-button>
+          <el-button type="primary" :loading="navigating" :disabled="actionBusy" @click="goOpenings">导入期初余额</el-button>
           <!-- 第二条出口：新公司第一年、上一年度本来就是空账，期初该是 0。
                以前只有「导入」一个口子，这类账套的初始化永远停在第 2 步 ——
                卡片上的「待初始化」摘不掉，向导每次都在催一件根本不需要做的事。 -->
-          <el-button :loading="skipping" @click="skipOpenings">本期无期初余额，直接开始记账</el-button>
+          <el-button :loading="skipping" :disabled="actionBusy" @click="skipOpenings">本期无期初余额，直接开始记账</el-button>
         </div>
       </template>
     </section>
@@ -75,8 +75,8 @@
          全部做完时它变回一个普通的「完成」——留一颗点不动的「下一步」在那儿，
          等于一直在骗人说还有一步没走。 -->
     <template #footer>
-      <el-button v-if="!allDone" @click="close">稍后再说</el-button>
-      <el-button type="primary" :disabled="!subjectsDone" @click="onFooterClick">
+      <el-button v-if="!allDone" :disabled="actionBusy" @click="close">稍后再说</el-button>
+      <el-button type="primary" :disabled="!subjectsDone || actionBusy" @click="onFooterClick">
         {{ footerLabel }}
       </el-button>
     </template>
@@ -129,6 +129,8 @@ const init = computed(() => store.initOf(targetId.value, year.value))
 
 const keeping = ref(false)
 const skipping = ref(false)
+const navigating = ref(false)
+const actionBusy = ref(false)
 const importVisible = ref(false)
 
 /** 当前落在第几步。没有 init 时按第 1 步处理（fail-closed），与 initStep 同一口径 */
@@ -149,12 +151,22 @@ const footerLabel = computed(() => FOOTER_LABEL[footerAction.value])
 
 /** 打开时拉一份最新的，任一步做完再刷新 —— 父组件拿账套列表那份可能已经过期 */
 async function refresh() {
-  await store.loadInit(targetId.value, year.value)
+  if (actionBusy.value) return false
+  const bookId = targetId.value
+  const currentYear = year.value
+  if (!bookId || !currentYear) return false
+  actionBusy.value = true
+  try {
+    const loaded = await store.loadInit(bookId, currentYear)
+    return !!loaded && targetId.value === bookId && year.value === currentYear
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 watch(visible, (open) => {
   if (!open) return
-  refresh()
+  void refresh()
 })
 
 /**
@@ -165,6 +177,7 @@ watch(visible, (open) => {
  *  判定只有一份真相。
  */
 function onFooterClick() {
+  if (actionBusy.value) return false
   if (footerAction.value === FOOTER_DONE) return close()
   if (footerAction.value === FOOTER_OPENINGS) return goOpenings()
   // 第 1 步没做完时这按钮是灰的，走不到这里；留着分支是为了不让它静默失败
@@ -172,34 +185,57 @@ function onFooterClick() {
 
 /** 关掉前把这一份写回 store，让账套卡片上的标记立刻跟着变 */
 function close() {
-  store.markInit(targetId.value, init.value)
+  if (actionBusy.value) return false
+  const bookId = targetId.value
+  const currentInit = init.value
+  store.markInit(bookId, currentInit)
   visible.value = false
-  emit('updated', init.value)
+  emit('updated', currentInit)
+  return true
 }
 
 function reset() {
+  actionBusy.value = false
+  keeping.value = false
+  skipping.value = false
+  navigating.value = false
   importVisible.value = false
 }
 
 async function keepChart() {
+  if (actionBusy.value || !canKeep.value) return false
+  const bookId = targetId.value
+  const currentYear = year.value
+  if (!bookId || !currentYear) return false
+  actionBusy.value = true
   keeping.value = true
   try {
-    const res = await api.keepChartSubjects(targetId.value, year.value)
+    const res = await api.keepChartSubjects(bookId, currentYear)
     // 后端把最新的 init 一并带回来了，直接就地更新，不必再拉一次
-    store.markInit(targetId.value, res.init)
+    store.markInit(bookId, res.init)
     ElMessage.success('已沿用系统标准科目表')
     emit('updated', res.init)
+    return true
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '操作失败')
+    if (targetId.value === bookId && year.value === currentYear) {
+      ElMessage.error(e?.response?.data?.detail || '操作失败')
+    }
+    return false
   } finally {
     keeping.value = false
+    actionBusy.value = false
   }
 }
 
 /** 导入完科目后刷新一次：后端已把 subjects_ready 置真 */
 async function onSubjectsImported() {
-  await refresh()
+  if (actionBusy.value) return false
+  const bookId = targetId.value
+  const currentYear = year.value
+  if (!await refresh()) return false
+  if (targetId.value !== bookId || year.value !== currentYear) return false
   emit('updated', init.value)
+  return true
 }
 
 /**
@@ -217,6 +253,11 @@ async function onSubjectsImported() {
  * 而账上确实一个数都没有时，谁都看不出它被标过。
  */
 async function skipOpenings() {
+  if (actionBusy.value) return false
+  const bookId = targetId.value
+  const currentYear = year.value
+  if (!bookId || !currentYear) return false
+  actionBusy.value = true
   try {
     await ElMessageBox.confirm(
       '确认这个账套本期没有期初余额？\n\n'
@@ -226,27 +267,51 @@ async function skipOpenings() {
       { type: 'warning', confirmButtonText: '确认无期初', cancelButtonText: '我再想想' }
     )
   } catch {
-    return
+    actionBusy.value = false
+    return false
+  }
+  if (targetId.value !== bookId || year.value !== currentYear) {
+    actionBusy.value = false
+    return false
   }
   skipping.value = true
   try {
-    const res = await api.skipOpenings(targetId.value, year.value)
-    store.markInit(targetId.value, res.init)
+    const res = await api.skipOpenings(bookId, currentYear)
+    store.markInit(bookId, res.init)
     ElMessage.success('已记下：本期无期初余额')
     emit('updated', res.init)
+    return true
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '操作失败')
+    if (targetId.value === bookId && year.value === currentYear) {
+      ElMessage.error(e?.response?.data?.detail || '操作失败')
+    }
+    return false
   } finally {
     skipping.value = false
+    actionBusy.value = false
   }
 }
 
 async function goOpenings() {
-  store.markInit(targetId.value, init.value)
-  if (store.bookId !== targetId.value) await store.setBook(targetId.value)
-  visible.value = false
-  emit('updated', init.value)
-  await router.push({ path: '/openings', query: { import: '1' } })
+  if (actionBusy.value) return false
+  const bookId = targetId.value
+  const currentYear = year.value
+  const currentInit = init.value
+  if (!bookId || !currentYear) return false
+  actionBusy.value = true
+  navigating.value = true
+  try {
+    store.markInit(bookId, currentInit)
+    if (store.bookId !== bookId) await store.setBook(bookId)
+    if (targetId.value !== bookId || year.value !== currentYear) return false
+    visible.value = false
+    emit('updated', currentInit)
+    await router.push({ path: '/openings', query: { import: '1' } })
+    return true
+  } finally {
+    navigating.value = false
+    actionBusy.value = false
+  }
 }
 </script>
 

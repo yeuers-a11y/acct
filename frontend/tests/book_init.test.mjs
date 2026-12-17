@@ -412,7 +412,8 @@ t('科目表导入弹窗必须能指定目标账套（向导可以对任意一�
 })
 
 t('向导自己的两个写接口都用目标账套，不用当前账套', () => {
-  assert.match(WIZARD, /api\.keepChartSubjects\(targetId\.value, year\.value\)/)
+  // 入口先固定 bookId/currentYear 再调用：等待期间切账套也不能把请求落到新上下文。
+  assert.match(WIZARD, /const bookId = targetId\.value[\s\S]{0,200}?api\.keepChartSubjects\(bookId, currentYear\)/)
   assert.ok(!/keepChartSubjects\(store\.bookId/.test(WIZARD))
 })
 
@@ -424,7 +425,7 @@ console.log('== 本期没有期初余额，也得能把初始化做完 ==')
 
 t('第 2 步有第二条出口，不是只有「导入」', () => {
   assert.match(WIZARD, /本期无期初余额/)
-  assert.match(WIZARD, /api\.skipOpenings\(targetId\.value, year\.value\)/)
+  assert.match(WIZARD, /const bookId = targetId\.value[\s\S]{0,1200}?api\.skipOpenings\(bookId, currentYear\)/)
   assert.match(API, /skipOpenings/)
 })
 
