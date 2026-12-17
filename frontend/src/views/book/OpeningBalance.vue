@@ -148,6 +148,8 @@ const router = useRouter()
 const route = useRoute()
 const data = ref({ period: '', year: '', editable: false, reason: '', subjects: [] })
 let loadedContext = null
+let viewAlive = true
+let pageContextVersion = 0
 const amounts = reactive({})
 /** 每行期初的「实际方位」。科目属性只是通常方向，允许逐行翻转 —— 应收账款出现
  *  贷方余额、应交税费为负都是真实业务，强按属性纠正会把余额方向洗掉。 */
@@ -181,9 +183,31 @@ const initVisible = ref(false)
 const initOfYear = computed(() => store.initOf(store.bookId, store.currentYear))
 const initBlocking = computed(() => hasInit(initOfYear.value) && !subjectsReady(initOfYear.value))
 
+function pageContext(bookId = store.bookId, year = store.currentYear) {
+  return { bookId, year, version: pageContextVersion, alive: viewAlive }
+}
+
+function samePageContext(context) {
+  return !!context
+    && context.alive
+    && viewAlive
+    && context.version === pageContextVersion
+    && store.bookId === context.bookId
+    && store.currentYear === context.year
+}
+
+function invalidatePageContext() {
+  pageContextVersion += 1
+}
+
 /** 向导里做完第 1 步：刷新状态并把表格重读一遍 —— 科目变了，这张表已经不是刚才那张了 */
-async function onInitUpdated() {
-  await store.loadInit(store.bookId, store.currentYear)
+async function onInitUpdated(updated) {
+  const bookId = Number(updated?.book_id) || store.bookId
+  const year = Number(updated?.year) || store.currentYear
+  const context = pageContext(bookId, year)
+  if (!samePageContext(context)) return
+  await store.loadInit(bookId, year)
+  if (!samePageContext(context)) return
   await load()
 }
 
@@ -710,6 +734,8 @@ function onBeforeUnload(e) {
 }
 
 onBeforeUnmount(() => {
+  viewAlive = false
+  invalidatePageContext()
   window.removeEventListener('beforeunload', onBeforeUnload)
 })
 
@@ -737,10 +763,10 @@ function warnDiscarded() {
   ElMessage.warning('这一页还有没保存的期初余额，换账套 / 换年度后它们就没了')
 }
 
-watch(() => store.bookId, () => { warnDiscarded(); load() })
+watch(() => store.bookId, () => { invalidatePageContext(); warnDiscarded(); load() })
 // 顶栏换**年**，这一页才跟着换。换成另一年就是另一份期初（2027 年的起点），
 // 换月份这一页纹丝不动 —— 期初是年度口径的，月份对它没有意义。
-watch(() => store.currentYear, () => { warnDiscarded(); load() })
+watch(() => store.currentYear, () => { invalidatePageContext(); warnDiscarded(); load() })
 onMounted(async () => {
   window.addEventListener('beforeunload', onBeforeUnload)
   // 初始化向导第 2 步是**跳到这里**再导的（向导里没有这张表）：
