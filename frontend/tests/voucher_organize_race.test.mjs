@@ -261,6 +261,40 @@ test('确认框打开期间换账套，确认后不执行旧方案', async () =>
   assert.equal(page.applying.value, false)
 })
 
+test('确认框打开时再次点确认执行，不重复弹窗也不重复整理', async () => {
+  const confirm = deferred()
+  let confirmCalls = 0
+  let organizeCalls = 0
+  const page = harness({
+    plan: { value: { total_changed: 2 } },
+    planContext: { value: { bookId: 1, periodId: 11, strategy: 'SORT_DATE' } },
+    voucherApi: {
+      voucherPeriodCheck: async () => ({ time_out_of_order: [] }),
+      organizePreview: async () => ({ total_changed: 0, total_gaps: 0 }),
+      organize: async () => {
+        organizeCalls++
+        return { total_changed: 2 }
+      },
+    },
+    ElMessageBox: {
+      confirm: () => {
+        confirmCalls++
+        return confirm.promise
+      },
+    },
+  })
+
+  const first = page.apply()
+  const second = page.apply()
+  assert.equal(confirmCalls, 1)
+  assert.equal(page.applying.value, true)
+
+  confirm.resolve(true)
+  await Promise.all([first, second])
+  assert.equal(organizeCalls, 1)
+  assert.equal(page.applying.value, false)
+})
+
 test('整理请求在途换账套，仍向发起账套落库且不刷新新账套方案', async () => {
   const started = deferred()
   const reply = deferred()

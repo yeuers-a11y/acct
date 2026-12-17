@@ -12,7 +12,7 @@
 
       <el-form :inline="true" class="toolbar">
         <el-form-item label="方式">
-          <el-select v-model="strategy" style="width: 210px">
+          <el-select v-model="strategy" :disabled="applying" style="width: 210px">
             <el-option label="按日期升序重排并编号" value="SORT_DATE" />
             <!-- 「按当前顺序」的前提是当前顺序本身就对。时序不对还照着当前顺序压紧号，
                  等于把乱的号段固化成整齐的乱 —— 这种月份不给选。
@@ -22,11 +22,11 @@
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="loading" @click="preview">
+          <el-button type="primary" :loading="loading" :disabled="loading || applying" @click="preview">
             <el-icon><Search /></el-icon>&nbsp;查看方案
           </el-button>
           <el-button
-            type="success" :disabled="!plan || plan.total_changed === 0" :loading="applying"
+            type="success" :disabled="!plan || plan.total_changed === 0 || applying" :loading="applying"
             @click="apply"
           >
             <el-icon><Select /></el-icon>&nbsp;确认执行
@@ -320,22 +320,22 @@ async function apply() {
     clearPlan()
     return
   }
-  try {
-    await ElMessageBox.confirm(
-      `将修改 ${plan.value.total_changed} 张凭证的编号。改号后已经打印的纸质凭证会与系统不一致，确定继续吗？`,
-      '确认整理凭证',
-      { type: 'warning', confirmButtonText: '确认改号', cancelButtonText: '再想想' }
-    )
-  } catch {
-    return
-  }
-  // 确认框打开期间切换账套、期间或策略，都不能把刚才看到的旧方案提交出去。
-  if (!samePlanContext(context)) {
-    clearPlan()
-    return
-  }
   applying.value = true
   try {
+    try {
+      await ElMessageBox.confirm(
+        `将修改 ${plan.value.total_changed} 张凭证的编号。改号后已经打印的纸质凭证会与系统不一致，确定继续吗？`,
+        '确认整理凭证',
+        { type: 'warning', confirmButtonText: '确认改号', cancelButtonText: '再想想' }
+      )
+    } catch {
+      return
+    }
+    // 确认框打开期间切换账套、期间或策略，都不能把刚才看到的旧方案提交出去。
+    if (!samePlanContext(context)) {
+      clearPlan()
+      return
+    }
     const res = await voucherApi.organize(context.bookId, payload(context))
     ElMessage.success(`已整理 ${res.total_changed} 张凭证`)
     if (planContext.value?.bookId === context.bookId
