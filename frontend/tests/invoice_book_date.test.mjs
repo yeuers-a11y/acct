@@ -77,7 +77,8 @@ t('改完会调接口落库（只重算这一张）', () => {
   const src = fnSource('saveBookDate')
   assert.match(src, /await invoiceApi\.previewRecord\(/)
   assert.match(src, /overridePayload\(\)/)
-  assert.match(src, /mergeBatchPayload\(payload\)/)
+  assert.match(src, /const payloadAfterSave = await invoiceApi\.previewRecord\(/)
+  assert.match(src, /mergeBatchPayload\(payloadAfterSave\)/)
 })
 
 t('落库失败要报出来 —— 界面不能和库里对不上', () => {

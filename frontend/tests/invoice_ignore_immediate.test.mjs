@@ -89,7 +89,8 @@ t('就地合并：不是整批换掉 batch.value', () => {
 
 t('toggleIgnored 调的是 mergeBatchPayload', () => {
   const src = fnSource('toggleIgnored')
-  assert.match(src, /mergeBatchPayload\(payload\)/)
+  assert.match(src, /const updated = await invoiceApi\.setRecordIgnored\(/)
+  assert.match(src, /mergeBatchPayload\(updated\)/)
 })
 
 console.log('== 落库失败要把本地意图收回来 ==')

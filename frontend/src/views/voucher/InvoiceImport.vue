@@ -378,7 +378,8 @@
                 -->
                 <div v-if="isIgnored(row)" class="ignored-note">
                   <span>已忽略：这一页不参与生成凭证，也不计为异常；确认时自动跳过。</span>
-                  <el-button size="small" :disabled="!store.canWrite" :loading="ignoringId === row.id" @click="toggleIgnored(row)">取消忽略</el-button>
+                  <el-button size="small" :disabled="!store.canWrite || ignoringId !== null"
+                             :loading="ignoringId === row.id" @click="toggleIgnored(row)">取消忽略</el-button>
                 </div>
                 <!--
                   「只显示未入账发票」开着的时候，**被忽略的那几张也要摊开票面
@@ -508,7 +509,7 @@
                       <el-select
                         v-if="bookDateMode(row) !== 'CUSTOM'"
                         :model-value="bookDateMode(row)"
-                        :disabled="!store.canWrite || savingDateId === row.id"
+                        :disabled="!store.canWrite || savingDateId !== null"
                         :persistent="false" style="width: 92px"
                         @update:model-value="(v) => setBookDateMode(row, v)"
                       >
@@ -528,7 +529,7 @@
                         v-else
                         :model-value="bookDateValue(row)"
                         type="date" value-format="YYYY-MM-DD" clearable
-                        :disabled="!store.canWrite || savingDateId === row.id"
+                        :disabled="!store.canWrite || savingDateId !== null"
                         style="width: 120px"
                         @update:model-value="(v) => setBookDate(row, v)"
                       />
@@ -540,7 +541,8 @@
                       去掉标签后按钮组自己右对齐，位置比原来更靠边。
                     -->
                     <el-form-item class="row-actions">
-                      <el-button size="small" :disabled="!store.canWrite" :loading="ignoringId === row.id" @click="toggleIgnored(row)">忽略这张</el-button>
+                      <el-button size="small" :disabled="!store.canWrite || ignoringId !== null"
+                                 :loading="ignoringId === row.id" @click="toggleIgnored(row)">忽略这张</el-button>
                       <!--
                         只有**有问题**的发票才给这个按钮：解析成功的发票重跑一遍
                         不会变好，而按钮一多就分不清哪个是真需要点的。
@@ -548,7 +550,7 @@
                       <el-button
                         v-if="row.errors?.length"
                         size="small" type="warning" plain
-                        :loading="reparsingId === row.id" :disabled="!store.canWrite"
+                        :loading="reparsingId === row.id" :disabled="!store.canWrite || reparsingId !== null"
                         @click="reparse(row)"
                       >重新解析</el-button>
                     </el-form-item>
@@ -1155,14 +1157,24 @@ async function setBookDate(row, value) {
  * 服务端只重算这一张（别的记录上还没确认的改动不跟着落库）。
  */
 async function saveBookDate(row) {
+  if (savingDateId.value !== null || !store.bookId || !batch.value?.id) return
+  const bookId = store.bookId
+  const batchId = batch.value.id
+  const payload = overridePayload()
   savingDateId.value = row.id
   try {
-    const payload = await invoiceApi.previewRecord(store.bookId, batch.value.id, row.id, overridePayload())
-    mergeBatchPayload(payload)
+    const payloadAfterSave = await invoiceApi.previewRecord(bookId, batchId, row.id, payload)
+    if (store.bookId !== bookId || batch.value?.id !== batchId) {
+      ElMessage.success('原批次的入账时间已保存')
+      return
+    }
+    mergeBatchPayload(payloadAfterSave)
   } catch (err) {
-    ElMessage.error(err?.response?.data?.detail || '入账时间保存失败')
+    const detail = err?.response?.data?.detail || '入账时间保存失败'
+    ElMessage.error(store.bookId === bookId && batch.value?.id === batchId
+      ? detail : `原批次：${detail}`)
   } finally {
-    savingDateId.value = null
+    if (savingDateId.value === row.id) savingDateId.value = null
   }
 }
 function setInvoiceType(row, value) { ensureOverride(row).invoice_type = value }
@@ -1342,9 +1354,12 @@ async function autoRecalculate() {
   if (!current) return
   // 解析中/失败/已作废的批次不能重算 —— 跳过，别去撞那个必然失败的请求。
   if (['PARSING', 'FAILED', 'DISCARDED'].includes(current.status)) return
+  const seq = ++previewSeq
+  const bookId = store.bookId
+  const batchId = current.id
   previewing.value = true
   try {
-    const payload = await invoiceApi.previewBatch(store.bookId, current.id, overridePayload())
+    const payload = await invoiceApi.previewBatch(bookId, batchId, overridePayload())
     // **回来的可能是另一个批次的** —— 用户在等这一趟的时候又点开了别的批次。
     //
     // 「打开就自动重算」让这个竞态比从前容易撞上：以前要用户点按钮才会发请求，
@@ -1353,16 +1368,27 @@ async function autoRecalculate() {
     //
     // 认批次靠 id（`current.id` 此刻还在手上）。id 对不上就**丢掉这一趟** ——
     // 它算的是那个批次，不该贴在这儿；用户真要看它，再点开一次就是了。
-    if (batch.value?.id !== current.id) return
+    if (seq !== previewSeq || store.bookId !== bookId || batch.value?.id !== batchId) return
     mergeBatchPayload(payload)
   } catch (err) {
     // 重算失败不挡着页面：批次详情已经显示出来了，用户照样能看能改。
     // 真有硬伤（比如科目被停用）时，服务端会在「有问题」那一格里报出来。
-  } finally { previewing.value = false }
+  } finally {
+    if (seq === previewSeq) previewing.value = false
+  }
 }
+let previewSeq = 0
+let batchLoadSeq = 0
 async function loadBatch(row) {
+  const seq = ++batchLoadSeq
+  const bookId = store.bookId
+  const batchId = row.id || row
+  ++previewSeq
+  previewing.value = false
   stopBatchPolling()
-  batch.value = await invoiceApi.getBatch(store.bookId, row.id || row)
+  const loaded = await invoiceApi.getBatch(bookId, batchId)
+  if (seq !== batchLoadSeq || store.bookId !== bookId) return
+  batch.value = loaded
   tab.value = 'batches'
   if (batch.value.status === 'PARSING') {
     startBatchPolling(batch.value.id)
@@ -1371,7 +1397,15 @@ async function loadBatch(row) {
   if (batch.value.status === 'FAILED') return
   await autoRecalculate()
 }
-function newBatch() { stopBatchPolling(); batch.value = null; clearFiles(); Object.keys(overrides).forEach(key => delete overrides[key]) }
+function newBatch() {
+  ++batchLoadSeq
+  ++previewSeq
+  previewing.value = false
+  stopBatchPolling()
+  batch.value = null
+  clearFiles()
+  Object.keys(overrides).forEach(key => delete overrides[key])
+}
 function isIgnored(row) { return isIgnoredRow(row, overrides) }
 // 已入账（已生成）的发票：服务端跳过重算，这一行**没有可执行的操作**。
 function isCommitted(row) { return isCommittedRow(row) }
@@ -1409,27 +1443,54 @@ function mergeBatchPayload(payload) {
  * 落库失败要把本地意图收回来：界面显示的状态不能和库里对不上。
  */
 async function toggleIgnored(row) {
+  if (ignoringId.value !== null || !store.bookId || !batch.value?.id) return
+  const bookId = store.bookId
+  const batchId = batch.value.id
   const next = !isIgnored(row)
   const had = Object.prototype.hasOwnProperty.call(overrides[row.id] || {}, 'ignored')
   const before = overrides[row.id]?.ignored
   ensureOverride(row).ignored = next
+  const payload = overridePayload()
   ignoringId.value = row.id
   try {
-    const payload = await invoiceApi.setRecordIgnored(
-      store.bookId, batch.value.id, row.id, next, overridePayload())
-    mergeBatchPayload(payload)
+    const updated = await invoiceApi.setRecordIgnored(
+      bookId, batchId, row.id, next, payload)
+    if (store.bookId !== bookId || batch.value?.id !== batchId) {
+      ElMessage.success(next ? '已在原批次忽略这张发票' : '已在原批次取消忽略')
+      return
+    }
+    mergeBatchPayload(updated)
     ElMessage.success(next ? '已忽略这张发票' : '已取消忽略')
   } catch (err) {
-    if (had) overrides[row.id].ignored = before
-    else delete overrides[row.id].ignored
-    ElMessage.error(err?.response?.data?.detail || (next ? '忽略失败' : '取消忽略失败'))
+    const same = store.bookId === bookId && batch.value?.id === batchId
+    if (same) {
+      if (had) overrides[row.id].ignored = before
+      else delete overrides[row.id].ignored
+    }
+    const detail = err?.response?.data?.detail || (next ? '忽略失败' : '取消忽略失败')
+    ElMessage.error(same ? detail : `原批次：${detail}`)
   } finally {
-    ignoringId.value = null
+    if (ignoringId.value === row.id) ignoringId.value = null
   }
 }
 async function recalculate() {
+  if (previewing.value || !store.bookId || !batch.value?.id) return
+  const seq = ++previewSeq
+  const bookId = store.bookId
+  const batchId = batch.value.id
+  const payload = overridePayload()
   previewing.value = true
-  try { batch.value = await invoiceApi.previewBatch(store.bookId, batch.value.id, overridePayload()); ElMessage.success('预览已重新计算') } finally { previewing.value = false }
+  try {
+    const updated = await invoiceApi.previewBatch(bookId, batchId, payload)
+    if (seq !== previewSeq || store.bookId !== bookId || batch.value?.id !== batchId) {
+      ElMessage.success('原批次的预览已重新计算')
+      return
+    }
+    batch.value = updated
+    ElMessage.success('预览已重新计算')
+  } finally {
+    if (seq === previewSeq) previewing.value = false
+  }
 }
 // 导出这一批还没入账的发票明细（未入账、异常、可能重复记账、已忽略）。
 // 走带鉴权的下载（api/print.js 的 downloadFile），错误提示由它弹。
@@ -1439,16 +1500,27 @@ async function exportExceptionDetail() {
   try { await invoiceApi.exportExceptions(store.bookId, batch.value.id) } finally { exporting.value = false }
 }
 async function reparse(row) {
+  if (reparsingId.value !== null || !store.bookId || !batch.value?.id) return
+  const bookId = store.bookId
+  const batchId = batch.value.id
+  const payload = overridePayload()
   reparsingId.value = row.id
   try {
-    batch.value = await invoiceApi.reparseRecord(store.bookId, batch.value.id, row.id, overridePayload())
-    const stillBad = batch.value.error_count
+    const updated = await invoiceApi.reparseRecord(bookId, batchId, row.id, payload)
+    const stillBad = updated.error_count
+    if (store.bookId !== bookId || batch.value?.id !== batchId) {
+      ElMessage.success(stillBad ? '原批次已重新解析，仍有发票需要核对' : '原批次已重新解析')
+      return
+    }
+    batch.value = updated
     if (stillBad) ElMessage.warning('已重新解析，仍有发票需要核对')
     else ElMessage.success('重新解析完成')
   } catch (err) {
-    ElMessage.error(err?.response?.data?.detail || '重新解析失败')
+    const detail = err?.response?.data?.detail || '重新解析失败'
+    ElMessage.error(store.bookId === bookId && batch.value?.id === batchId
+      ? detail : `原批次：${detail}`)
   } finally {
-    reparsingId.value = null
+    if (reparsingId.value === row.id) reparsingId.value = null
   }
 }
 async function commit() {

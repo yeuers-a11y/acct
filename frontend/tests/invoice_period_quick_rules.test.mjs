@@ -38,7 +38,7 @@ t('标题上写着当前会计期间', () => {
 })
 
 t('批次列表带期间参数', () => {
-  assert.match(VIEW, /invoiceApi\.listBatches\(store\.bookId, params\)/)
+  assert.match(VIEW, /invoiceApi\.listBatches\(bookId, params\)/)
   assert.match(VIEW, /year: period\.year, month: period\.month/)
 })
 
@@ -69,7 +69,7 @@ t('快速弹窗里仍能手工加一条规则（预配将来那些票的路不�
 })
 
 t('未匹配清单来自服务端，不是本地猜', () => {
-  assert.match(VIEW, /invoiceApi\.unmatchedInvoices\(store\.bookId, params\)/)
+  assert.match(VIEW, /invoiceApi\.unmatchedInvoices\(bookId, params\)/)
   assert.match(VIEW, /async function refreshUnmatched/)
 })
 
