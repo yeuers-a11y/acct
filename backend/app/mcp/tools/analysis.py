@@ -1114,6 +1114,8 @@ def _find_template(db, book_id: int, template_code: Optional[str],
     不该因为「它没 fork 过这张表」而失败。
     """
     if template_id is not None:
+        if not 1 <= template_id <= DB_INT_MAX:
+            raise McpBadRequest("报表模板编号超出数据库整数范围")
         tpl = db.get(ReportTemplate, template_id)
         if tpl is None or (tpl.book_id is not None and tpl.book_id != book_id):
             raise McpNotFoundError(f"报表模板不存在：{template_id}")
@@ -1428,7 +1430,7 @@ def render_report(
     ctx: Context,
     book: BookRef,
     template_code: Annotated[Optional[str], Field(description="模板编码（BALANCE_SHEET / INCOME_SHEET 或自建编码）")] = None,
-    template_id: Annotated[Optional[int], Field(description="模板 id（优先用于账套自定义模板）")] = None,
+    template_id: Annotated[Optional[DbId], Field(description="模板 id（优先用于账套自定义模板）")] = None,
     period: PeriodParam = None,
     period_id: Annotated[Optional[DbId], Field(description="期间 id（与 period 二选一，id 优先）")] = None,
     include_formula: Annotated[bool, Field(description="返回公式（默认 false）")] = False,

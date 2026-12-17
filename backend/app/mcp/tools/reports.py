@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.core.deps import DB_INT_MAX
 from app.models import Book, ReportCol, ReportRow, ReportTemplate, SysUser
 from app.mcp.auth import require_write_capability
 from app.mcp.errors import (McpBadRequest, McpError, McpForbiddenError,
@@ -60,6 +61,7 @@ from app.mcp.params import unwrap_item, unwrap_item_list
 from app.mcp.schemas import ReportDesignResult, ReportModifyResult
 from app.mcp.tools.base import (
     BookRef,
+    DbId,
     _apply_statement_timeout,
     add_readonly_tool,
     add_write_tool,
@@ -368,12 +370,14 @@ def get_report_design(
     ctx: Context,
     book: BookRef,
     template_code: Annotated[Optional[str], Field(description="模板编码（BALANCE_SHEET / INCOME_SHEET / CUSTOM_...）", min_length=1, max_length=64)] = None,
-    template_id: Annotated[Optional[int], Field(description="模板 id（与 template_code 二选一，优先 id）")] = None,
+    template_id: Annotated[Optional[DbId], Field(description="模板 id（与 template_code 二选一，优先 id）")] = None,
     include_empty: Annotated[bool, Field(description="包含空公式格（默认 false）")] = False,
 ) -> ReportDesignResult:
     tc = current_tool_context(ctx)
     book = resolve_book(tc, book)
     if template_id is not None:
+        if not 1 <= template_id <= DB_INT_MAX:
+            raise McpBadRequest("报表模板编号超出数据库整数范围")
         tpl = tc.db.get(ReportTemplate, template_id)
         if tpl is None or (tpl.book_id is not None and tpl.book_id != book.id):
             raise McpNotFoundError(f"报表模板不存在：{template_id}")

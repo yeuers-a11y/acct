@@ -115,6 +115,49 @@ def test_读不到不存在的模板(client, agent, book):
     assert _error(payload).get("code") == "not_found", payload
 
 
+@pytest.mark.parametrize(("tool", "extra"), [
+    pytest.param("get_report_design", {}, id="get_report_design"),
+    pytest.param("render_report", {"period": "2026-01"}, id="render_report"),
+])
+def test_越界模板编号返回入参错误(client, agent, book, tool, extra):
+    """模板 id 超出数据库整数范围 ⇒ 结构化入参错误，不是内部错误。"""
+    status, payload = call_tool(client, agent, tool, {
+        "book_id": book.id, "template_id": 2147483648, **extra})
+    assert status == 200, status
+    assert _error(payload).get("code") == "bad_request", payload
+
+
+@pytest.mark.parametrize(("tool", "extra"), [
+    pytest.param("get_report_design", {}, id="get_report_design"),
+    pytest.param("render_report", {"period_code": "2026-01"}, id="render_report"),
+])
+def test_直接调用越界模板编号也返回入参错误(
+        db, admin_user, book, tool, extra):
+    """绕过入参模型直接调工具 ⇒ 内部守卫仍须返回结构化入参错误。"""
+    from tests.mcp_helpers import (McpToolFailure, call_tool as direct_call,
+                                   make_principal)
+
+    with pytest.raises(McpToolFailure) as exc_info:
+        direct_call(tool, make_principal(user_id=admin_user.id,
+                                         username=admin_user.username),
+                    book_id=book.id, template_id=2147483648, **extra)
+    assert exc_info.value.code == "bad_request"
+
+
+def test_按模板编号读取设计与渲染(client, agent, book, db):
+    """合法的模板编号路径不受范围校验影响。"""
+    baseline = _baseline(db)
+    status, design = call_tool(client, agent, "get_report_design", {
+        "book_id": book.id, "template_id": baseline.id})
+    assert status == 200, design
+    assert design["template"]["code"] == "BALANCE_SHEET"
+
+    status, report = call_tool(client, agent, "render_report", {
+        "book_id": book.id, "template_id": baseline.id, "period": "2026-01"})
+    assert status == 200, report
+    assert report["template"]["code"] == "BALANCE_SHEET"
+
+
 # --------------------------------------------------------------------- 写：门禁
 
 
