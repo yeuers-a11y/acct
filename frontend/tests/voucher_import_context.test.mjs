@@ -112,13 +112,17 @@ function makeHarness() {
       voucherApi, ElMessage, ElMessageBox,
       runHistoryLoad, isHistoryStale,
     } = deps
+    let alive = true
     ${grabFn('upload', SRC)}
     ${grabFn('onFile', SRC)}
     ${grabFn('commit', SRC)}
     ${grabFn('discard', SRC)}
     ${grabFn('reset', SRC)}
     ${grabFn('loadHistory', SRC)}
-    return { upload, onFile, commit, discard, reset, loadHistory }
+    return {
+      upload, onFile, commit, discard, reset, loadHistory,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     voucherApi,
@@ -279,6 +283,98 @@ await test('旧账套历史晚回，不覆盖已经换好的新历史', async ()
 
   assert.deepEqual(harness.history.value, [{ id: 'new-history' }])
   assert.deepEqual(harness.calls.historyLists[0], [7])
+})
+
+console.log('\n== 离页后的导入写入与加载 ==')
+
+await test('上传解析请求在途离页，不落旧结果也不提示', async () => {
+  const harness = makeHarness()
+  harness.step.value = 0
+  const uploading = harness.upload()
+  await waitUntil(() => harness.calls.uploads.length === 1, '没有发出上传解析')
+
+  harness.unmount()
+  harness.requests.upload.resolve({
+    batch_id: 'later-batch', vouchers: [], total: 1, ok_count: 1, error_count: 0,
+  })
+  await uploading
+
+  assert.equal(harness.step.value, 0)
+  assert.equal(harness.result.value.batch_id, 'batch-1')
+  assert.equal(harness.calls.errors.length, 0)
+  assert.equal(harness.uploading.value, false)
+})
+
+await test('部分导入确认期间离页，不提交旧批次', async () => {
+  const harness = makeHarness()
+  harness.result.value.error_count = 1
+  harness.requests.history.resolve([])
+  const committing = harness.commit()
+  await waitUntil(() => harness.calls.confirms.length === 1, '没有打开部分导入确认')
+
+  harness.unmount()
+  harness.requests.confirm.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.requests.commit.resolve({ created: 1, renumbered: [] })
+  await committing
+
+  assert.equal(harness.calls.commits.length, 0)
+  assert.equal(harness.calls.warnings.length, 0)
+  assert.equal(harness.step.value, 1)
+  assert.equal(harness.committing.value, false)
+})
+
+await test('确认入库请求在途离页，不落结果也不刷新历史', async () => {
+  const harness = makeHarness()
+  harness.requests.history.resolve([])
+  const committing = harness.commit()
+  await waitUntil(() => harness.calls.commits.length === 1, '没有发出确认入库')
+
+  harness.unmount()
+  harness.requests.commit.resolve({ created: 4, renumbered: [{ from: 1, to: 2 }] })
+  await committing
+
+  assert.equal(harness.step.value, 1)
+  assert.equal(harness.done.value, 0)
+  assert.equal(harness.calls.historyLists.length, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.committing.value, false)
+})
+
+await test('丢弃请求在途离页，不重置旧批次也不提示', async () => {
+  const harness = makeHarness()
+  harness.step.value = 2
+  harness.requests.history.resolve([])
+  const discarding = harness.discard()
+  await waitUntil(() => harness.calls.discards.length === 1, '没有发出丢弃批次')
+
+  harness.unmount()
+  harness.requests.discard.resolve()
+  await discarding
+
+  assert.equal(harness.step.value, 2)
+  assert.equal(harness.result.value.batch_id, 'batch-1')
+  assert.equal(harness.file.value.raw, 'chosen-file')
+  assert.equal(harness.calls.historyLists.length, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.discarding.value, false)
+})
+
+await test('导入历史请求在途离页，不回填旧页也不提示', async () => {
+  const harness = makeHarness()
+  const loading = harness.loadHistory()
+  await waitUntil(() => harness.calls.historyLists.length === 1, '没有发出历史加载')
+
+  harness.unmount()
+  harness.requests.history.resolve([{ id: 'old-history' }])
+  await loading
+
+  assert.deepEqual(harness.history.value, [])
+  assert.equal(harness.calls.errors.length, 0)
+})
+
+await test('凭证导入页卸载时关闭存活标记', () => {
+  assert.match(SRC, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  voucher_import_context: ${pass} passed, ${fail} failed`)

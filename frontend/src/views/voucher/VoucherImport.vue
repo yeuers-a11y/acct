@@ -172,7 +172,7 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Upload, UploadFilled, Download } from '@element-plus/icons-vue'
 import * as voucherApi from '@/api/voucher'
@@ -182,6 +182,11 @@ import { useLatestLoad } from '@/composables/useLatestLoad'
 import { formatDateTime } from '@/utils/datetime'
 
 const store = useSessionStore()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 const step = ref(0)
 const file = ref(null)
 const result = ref({ vouchers: [], total: 0, ok_count: 0, error_count: 0, footer_rows: 0 })
@@ -217,17 +222,18 @@ function downloadTemplate() {
 }
 
 async function upload() {
-  if (uploading.value || !file.value) return
+  if (!alive || uploading.value || !file.value) return
   const bookId = store.bookId
   const chosenFile = file.value
   uploading.value = true
   try {
     const parsed = await voucherApi.uploadImport(bookId, chosenFile)
+    if (!alive) return
     if (store.bookId !== bookId) return
     result.value = parsed
     step.value = 1
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '上传解析失败')
+    if (alive) ElMessage.error(e?.response?.data?.detail || '上传解析失败')
   } finally {
     uploading.value = false
   }
@@ -254,7 +260,7 @@ const droppedLines = computed(() => {
 async function commit() {
   const snapshot = result.value
   const batchId = snapshot?.batch_id
-  if (!batchId || committing.value || discarding.value) return
+  if (!alive || !batchId || committing.value || discarding.value) return
   const bookId = store.bookId
   const bad = snapshot.error_count || 0
   const dropped = droppedLines.value.length
@@ -275,6 +281,7 @@ async function commit() {
       } catch {
         return   // 用户点了「返回检查」
       }
+      if (!alive) return
       if (store.bookId !== bookId) {
         ElMessage.warning('账套已切换，未导入原批次')
         return
@@ -284,9 +291,10 @@ async function commit() {
     try {
       res = await voucherApi.commitImport(bookId, batchId)
     } catch (e) {
-      ElMessage.error(e?.response?.data?.detail || '确认导入失败')
+      if (alive) ElMessage.error(e?.response?.data?.detail || '确认导入失败')
       return
     }
+    if (!alive) return
     const stillHere = store.bookId === bookId && result.value?.batch_id === batchId
     if (!stillHere) {
       ElMessage.success(`已导入原账套的 ${res.created} 张凭证`)
@@ -303,11 +311,12 @@ async function commit() {
 
 async function discard() {
   const batchId = result.value?.batch_id
-  if (!batchId || discarding.value || committing.value) return
+  if (!alive || !batchId || discarding.value || committing.value) return
   const bookId = store.bookId
   discarding.value = true
   try {
     await voucherApi.discardImport(bookId, batchId)
+    if (!alive) return
     if (store.bookId !== bookId || result.value?.batch_id !== batchId) {
       ElMessage.success('已丢弃原账套的导入批次')
       return
@@ -315,13 +324,14 @@ async function discard() {
     ElMessage.success('已丢弃')
     reset()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '丢弃失败')
+    if (alive) ElMessage.error(e?.response?.data?.detail || '丢弃失败')
   } finally {
     discarding.value = false
   }
 }
 
 function reset() {
+  if (!alive) return
   step.value = 0
   file.value = null
   result.value = { vouchers: [], total: 0, ok_count: 0, error_count: 0 }
@@ -331,13 +341,13 @@ function reset() {
 
 async function loadHistory() {
   const bookId = store.bookId
-  if (!bookId) return
+  if (!alive || !bookId) return
   try {
     const list = await runHistoryLoad(() => voucherApi.listImports(bookId))
-    if (isHistoryStale(list) || store.bookId !== bookId) return
+    if (!alive || isHistoryStale(list) || store.bookId !== bookId) return
     history.value = list
   } catch (e) {
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     ElMessage.error(e?.response?.data?.detail || '导入历史加载失败')
   }
 }
