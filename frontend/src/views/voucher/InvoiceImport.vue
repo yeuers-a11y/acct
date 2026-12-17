@@ -1141,6 +1141,7 @@ const bookDateMode = (row) => overrides[row.id]?.book_date_mode || row.resolutio
 const bookDateValue = (row) => overrides[row.id]?.book_date ?? row.resolution?.book_date ?? row.issue_date ?? ''
 
 async function setBookDateMode(row, mode) {
+  if (savingDateId.value !== null || !store.canWrite) return
   const override = ensureOverride(row)
   override.book_date_mode = mode
   if (mode === 'ISSUE') override.book_date = ''
@@ -1148,6 +1149,7 @@ async function setBookDateMode(row, mode) {
   await saveBookDate(row)
 }
 async function setBookDate(row, value) {
+  if (savingDateId.value !== null || !store.canWrite) return
   const override = ensureOverride(row)
   if (!value) {
     // 清空了就是回到「开票时间」—— 那个下拉会重新出现。
