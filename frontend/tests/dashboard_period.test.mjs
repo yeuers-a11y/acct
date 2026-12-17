@@ -25,7 +25,9 @@ const t = (name, fn) => {
 }
 
 t('请求里带上顶栏选中的月份', () => {
-  assert.match(src, /period: periodCode\.value/, '请求没带 period，工作台会一直停在最后有凭证的那个月')
+  // 入口先固定 period 再组装参数（在途切月核对要用同一份快照）
+  assert.match(src, /const period = periodCode\.value/, '入口没有固定月份快照')
+  assert.match(src, /period \} : \{\}/, '请求没带 period，工作台会一直停在最后有凭证的那个月')
   assert.match(src, /store\.currentPeriod\?\.code/, 'period 应取自顶栏当前期间')
 })
 

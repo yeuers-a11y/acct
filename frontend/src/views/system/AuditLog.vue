@@ -71,9 +71,10 @@ async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@click="load"），所以按 === true 判。
   const silent = opts?.silent === true
   if (!store.bookId) return
+  const bookId = store.bookId
   let d
   try {
-    d = await run(() => api.auditLogs(store.bookId, 200), { silent })
+    d = await run(() => api.auditLogs(bookId, 200), { silent })
   } catch {
     // 加载失败**不是**「没有日志」：这两件事在页面上长得一模一样。
     // 以前这里一声不吭：run() 把真错照原样往外抛，这里没人接 →
@@ -84,8 +85,10 @@ async function load(opts) {
     // 顶部由 loadError 挂一条「加载失败」。
     return
   }
-  // 过期的那一趟：条件早被用户改掉了，写进去就是「表格里是另一批日志」
-  if (isStale(d)) return
+  // 过期的那一趟：条件早被用户改掉了，写进去就是「表格里是另一批日志」。
+  // 代次之外再认账套：这一趟是上班那本账的日志，回来时顶栏已换账，
+  // 同样不能落进当前表格（同科目树那一趟的口径）。
+  if (isStale(d) || store.bookId !== bookId) return
   logs.value = d
 }
 // 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）

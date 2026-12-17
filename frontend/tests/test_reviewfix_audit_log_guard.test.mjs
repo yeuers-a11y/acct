@@ -63,7 +63,7 @@ test('这一页接上了守卫，key 是 system/audit', () => {
   assert.match(VIEW, /useLatestLoad\('system\/audit'\)/,
     '守卫的 key 不对 —— 与 useLatestLoad 文件头那份清单会对不上')
   assert.match(LOAD_SRC, /await run\(/, 'load() 没有走 run()')
-  assert.match(LOAD_SRC, /if \(isStale\(d\)\) return/, 'load() 没有认过期的那一趟')
+  assert.match(LOAD_SRC, /isStale\(d\)/, 'load() 没有认过期的那一趟')
 })
 
 test('**行为**：两趟并发，先发后回的那一趟不许覆盖表格', async () => {

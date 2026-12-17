@@ -45,21 +45,27 @@ const periodCode = computed(
 async function load(opts) {
   if (!store.bookId) return
   const silent = opts?.silent === true
+  const bookId = store.bookId
+  const year = store.currentYear
+  const period = periodCode.value
   let d
   try {
-    d = await run(() => api.overview(store.bookId, {
+    d = await run(() => api.overview(bookId, {
       // 跟随顶栏的会计年度；不传时后端取「账套当前在记的那一年」
-      ...(store.currentYear ? { year: store.currentYear } : {}),
+      ...(year ? { year } : {}),
       // 顶栏选中的月份。后端以它为准（年度也由它定），没选时退回
       // 「本年最后一个有凭证的期间」。
-      ...(periodCode.value ? { period: periodCode.value } : {}),
+      ...(period ? { period } : {}),
     }), { silent })
   } catch {
     // 加载失败**不是**「没有数据」：两者在页面上长得一模一样。
     // 红字提示由 useLatestLoad 的 error 与顶部的 el-alert 承担。
     return
   }
-  if (isStale(d)) return
+  // 代次之外再认账套/年份/月份：这一趟是上一组条件的数，回来时顶栏已换，
+  // 写进去就是「这一屏的数对不上顶栏选的月份」。
+  if (isStale(d) || store.bookId !== bookId
+    || store.currentYear !== year || periodCode.value !== period) return
   data.value = d
 }
 
