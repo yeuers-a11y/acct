@@ -77,13 +77,21 @@ function makeFormHarness() {
       warning() {}, error() {},
     },
   }
-  const submit = new Function('deps', `
+  const functions = new Function('deps', `
     const {
       store, form, props, targetYear, saving, visible, emit,
       validateSubjectForm, api, ElMessage,
     } = deps
+    let sessionSeq = 0
     ${grabFn('submit', FORM)}
-    return submit
+    return {
+      submit,
+      invalidateSession() { ++sessionSeq },
+      beforeClose: (() => {
+        ${grabFn('beforeClose', FORM)}
+        return beforeClose
+      })(),
+    }
   `)({
     ...state,
     validateSubjectForm: () => true,
@@ -94,7 +102,7 @@ function makeFormHarness() {
       },
     },
   })
-  return { submit, ...state, calls, requests }
+  return { ...functions, ...state, calls, requests }
 }
 
 function makeEditHarness() {
@@ -112,10 +120,18 @@ function makeEditHarness() {
       warning() {}, error() {},
     },
   }
-  const submit = new Function('deps', `
+  const functions = new Function('deps', `
     const { store, props, form, saving, visible, emit, validateSubjectForm, api, ElMessage } = deps
+    let sessionSeq = 0
     ${grabFn('submit', EDIT)}
-    return submit
+    return {
+      submit,
+      invalidateSession() { ++sessionSeq },
+      beforeClose: (() => {
+        ${grabFn('beforeClose', EDIT)}
+        return beforeClose
+      })(),
+    }
   `)({
     ...state,
     validateSubjectForm: () => true,
@@ -126,7 +142,7 @@ function makeEditHarness() {
       },
     },
   })
-  return { submit, ...state, calls, requests }
+  return { ...functions, ...state, calls, requests }
 }
 
 function makeImportHarness() {
@@ -296,6 +312,19 @@ await test('新增请求晚回时切了账套，不关闭新弹窗也不通知�
   assert.match(harness.calls.successes.join('\n'), /原账套/)
 })
 
+await test('新增弹窗关闭重开同一账套，旧请求不改写新会话表单也不通知', async () => {
+  const harness = makeFormHarness()
+  const running = harness.submit()
+  harness.invalidateSession()
+  harness.form.code = '1003'
+  harness.form.name = '新会话科目'
+  harness.requests[0].resolve({ id: 1, code: '1002', name: '银行存款' })
+  await running
+  assert.equal(harness.form.code, '1003')
+  assert.equal(harness.form.name, '新会话科目')
+  assert.equal(harness.calls.saved, 0)
+})
+
 await test('编辑科目在途时重复保存只发一次请求', async () => {
   const harness = makeEditHarness()
   const first = harness.submit()
@@ -315,6 +344,33 @@ await test('编辑请求晚回时已切换科目，不关闭新弹窗也不发�
   assert.equal(harness.visible.value, true)
   assert.equal(harness.calls.saved, 0)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('编辑弹窗关闭重开同一科目，旧请求不关闭新会话也不通知', async () => {
+  const harness = makeEditHarness()
+  const running = harness.submit()
+  harness.invalidateSession()
+  harness.requests[0].resolve({ code: '1002', name: '银行存款' })
+  await running
+  assert.equal(harness.visible.value, true)
+  assert.equal(harness.calls.saved, 0)
+})
+
+await test('科目新增与编辑在途时，取消与关闭入口都被锁住', () => {
+  for (const source of [FORM, EDIT]) {
+    assert.match(source, /:before-close="beforeClose"/)
+    assert.match(source, /<el-button :disabled="saving" @click="visible = false">/)
+    assert.match(source, /:loading="saving" :disabled="saving" @click="submit"/)
+  }
+  for (const harness of [makeFormHarness(), makeEditHarness()]) {
+    let closed = 0
+    harness.saving.value = true
+    harness.beforeClose(() => { closed += 1 })
+    assert.equal(closed, 0)
+    harness.saving.value = false
+    harness.beforeClose(() => { closed += 1 })
+    assert.equal(closed, 1)
+  }
 })
 
 console.log('== 覆盖导入 ==')

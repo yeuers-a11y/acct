@@ -1,5 +1,8 @@
 <template>
-  <el-dialog v-model="visible" title="新增科目" width="640px" :close-on-click-modal="false">
+  <el-dialog
+    v-model="visible" title="新增科目" width="640px"
+    :close-on-click-modal="false" :before-close="beforeClose"
+  >
     <el-form :model="form" label-width="110px" label-position="right" class="sf">
       <el-form-item label="上级科目" required>
         <el-tree-select
@@ -44,8 +47,8 @@
     </el-form>
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">确定</el-button>
+      <el-button :disabled="saving" @click="visible = false">取消</el-button>
+      <el-button type="primary" :loading="saving" :disabled="saving" @click="submit">确定</el-button>
     </template>
   </el-dialog>
 </template>
@@ -214,8 +217,11 @@ function setAutoCode() {
   autoCode.value = form.code
 }
 
+let sessionSeq = 0
+
 // 打开时重置，并把上级科目带的属性一次性铺好
 watch(() => props.modelValue, (open) => {
+  ++sessionSeq
   if (!open) return
   const typed = String(props.preset || '').trim()
   const typedName = String(props.presetName || '').trim()
@@ -262,6 +268,11 @@ watch(() => props.modelValue, (open) => {
   if (!form.code) setAutoCode()
 })
 
+function beforeClose(done) {
+  if (saving.value) return
+  done()
+}
+
 // 换上级科目 → 类别、余额方向跟着重算；编码只在「本来就是自动接的」时重算
 watch(() => form.parent_id, (id) => {
   const parent = parentOf(id)
@@ -280,6 +291,7 @@ async function submit() {
   if (bad !== true) return ElMessage.warning(bad)
   const bookId = store.bookId
   const year = targetYear.value
+  const session = sessionSeq
   saving.value = true
   try {
     const created = await api.createSubject(bookId, {
@@ -296,8 +308,11 @@ async function submit() {
       // 以前这里写死 false，于是界面上新增的损益科目全都不参与结转。
       is_leaf: true, sort_no: 0
     })
-    if (store.bookId !== bookId || targetYear.value !== year) {
-      ElMessage.success(`已在原账套新增科目 ${created.code} ${created.name}`)
+    const sameTarget = store.bookId === bookId && targetYear.value === year
+    if (session !== sessionSeq || !visible.value || !sameTarget) {
+      ElMessage.success(sameTarget
+        ? `已新增科目 ${created.code} ${created.name}`
+        : `已在原账套新增科目 ${created.code} ${created.name}`)
       return
     }
     ElMessage.success(`已新增科目 ${created.code} ${created.name}`)

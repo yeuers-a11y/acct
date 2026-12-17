@@ -1,5 +1,8 @@
 <template>
-  <el-dialog v-model="visible" title="编辑科目" width="520px" :close-on-click-modal="false">
+  <el-dialog
+    v-model="visible" title="编辑科目" width="520px"
+    :close-on-click-modal="false" :before-close="beforeClose"
+  >
     <el-form :model="form" label-width="90px" label-position="right">
       <el-form-item label="科目编码" required>
         <el-input v-model="form.code" :disabled="codeLocked || saving" maxlength="32" />
@@ -11,8 +14,8 @@
     </el-form>
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">保存</el-button>
+      <el-button :disabled="saving" @click="visible = false">取消</el-button>
+      <el-button type="primary" :loading="saving" :disabled="saving" @click="submit">保存</el-button>
     </template>
   </el-dialog>
 </template>
@@ -37,12 +40,19 @@ const visible = computed({
   set: (value) => emit('update:modelValue', value)
 })
 const codeLocked = computed(() => !!props.subject?.has_current_year_activity)
+let sessionSeq = 0
 
 watch(() => props.modelValue, (open) => {
+  ++sessionSeq
   if (!open || !props.subject) return
   form.code = props.subject.code || ''
   form.name = props.subject.name || ''
 })
+
+function beforeClose(done) {
+  if (saving.value) return
+  done()
+}
 
 async function submit() {
   if (saving.value) return
@@ -51,13 +61,17 @@ async function submit() {
   const bookId = store.bookId
   const subjectId = props.subject?.id
   if (!bookId || !subjectId) return
+  const session = sessionSeq
   saving.value = true
   try {
     const updated = await api.updateSubject(bookId, subjectId, {
       code: form.code.trim(), name: form.name.trim()
     })
-    if (store.bookId !== bookId || props.subject?.id !== subjectId) {
-      ElMessage.success(`已保存原账套的科目 ${updated.code} ${updated.name}`)
+    const sameTarget = store.bookId === bookId && props.subject?.id === subjectId
+    if (session !== sessionSeq || !visible.value || !sameTarget) {
+      ElMessage.success(sameTarget
+        ? `已保存科目 ${updated.code} ${updated.name}`
+        : `已保存原账套的科目 ${updated.code} ${updated.name}`)
       return
     }
     ElMessage.success(`已保存科目 ${updated.code} ${updated.name}`)
