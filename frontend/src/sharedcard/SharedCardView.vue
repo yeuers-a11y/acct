@@ -418,6 +418,7 @@ const view = ref('cards') // 'cards' | 'detail'
 const activeTab = ref('work') // 'work' | 'links' | 'members' | 'statements'
 const busy = ref(false)
 let cardOpenSeq = 0
+let cardsLoadSeq = 0
 let workspaceLoadSeq = 0
 let statementsLoadSeq = 0
 
@@ -540,12 +541,15 @@ async function loadCatalog() {
 }
 
 async function loadCards() {
+  const seq = ++cardsLoadSeq
   cardsState.value = 'loading'
   try {
     const res = await api.get('/cards')
+    if (seq !== cardsLoadSeq) return
     cards.value = res.cards || []
     cardsState.value = 'ready'
   } catch (err) {
+    if (seq !== cardsLoadSeq) return
     cardsState.value = 'error'
     ElMessage.error(extractApiError(err, '共享卡列表读取失败'))
   }

@@ -133,6 +133,31 @@ function makeWriteHarness() {
   return { ...page, calls, gate, card, workspace, busy }
 }
 
+function makeCardsHarness() {
+  const requests = []
+  const cards = { value: [] }
+  const cardsState = { value: 'loading' }
+  const errors = []
+  const loadCards = new Function('deps', `
+    let cardsLoadSeq = 0
+    const { cards, cardsState, api, ElMessage } = deps
+    ${grabFn('loadCards')}
+    return loadCards
+  `)({
+    cards,
+    cardsState,
+    api: {
+      get() {
+        const request = deferred()
+        requests.push(request)
+        return request.promise
+      },
+    },
+    ElMessage: { error(message) { errors.push(message) } },
+  })
+  return { loadCards, requests, cards, cardsState, errors }
+}
+
 let pass = 0
 let fail = 0
 async function test(name, fn) {
@@ -214,6 +239,20 @@ await test('新建共享卡请求在途时，冻结输入表单和全部关闭�
   assert.match(dialog, /:show-close="!busy"/)
   assert.match(dialog, /<el-form[^>]*:disabled="busy"/)
   assert.match(dialog, /:disabled="busy"[^>]*>取消</)
+})
+
+await test('新建后的卡片列表不被更早发起的刷新响应覆盖', async () => {
+  const page = makeCardsHarness()
+  const older = page.loadCards()
+  const newer = page.loadCards()
+  page.requests[1].resolve({ cards: [{ id: 2, name: '新卡' }] })
+  await newer
+  page.requests[0].resolve({ cards: [{ id: 1, name: '旧列表' }] })
+  await older
+
+  assert.deepEqual(page.cards.value, [{ id: 2, name: '新卡' }])
+  assert.equal(page.cardsState.value, 'ready')
+  assert.equal(page.errors.length, 0)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  sharedcard_context_guard: ${pass} passed, ${fail} failed`)
