@@ -158,6 +158,7 @@ export function printWindow(w) {
  * **不能用 `window.open(拼接出来的 URL)`**：token 存在 localStorage，由 axios 拦截器
  * 注入到请求头，`window.open` 发出去的裸请求没有 Authorization，后端直接 401，
  * 用户看到的是新标签页里一个 JSON 错误，而不是文件。
+ * 返回 true 表示已触发保存；失败时已提示并返回 false，调用方可据此保留弹窗。
  */
 export async function downloadFile(path, params = {}, fallbackName = '导出.xlsx') {
   let res
@@ -167,13 +168,14 @@ export async function downloadFile(path, params = {}, fallbackName = '导出.xls
     // 出错时 axios 抛异常，响应体也是 blob，得自己解
     const detail = await blobDetail(e?.response)
     ElMessage.error(detail || '导出失败')
-    return
+    return false
   }
   if ((res.headers['content-type'] || '').includes('application/json')) {
     ElMessage.error((await blobDetail(res)) || '导出失败')
-    return
+    return false
   }
   saveBlob(res.data, filenameOf(res) || fallbackName)
+  return true
 }
 
 /**

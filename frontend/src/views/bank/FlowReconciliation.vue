@@ -5,7 +5,7 @@
         <h2>流水对账</h2>
       </div>
       <div class="flow-head-actions">
-        <el-button @click="openExportDialog">
+        <el-button :disabled="exportDialog.exporting" @click="openExportDialog">
           <el-icon><Download /></el-icon>导出资金线
         </el-button>
         <el-button :disabled="!store.canWrite" @click="loadAll">
@@ -262,7 +262,14 @@
                            @click="doReparse(row)">
                   重新解析
                 </el-button>
-                <el-button link type="primary" @click="doDownload(row)">下载原件</el-button>
+                <el-button
+                  link type="primary"
+                  :disabled="downloadingStatementId !== null"
+                  :loading="downloadingStatementId === row.id"
+                  @click="doDownload(row)"
+                >
+                  下载原件
+                </el-button>
                 <el-button link type="danger"
                            :disabled="!store.canWrite || reparsing || deletingStatementId"
                            @click="doDelete(row)">
@@ -964,6 +971,7 @@
         <el-form-item label="银行账户">
           <el-select
             v-model="exportDialog.account_subject_id"
+            :disabled="exportDialog.exporting"
             filterable clearable :persistent="false"
             placeholder="选择 1002 末级账户"
             class="flow-export-account"
@@ -979,6 +987,7 @@
         <el-form-item label="日期范围">
           <el-date-picker
             v-model="exportDialog.range"
+            :disabled="exportDialog.exporting"
             type="daterange"
             value-format="YYYY-MM-DD"
             range-separator="至"
@@ -996,7 +1005,7 @@
         <el-button @click="exportDialog.open = false">取消</el-button>
         <el-button
           type="primary"
-          :disabled="!exportDialog.account_subject_id"
+          :disabled="!exportDialog.account_subject_id || exportDialog.exporting"
           :loading="exportDialog.exporting"
           @click="doExportFundLine"
         >
@@ -1323,6 +1332,7 @@ const planLoad = useLatestLoad('bank/plan')
 // 这一页原来写成对象再取 `.loading` —— 全站独一份，也是唯一的破口。
 const loadingRows = rowsLoad.loading
 const uploading = ref(false)
+const downloadingStatementId = ref(null)
 const reparsing = ref(false)
 const deletingStatementId = ref(null)
 const committing = ref(false)
@@ -1620,6 +1630,7 @@ async function openFundIssue(issue) {
 }
 
 function openExportDialog() {
+  if (exportDialog.exporting) return
   const activeId = activeStatement.value?.account_subject_id
   exportDialog.account_subject_id = leafCashSubjects.value.some((s) => s.id === activeId)
     ? activeId
@@ -1629,19 +1640,36 @@ function openExportDialog() {
 }
 
 async function doExportFundLine() {
-  if (!exportDialog.account_subject_id) return
+  if (exportDialog.exporting
+    || !store.bookId
+    || !exportDialog.account_subject_id) return
+  const bookId = store.bookId
+  const accountSubjectId = exportDialog.account_subject_id
+  const range = Array.isArray(exportDialog.range)
+    ? [...exportDialog.range]
+    : exportDialog.range
+  const rangeKey = JSON.stringify(range)
   const subject = leafCashSubjects.value.find(
-    (s) => s.id === exportDialog.account_subject_id)
-  const params = fundLineExportParams(exportDialog.account_subject_id, exportDialog.range)
+    (s) => s.id === accountSubjectId)
+  const params = fundLineExportParams(accountSubjectId, range)
+  const bookName = store.currentBook?.name
+  const filename = [bookName, subject?.name || subject?.code]
+    .filter(Boolean).join('-') + '.xlsx'
   exportDialog.exporting = true
   try {
-    await downloadFile(
-      `/books/${store.bookId}/bank-statements/fund-line.xlsx`,
+    const exported = await downloadFile(
+      `/books/${bookId}/bank-statements/fund-line.xlsx`,
       params,
-      [store.currentBook?.name, subject?.name || subject?.code]
-        .filter(Boolean).join('-') + '.xlsx',
+      filename,
     )
-    exportDialog.open = false
+    const stillSame = exported
+      && store.bookId === bookId
+      && exportDialog.open
+      && exportDialog.account_subject_id === accountSubjectId
+      && JSON.stringify(exportDialog.range) === rangeKey
+    if (stillSame) exportDialog.open = false
+  } catch {
+    ElMessage.error('导出失败')
   } finally {
     exportDialog.exporting = false
   }
@@ -2154,10 +2182,19 @@ async function doReparse(statement) {
 }
 
 async function doDownload(statement) {
+  if (!statement || downloadingStatementId.value !== null) return
+  const bookId = store.bookId
+  if (!bookId) return
+  downloadingStatementId.value = statement.id
   try {
-    await api.downloadOriginal(store.bookId, statement.id, statement.filename)
+    await api.downloadOriginal(bookId, statement.id, statement.filename)
   } catch (e) {
-    ElMessage.error(e?.message || '下载失败')
+    const detail = e?.message || '下载失败'
+    ElMessage.error(store.bookId === bookId ? detail : `原账套下载失败：${detail}`)
+  } finally {
+    if (downloadingStatementId.value === statement.id) {
+      downloadingStatementId.value = null
+    }
   }
 }
 
