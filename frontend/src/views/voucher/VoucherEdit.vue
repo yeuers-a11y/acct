@@ -534,14 +534,15 @@ async function loadSubjects(year) {
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）——
   // 2026 与 2027 各有自己的科目表，凭证面板要显示**这张凭证所属的那一年**那张。
   const y = Number(year) || subjectYear.value || store.currentYear
-  if (!y) return
+  const bookId = store.bookId
+  if (!bookId || !y) return
   const seq = ++subjectSeq
   // include_inactive=true：老凭证上挂的那个科目可能已经停用，
   // 不返回的话格子里就空了（后端 list_subjects 的说明也是这么写的）。
   const tree = await subjectApi.subjectTree(
-    store.bookId, { year: y, include_inactive: true })
+    bookId, { year: y, include_inactive: true })
   // 过期的那一趟：不碰任何状态（见上面 subjectSeq 的说明）
-  if (seq !== subjectSeq) return
+  if (seq !== subjectSeq || store.bookId !== bookId) return
   subjectYear.value = y
   subjectTree.value = tree
   // 摊平成一条条，但**父子关系要留着**：凭证面板靠 parent_id 把科目摆成一棵树，
@@ -604,22 +605,26 @@ let balanceSeq = 0
 async function loadBalances() {
   const seq = ++balanceSeq
   const periodId = balancePeriodId.value
-  if (!store.bookId || !periodId) { balances.value = {}; return }
+  const bookId = store.bookId
+  const voucher = voucherId.value
+  if (!bookId || !periodId) { balances.value = {}; return }
   // 一张**还没落库**、插在某张中间的新凭证：它的位置由参照凭证定
   // （插在后面往后挪一号，插在前面占参照的号）——
   // 跟保存时用的是同一对参数，见 payload.insert_after / insert_position。
-  const ins = (!voucherId.value && insertCtx.value) ? insertCtx.value : null
+  const ins = (!voucher && insertCtx.value) ? insertCtx.value : null
   try {
-    const d = await ledgerApi.voucherBalances(store.bookId, {
+    const d = await ledgerApi.voucherBalances(bookId, {
       period_id: periodId,
-      voucher_id: voucherId.value || undefined,
+      voucher_id: voucher || undefined,
       insert_after: ins?.anchor_id || undefined,
       insert_position: ins?.position || undefined
     })
-    if (seq !== balanceSeq) return
+    if (seq !== balanceSeq || store.bookId !== bookId
+      || voucherId.value !== voucher || balancePeriodId.value !== periodId) return
     balances.value = d.balances || {}
   } catch {
-    if (seq !== balanceSeq) return
+    if (seq !== balanceSeq || store.bookId !== bookId
+      || voucherId.value !== voucher || balancePeriodId.value !== periodId) return
     balances.value = {}   // 拉不到就不显示，绝不拿旧数字挡住这一格
   }
 }
@@ -1897,6 +1902,8 @@ let voucherOfPrevBook = 0
  */
 function resetForm() {
   ++loadSeq
+  ++subjectSeq
+  ++balanceSeq
   // 换一张凭证 = 换一把幂等键（这一把键只对应「这一张新建的凭证」）。
   createKey.value = ''
   // 换一张凭证 = 换一枚乐观锁令牌（上一张的令牌对这一张没有意义）。
@@ -2403,9 +2410,20 @@ function onBeforeUnload(e) {
   e.returnValue = ''
 }
 
+/**
+ * 卸载前补交这一页的脏改动。
+ *
+ * 切账套时 store.bookId 会先变成新账套，再触发这里的卸载；不能因此跳过
+ * 原账套的保存。save() 自己认 formBookId，会把内容写回原账套。若 watcher
+ * 已经先抹过表单，lastSaved 与当前签名相同，这里自然也不会重复提交。
+ */
+function flushBeforeUnmount() {
+  setPendingFlush(flushIfDirty())
+}
+
 /** 组件被换掉（切账套 / 切期间时 MainLayout 的 viewKey 变化会直接重挂载）：
  *  这一条路没有路由跳转，`onBeforeRouteLeave` 根本不触发，只能在这儿补一趟。
- *  换账套时表单刚被 resetForm 抹平、什么都不脏，这里自然什么都不做。 */
+ *  切账套时也不能只看当前顶栏，否则原账套还没补交的改动会跟着组件一起丢。 */
 onBeforeUnmount(() => {
   clearTimeout(autoSaveTimer)
   onWindowResize.cancel()          // 还挂着的那一帧别再对着已卸载的 DOM 跑
@@ -2422,7 +2440,7 @@ onBeforeUnmount(() => {
   //
   // 现在把 promise 挂到跨组件的盒子里（utils/voucherFlush.js），
   // 新组件 onMounted 先 await 它再 load()。
-  if (formBookId.value === store.bookId) setPendingFlush(flushIfDirty())
+  flushBeforeUnmount()
 })
 
 /**
