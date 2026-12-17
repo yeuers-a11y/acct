@@ -29,7 +29,7 @@
 
         <el-upload
           drag :auto-upload="false" :show-file-list="false" accept=".xls,.xlsx,.xlsm"
-          :on-change="onFile" class="mb"
+          :disabled="uploading" :on-change="onFile" class="mb"
         >
           <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
           <div class="el-upload__text">把 Excel 拖到此处，或<em>点击选择文件</em></div>
@@ -208,6 +208,7 @@ const statusText = (s) => ({ PENDING: '待确认', COMMITTED: '已入库', DISCA
 const statusType = (s) => ({ PENDING: 'warning', COMMITTED: 'success', DISCARDED: 'info' }[s] || '')
 
 function onFile(f) {
+  if (uploading.value) return
   file.value = f.raw
 }
 

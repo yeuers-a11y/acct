@@ -113,11 +113,12 @@ function makeHarness() {
       runHistoryLoad, isHistoryStale,
     } = deps
     ${grabFn('upload', SRC)}
+    ${grabFn('onFile', SRC)}
     ${grabFn('commit', SRC)}
     ${grabFn('discard', SRC)}
     ${grabFn('reset', SRC)}
     ${grabFn('loadHistory', SRC)}
-    return { upload, commit, discard, reset, loadHistory }
+    return { upload, onFile, commit, discard, reset, loadHistory }
   `)({
     ...state,
     voucherApi,
@@ -168,6 +169,19 @@ await test('上传解析期间切账套，旧批次不进入新页面', async ()
   assert.equal(harness.step.value, 1)
   assert.equal(harness.result.value.batch_id, 'batch-1')
   assert.equal(harness.uploading.value, false)
+})
+
+await test('解析请求在途时不能另选文件来错配旧预览', () => {
+  assert.match(SRC, /<el-upload[\s\S]{0,180}:disabled="uploading"[\s\S]{0,100}:on-change="onFile"/)
+  const harness = makeHarness()
+  harness.step.value = 0
+  harness.uploading.value = true
+  const original = { name: '旧文件.xlsx' }
+  harness.file.value = original
+
+  harness.onFile({ raw: { name: '新文件.xlsx' } })
+
+  assert.equal(harness.file.value, original)
 })
 
 await test('部分导入确认期间切账套，不把旧批次提交到新账套', async () => {
