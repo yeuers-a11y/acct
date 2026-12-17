@@ -421,9 +421,11 @@ watch(viewKey, beginRouteLoad, { immediate: true, flush: 'sync' })
 
 async function refreshView() {
   if (refreshing.value) return
+  const bookId = store.bookId
+  const page = `${route.name}|${route.fullPath || route.path}`
   refreshing.value = true
   try {
-    queryCache.invalidate({ scope: 'book', bookId: store.bookId })
+    queryCache.invalidate({ scope: 'book', bookId })
     await store.bootstrap({ force: true })
   } catch {
     // 拉不到也让页面重挂：它自己取数时会再报一次错。
@@ -432,8 +434,14 @@ async function refreshView() {
     // **本地副本也要作废**：有一类页面进页面不发请求（明细账用本地那份，
     // 用户 2026-11-23 定的规矩）。用户点了刷新就是要最新的 —— 信号先发出去，
     // 页面自己把本地那份扔掉；壳层不认得哪一页有副本，也不该认得。
-    notifyManualRefresh()
-    refreshKey.value += 1
+    const stillHere = store.bookId === bookId
+      && `${route.name}|${route.fullPath || route.path}` === page
+    // 刷新在途时用户已经切走：旧刷新不能把新页面再重挂一次，
+    // 否则新页刚输入的内容会被这一下冲掉。切走后的页面会按自己的上下文取数。
+    if (stillHere) {
+      notifyManualRefresh()
+      refreshKey.value += 1
+    }
     refreshing.value = false
   }
 }
