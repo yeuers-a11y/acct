@@ -73,6 +73,8 @@ def test_编号写坏_422(client, auth, book):
     assert _print(client, auth, book, period_ids="abc").status_code == 422
     assert _print(client, auth, book, period_ids="").status_code == 422
     assert _print(client, auth, book, period_ids="0").status_code == 422
+    assert _print(client, auth, book, period_ids="2147483648").status_code == 422
+    assert _print(client, auth, book, voucher_ids="2147483648").status_code == 422
 
 
 def test_期间列表带上发票页数_供打印页提前拦上限(client, auth, db, book, make_voucher,

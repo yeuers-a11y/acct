@@ -71,6 +71,7 @@ from app.printing.template import (
 router = APIRouter(prefix="/api/books/{book_id}/print", tags=["打印与导出"])
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_POSTGRES_INT_MAX = 2_147_483_647
 
 
 def _deep_merge(base, override):
@@ -1625,7 +1626,9 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
             ))
         except ValueError as exc:
             raise HTTPException(422, "所选凭证编号格式无效") from exc
-        if not selected_ids or any(voucher_id <= 0 for voucher_id in selected_ids):
+        if not selected_ids or any(
+                voucher_id <= 0 or voucher_id > _POSTGRES_INT_MAX
+                for voucher_id in selected_ids):
             raise HTTPException(422, "至少选择一张有效凭证")
     selected_period_ids = None
     if period_ids is not None:
@@ -1635,7 +1638,8 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
             ))
         except ValueError as exc:
             raise HTTPException(422, "会计期间编号格式无效") from exc
-        if not selected_period_ids or any(pid <= 0 for pid in selected_period_ids):
+        if not selected_period_ids or any(
+                pid <= 0 or pid > _POSTGRES_INT_MAX for pid in selected_period_ids):
             raise HTTPException(422, "至少选择一个有效会计期间")
         # **归属校验与 `_period` 同一句**：不属于本账套的期间一律 404。
         # 期间 id 是前端传来的任意整数，不是授权凭据 —— 别家账套的期间拿过来
