@@ -87,6 +87,7 @@ function makeUploadPage(options = {}) {
   const state = {
     store: { bookId: 7, periodId: 11, canWrite: true },
     uploading: { value: false },
+    statementBusy: { value: false },
     canUpload: { value: true },
     pickedFile: { value: file },
     uploadForm: { account_subject_id: 31 },
@@ -107,7 +108,7 @@ function makeUploadPage(options = {}) {
   }
   const doUpload = new Function('deps', `
     const {
-      store, uploading, canUpload, pickedFile, uploadForm, api,
+      store, uploading, statementBusy, canUpload, pickedFile, uploadForm, api,
       ElMessage, loadAll, current, statements, visibleStatements,
       resetManualMapping, switchToStatementPeriod, tab,
     } = deps
@@ -334,10 +335,20 @@ await test('只读、无账套、缺文件/科目或在途时不发上传', asyn
   assert.equal(page.uploading.value, true)
 })
 
+await test('行写入或整份对账单操作在途时不开始上传', async () => {
+  const page = makeUploadPage()
+  page.statementBusy.value = true
+
+  await page.doUpload()
+
+  assert.equal(page.calls.uploads.length, 0)
+  assert.equal(page.uploading.value, false)
+})
+
 await test('上传在途时模板控件禁用且不接受新文件', () => {
   assert.match(VIEW, /v-model="uploadForm\.account_subject_id"[\s\S]{0,80}:disabled="!store\.canWrite \|\| uploading"/)
   assert.match(VIEW, /:disabled="!store\.canWrite \|\| uploading"[\s\S]{0,80}:on-change="onFile"/)
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canUpload \|\| uploading"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canUpload \|\| statementBusy"/)
   assert.match(VIEW, /function onFile\(file\) \{\s*if \(uploading\.value \|\| !store\.canWrite\) return/)
 })
 

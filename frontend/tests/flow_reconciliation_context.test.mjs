@@ -485,7 +485,7 @@ await test('手动列映射晚回时不覆盖已经切到的新账套', async ()
 await test('整份对账单写锁覆盖生成、解析、删除与全部行级写入', () => {
   assert.match(
     SRC,
-    /const statementStructureBusy = computed\(\(\) => \([\s\S]*?committing\.value \|\| reparsing\.value \|\| deletingStatementId\.value !== null/,
+    /const statementStructureBusy = computed\(\(\) => \([\s\S]*?committing\.value \|\| uploading\.value \|\| reparsing\.value \|\| deletingStatementId\.value !== null/,
   )
   assert.match(
     SRC,

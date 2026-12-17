@@ -125,7 +125,7 @@
                   </el-upload>
                   <el-button
                     type="primary"
-                    :disabled="!store.canWrite || !canUpload || uploading"
+                    :disabled="!store.canWrite || !canUpload || statementBusy"
                     :loading="uploading"
                     @click="doUpload"
                   >
@@ -1358,7 +1358,7 @@ const reclassifying = ref(false)
 /** 正在人工判断的行，忽略与两种复核结论共用，避免同一行互相覆盖。 */
 const rowDecisionBusy = ref(new Set())
 const statementStructureBusy = computed(() => (
-  committing.value || reparsing.value || deletingStatementId.value !== null
+  committing.value || uploading.value || reparsing.value || deletingStatementId.value !== null
 ))
 const statementBusy = computed(() => (
   statementStructureBusy.value
@@ -2009,7 +2009,7 @@ function jumpToPeriod(p) {
 }
 
 async function doUpload() {
-  if (uploading.value || !store.canWrite || !canUpload.value) return
+  if (uploading.value || statementBusy.value || !store.canWrite || !canUpload.value) return
   const bookId = store.bookId
   const periodId = store.periodId
   const file = pickedFile.value
