@@ -49,7 +49,7 @@ from app.accounting.mcp_proposals import (
 from app.accounting.util import find_period, input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.core.deps import is_read_only
+from app.core.deps import DB_INT_MAX, is_read_only
 from app.core.idempotency import request_hash
 from app.mcp.params import unwrap_item_list
 from app.models import Book, McpProposal, Period, Subject, SysUser, UserBook, Voucher
@@ -117,7 +117,8 @@ class _Op(BaseModel):
 #: 凭证 id 数组。**通道层兼容**：有的客户端会把嵌套数组包成
 #: ``{"item": [...]}``，单元素还会先压成标量（如 ``{"item": 999999}``）。
 #: 见 ``app/mcp/params.py``。
-VoucherIds = Annotated[list[int], BeforeValidator(unwrap_item_list),
+_DbId = Annotated[int, Field(ge=1, le=DB_INT_MAX)]
+VoucherIds = Annotated[list[_DbId], BeforeValidator(unwrap_item_list),
                        Field(min_length=1, max_length=200)]
 
 
@@ -133,28 +134,28 @@ class CreateSubjectOp(_Op):
     name: str = Field(min_length=1, max_length=200)
     category: Literal["ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT"]
     direction: Literal["DEBIT", "CREDIT"] = "DEBIT"
-    parent_id: Optional[int] = Field(default=None, gt=0)
+    parent_id: Optional[_DbId] = None
     carry_forward: bool = False
 
 
 class RenameSubjectOp(_Op):
     action: Literal["rename_subject"]
     year: int = Field(ge=2000, le=2200)
-    subject_id: int = Field(gt=0)
+    subject_id: _DbId
     name: str = Field(min_length=1, max_length=200)
 
 
 class RecodeSubjectOp(_Op):
     action: Literal["recode_subject"]
     year: int = Field(ge=2000, le=2200)
-    subject_id: int = Field(gt=0)
+    subject_id: _DbId
     code: SubjectCode
 
 
 class DeleteSubjectOp(_Op):
     action: Literal["delete_subject"]
     year: int = Field(ge=2000, le=2200)
-    subject_id: int = Field(gt=0)
+    subject_id: _DbId
 
 
 class PostVouchersOp(_Op):
@@ -205,7 +206,7 @@ class AccountingProposalIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    book_id: int = Field(gt=0)
+    book_id: _DbId
     idempotency_key: str = Field(min_length=1, max_length=128)
     reason: str = ""
     operations: list[ActionOperation] = Field(

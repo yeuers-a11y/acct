@@ -174,6 +174,52 @@ def test_未知动作与混合动作族被拒绝(book):
             ])
 
 
+@pytest.mark.parametrize("operations", [
+    pytest.param([{
+        "action": "create_subject", "year": 2026, "code": "9981",
+        "name": "父科目越界", "category": "ASSET",
+        "parent_id": 2147483648,
+    }], id="父科目编号"),
+    pytest.param([{
+        "action": "rename_subject", "year": 2026,
+        "subject_id": 2147483648, "name": "改名越界",
+    }], id="科目改名编号"),
+    pytest.param([{
+        "action": "recode_subject", "year": 2026,
+        "subject_id": 2147483648, "code": "9982",
+    }], id="科目改编码编号"),
+    pytest.param([{
+        "action": "delete_subject", "year": 2026,
+        "subject_id": 2147483648,
+    }], id="科目删除编号"),
+    pytest.param([{
+        "action": "delete_voucher", "voucher_ids": [2147483648],
+    }], id="凭证编号列表"),
+])
+def test_账务变更动作越界编号在校验层拒绝(db, book, admin_user, operations):
+    token = _token(db, admin_user)
+
+    with pytest.raises(ValidationError):
+        _create(db, token, admin_user, book, operations)
+
+
+def test_账务变更提案越界账套编号在校验层拒绝(db, book, admin_user):
+    token = _token(db, admin_user)
+
+    with pytest.raises(ValidationError):
+        svc.create_accounting_proposal(
+            _principal(token, admin_user),
+            svc.AccountingProposalIn(
+                book_id=2147483648,
+                idempotency_key="oversized-book",
+                reason="越界账套",
+                operations=[{
+                    "action": "delete_voucher", "voucher_ids": [1],
+                }],
+            ),
+        )
+
+
 # --------------------------------------------------------------------- 科目
 
 
