@@ -334,6 +334,7 @@ export default function createPeriodic(host) {
         runs.value = []
         plans.value = []
         amortRuns.value = []
+        resetVariablePreviewState(0)
       }
       async function switchBook() {
         await resetForBook()
@@ -364,10 +365,12 @@ export default function createPeriodic(host) {
           note: rule.note,
         }))
         tab.value = 'rules'
+        resetVariablePreviewState(0, true)
       }
       function resetDraft() {
         editingId.value = null
         draft.value = blankRule()
+        resetVariablePreviewState(0, true)
       }
       function addEntry(direction) {
         draft.value = { ...draft.value, entries: [...draft.value.entries, blankEntry(direction)] }
@@ -379,6 +382,7 @@ export default function createPeriodic(host) {
       function dropEntry(index) {
         const entries = draft.value.entries.filter((_entry, i) => i !== index)
         draft.value = { ...draft.value, entries: entries.length ? entries : blankRule().entries }
+        resetVariablePreviewState(null, true)
       }
       async function saveRule() {
         const saved = await host.api.post('/rules', { ...draft.value, book_id: bookId.value })
@@ -673,6 +677,41 @@ export default function createPeriodic(host) {
       const varTarget = () => entryVarTarget(varTargetIndex.value)
       const entrySummary = index => text(draft.value.entries[index]?.summary)
 
+      function refreshDraftVariables() {
+        if (!alive) return
+        const entries = draft.value.entries || []
+        const wanted = new Set()
+        const current = Number(varTargetIndex.value)
+        if (Number.isInteger(current) && current >= 0 && current < entries.length) {
+          wanted.add(current)
+        }
+        entries.forEach((entry, index) => {
+          if (String(entry.summary || '').includes('{')) wanted.add(index)
+        })
+        wanted.forEach(index => {
+          refreshVariables(entryVarTarget(index), entrySummary(index))
+        })
+      }
+
+      function resetVariablePreviewState(nextTargetIndex = null, refresh = false) {
+        if (varTimer) {
+          clearTimeout(varTimer)
+          varTimer = null
+        }
+        Object.keys(varSeq).forEach(key => { varSeq[key] += 1 })
+        varPreviews.value = {}
+        const entries = draft.value.entries || []
+        const lastIndex = Math.max(0, entries.length - 1)
+        if (nextTargetIndex !== null) {
+          varTargetIndex.value = Number.isInteger(nextTargetIndex)
+            ? Math.min(Math.max(nextTargetIndex, 0), lastIndex)
+            : 0
+        } else if (varTargetIndex.value < 0 || varTargetIndex.value > lastIndex) {
+          varTargetIndex.value = lastIndex
+        }
+        if (refresh) refreshDraftVariables()
+      }
+
       const loadVariables = async (target, template) => {
         if (!alive) return
         const seq = (varSeq[target.key] || 0) + 1
@@ -732,13 +771,11 @@ export default function createPeriodic(host) {
 
       // 清单常驻卡片头部：进页面就得有内容，不能等用户去点哪个按钮。
       host.onMounted(() => {
-        const target = varTarget()
-        refreshVariables(target, entrySummary(target.index))
+        refreshDraftVariables()
       })
       // 记账月份改了，变量取值跟着改（清单、预览、最后写进凭证的摘要同源）。
       host.watch([() => year.value, () => month.value], () => {
-        const target = varTarget()
-        refreshVariables(target, entrySummary(target.index))
+        refreshDraftVariables()
       })
       host.onUnmounted(() => {
         alive = false
