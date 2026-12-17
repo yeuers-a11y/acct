@@ -47,9 +47,11 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.models import Book, McpToken, SysUser, UserBook
 
-from app.mcp.errors import McpAuthError, McpForbiddenError, McpRateLimited
+from app.mcp.errors import (McpAuthError, McpBadRequest, McpForbiddenError,
+                            McpRateLimited)
 from app.mcp.memo import SESSION_MEMO_KEY, session_memo
 
 #: 明文令牌前缀。只用于识别与防呆 —— 避免把登录 JWT 当成 MCP 令牌传进来
@@ -462,6 +464,8 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
     :func:`_require_current_token_row` 那道按**账号类型**拒的前置筛。
     「只读」两道闸，都不依赖本函数放不放行。
     """
+    if not 1 <= book_id <= DB_INT_MAX:
+        raise McpBadRequest("账套编号超出数据库整数范围")
     if principal.is_readonly_all_books is True:
         book = db.get(Book, book_id)
         if book is None:
@@ -508,6 +512,8 @@ def require_book_with_link(
     :func:`require_book` 再 :func:`require_book_access` 会把 ``sys_user_book``
     连查两遍，而两份答案本来就出自同一条授权事实。
     """
+    if not 1 <= book_id <= DB_INT_MAX:
+        raise McpBadRequest("账套编号超出数据库整数范围")
     if principal.is_readonly_all_books is True:
         book = db.get(Book, book_id)
         if book is None:

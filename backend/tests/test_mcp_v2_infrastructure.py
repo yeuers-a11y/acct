@@ -634,6 +634,27 @@ def test_resolve_book_ref_ignores_archive_and_survives_unicode_digit(db, admin_u
         resolve_book_ref(db, p, "²")
 
 
+def test_resolve_book_ref_rejects_out_of_range_id(db, admin_user):
+    from app.mcp.errors import McpBadRequest
+    from app.mcp.params import resolve_book_ref
+
+    p = make_principal(user_id=admin_user.id)
+    for ref in (2147483648, "2147483648"):
+        with pytest.raises(McpBadRequest):
+            resolve_book_ref(db, p, ref)
+
+
+def test_mcp_book_auth_rejects_out_of_range_id(db, admin_user):
+    from app.mcp.auth import require_book, require_book_access
+    from app.mcp.errors import McpBadRequest
+
+    p = make_principal(user_id=admin_user.id)
+    with pytest.raises(McpBadRequest):
+        require_book(db, p, 2147483648)
+    with pytest.raises(McpBadRequest):
+        require_book_access(db, p, 2147483648)
+
+
 def test_write_tools_fail_closed_before_book_lookup(client, auth, db, admin_user, monkeypatch):
     """写工具必须在校验写开关与写能力之后才解析 book，防止只读令牌探测账套清单。"""
     from app.models import McpToken, SysUser

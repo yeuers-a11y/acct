@@ -17,6 +17,7 @@ from typing import Any, Iterable, Optional, Union
 
 from sqlalchemy.orm import Session
 
+from app.core.deps import DB_INT_MAX
 from app.mcp.auth import (McpPrincipal, accessible_books, require_book,
                           require_book_with_link)
 from app.mcp.errors import McpBadRequest, McpNotFoundError
@@ -232,12 +233,20 @@ def _book_id_literal(book: Union[int, str]) -> Optional[int]:
     if isinstance(book, bool):
         raise McpBadRequest("book 必须是账套 id（整数）或账套名称关键词")
     if isinstance(book, int):
+        if not 1 <= book <= DB_INT_MAX:
+            raise McpBadRequest("账套编号超出数据库整数范围")
         return int(book)
     raw = str(book or "").strip()
     if not raw:
         raise McpBadRequest("book 不能为空：请传账套 id 或账套名称关键词")
     if raw.isascii() and raw.isdigit():
-        return int(raw)
+        digits = raw.lstrip("0")
+        if len(digits) > 10:
+            raise McpBadRequest("账套编号超出数据库整数范围")
+        book_id = int(digits or "0")
+        if not 1 <= book_id <= DB_INT_MAX:
+            raise McpBadRequest("账套编号超出数据库整数范围")
+        return book_id
     return None
 
 
