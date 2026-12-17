@@ -204,5 +204,17 @@ await test('组说明请求在途时，第二次保存不再发出', async () =>
   assert.equal(page.busy.value, false)
 })
 
+await test('新建共享卡请求在途时，冻结输入表单和全部关闭入口', () => {
+  const dialog = SRC.slice(
+    SRC.indexOf('<el-dialog v-model="createDialogOpen"'),
+    SRC.indexOf('</el-dialog>', SRC.indexOf('<el-dialog v-model="createDialogOpen"')),
+  )
+  assert.match(dialog, /:close-on-click-modal="!busy"/)
+  assert.match(dialog, /:close-on-press-escape="!busy"/)
+  assert.match(dialog, /:show-close="!busy"/)
+  assert.match(dialog, /<el-form[^>]*:disabled="busy"/)
+  assert.match(dialog, /:disabled="busy"[^>]*>取消</)
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  sharedcard_context_guard: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

@@ -112,8 +112,9 @@
       </section>
 
       <!-- 新建共享卡弹窗 -->
-      <el-dialog v-model="createDialogOpen" title="新建共享卡" width="460px" destroy-on-close>
-        <el-form label-width="88px" @submit.prevent="submitCreateCard">
+      <el-dialog v-model="createDialogOpen" title="新建共享卡" width="460px" destroy-on-close
+                 :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
+        <el-form label-width="88px" :disabled="busy" @submit.prevent="submitCreateCard">
           <el-form-item label="卡片名称" required>
             <el-input v-model="newCard.name" placeholder="例如：基本户" />
           </el-form-item>
@@ -125,7 +126,7 @@
           </el-form-item>
         </el-form>
         <template #footer>
-          <el-button @click="createDialogOpen = false">取消</el-button>
+          <el-button :disabled="busy" @click="createDialogOpen = false">取消</el-button>
           <el-button
             type="primary"
             :loading="busy"
