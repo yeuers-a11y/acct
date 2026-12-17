@@ -408,8 +408,9 @@ const review = useProposalReview(bookId.value, proposalId.value)
 const {
   proposal, loading, loadError, busy, verifying, staleDetected, stateUnknown,
   terminal, expired, remainingMs, canConfirm, requiresPassword, unknownAction,
-  load, confirm, reject, start, stop,
+  load, confirm, reject, start, dispose,
 } = review
+let alive = true
 
 /**
  * 换一张提案（页内点「其他提案」跳过去）。
@@ -420,6 +421,7 @@ const {
 watch(
   () => [String(route.params?.id || ''), String(route.query?.book_id || '')],
   () => {
+    if (!alive) return
     const n = Number(route.query?.book_id)
     const nextBookId = Number.isInteger(n) && n > 0 ? n : 0
     const raw = String(route.params?.id || '')
@@ -724,7 +726,9 @@ function openConfirm() {
 
 function onConfirmOpened() {
   if (requiresPassword.value) {
-    void nextTick(() => passwordInputRef.value?.focus?.())
+    void nextTick(() => {
+      if (alive && confirmVisible.value) passwordInputRef.value?.focus?.()
+    })
   }
 }
 
@@ -734,13 +738,13 @@ function onConfirmClosed() {
 }
 
 async function doConfirm() {
-  if (busy.value || verifying.value || rejecting.value) return
+  if (!alive || busy.value || verifying.value || rejecting.value) return
   if (requiresPassword.value && !password.value) return ElMessage.warning('请输入当前密码')
   confirmError.value = ''
   const path = route.fullPath
   // 免密码的动作照样要本人点这一下 —— 只是不替服务端「顺手」递一个空密码。
   const result = await confirm(requiresPassword.value ? password.value : '')
-  if (path !== route.fullPath || result.reason === 'retargeted') return
+  if (!alive || path !== route.fullPath || result.reason === 'retargeted') return
   if (result.reason === 'busy') return
   password.value = ''
   if (result.ok) {
@@ -781,7 +785,9 @@ async function doConfirm() {
       || result.error?.message
       || '确认未通过，请检查后重试'
     if (requiresPassword.value) {
-      void nextTick(() => passwordInputRef.value?.focus?.())
+      void nextTick(() => {
+        if (alive && confirmVisible.value) passwordInputRef.value?.focus?.()
+      })
     }
     return
   }
@@ -789,7 +795,7 @@ async function doConfirm() {
 }
 
 async function askReject() {
-  if (terminal.value || busy.value || verifying.value || rejecting.value) return
+  if (!alive || terminal.value || busy.value || verifying.value || rejecting.value) return
   const path = route.fullPath
   rejecting.value = true
   try {
@@ -802,14 +808,14 @@ async function askReject() {
     } catch {
       return
     }
-    if (path !== route.fullPath) return
+    if (!alive || path !== route.fullPath) return
     const result = await reject()
-    if (path !== route.fullPath || result.reason === 'retargeted') return
+    if (!alive || path !== route.fullPath || result.reason === 'retargeted') return
     if (result.ok) ElMessage.success('已驳回，你的账没有任何改动')
   } catch {
     // 拦截器统一发声
   } finally {
-    if (path === route.fullPath) rejecting.value = false
+    if (alive && path === route.fullPath) rejecting.value = false
   }
 }
 
@@ -818,7 +824,10 @@ onMounted(() => {
   start()
   void load()
 })
-onUnmounted(stop)
+onUnmounted(() => {
+  alive = false
+  dispose()
+})
 </script>
 
 <style scoped>

@@ -114,6 +114,8 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * 状态读取都推进这一代次，旧快照不得再落页。
    */
   let snapshotSeq = 0
+  /** 组件是否仍存活；dispose() 后所有在途操作都不再落回页面。 */
+  let alive = true
 
   const status = computed(() => String(proposal.value?.status || '').toUpperCase())
   const terminal = computed(() => TERMINAL_STATUSES.includes(status.value))
@@ -145,7 +147,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   ))
 
   function applyProposal(data) {
-    if (!data || typeof data !== 'object') return null
+    if (!alive || !data || typeof data !== 'object') return null
     snapshotSeq += 1
     proposal.value = data
     if (terminal.value) verifying.value = false
@@ -164,18 +166,18 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   async function applyConfirmResponse(response, gen) {
     const data = response?.proposal || response
     if (data && typeof data === 'object' && (data.status || data.result)) {
-      if (gen !== generation) return null
+      if (!alive || gen !== generation) return null
       applyProposal(data)
       staleDetected.value = false
       return data
     }
     const fresh = await refresh({ silent: true }).catch(() => null)
-    if (gen !== generation) return null
+    if (!alive || gen !== generation) return null
     return fresh
   }
 
   async function refresh({ silent = true } = {}) {
-    if (!targetIsValid()) return null
+    if (!alive || !targetIsValid()) return null
     const gen = generation
     const key = targetKey()
     const snapshot = ++snapshotSeq
@@ -183,11 +185,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     try {
       data = await api.getProposal(target.bookId, target.proposalId, { silent })
     } catch (error) {
-      if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
+      if (!alive || snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
       throw error
     }
     // 等待期间用户换了一张提案：这份回执是**上一张**的，丢掉。
-    if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
+    if (!alive || snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return null
     const applied = applyProposal(data)
     // 显式重读 = 人重新看一眼这份预览；失效标记到这儿才算解除。
     staleDetected.value = false
@@ -196,7 +198,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
 
   async function refreshQuietly() {
     // 无效目标（脏路由/被清空的参数）不发请求，轮询也不发。
-    if (!targetIsValid()) return
+    if (!alive || !targetIsValid()) return
     const gen = generation
     const key = targetKey()
     const book = target.bookId
@@ -204,7 +206,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     const snapshot = ++snapshotSeq
     try {
       const fresh = await api.getProposal(book, pid, { silent: true })
-      if (!fresh || typeof fresh !== 'object') return
+      if (!alive || !fresh || typeof fresh !== 'object') return
       if (snapshot !== snapshotSeq || gen !== generation || key !== targetKey()) return
       // 摘要变了 = 人看过的右栏已经不是服务端此刻要执行的内容：
       // 只亮失效，**不用新快照覆盖**，否则确认的会是没看过的那一份。
@@ -219,6 +221,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   }
 
   async function load() {
+    if (!alive) return
     const gen = generation
     loading.value = true
     loadError.value = ''
@@ -229,10 +232,10 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     try {
       await refresh({ silent: false })
     } catch (error) {
-      if (gen === generation) loadError.value = failureText(error, '加载失败')
+      if (alive && gen === generation) loadError.value = failureText(error, '加载失败')
     } finally {
       // 旧目标的加载不能把新目标的「正在加载」提前关掉。
-      if (gen === generation) loading.value = false
+      if (alive && gen === generation) loading.value = false
     }
   }
 
@@ -244,10 +247,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * @returns {Promise<{ok:boolean, reason?:string}>}
    *   reason：``busy``（上一趟还在提交/核实）/ ``stale``（预览/状态已变）/
    *   ``password`` / ``terminal`` / ``unknown-action``（本页不认识这个动作）/
-   *   ``retargeted``（期间换了提案，这一趟作废）/
+   *   ``retargeted``（期间换了提案或审核页已卸载，这一趟作废）/
    *   ``rejected``（服务端明确拒绝）/ ``unknown``（结果不明，正在核实）。
    */
   async function confirm(password) {
+    if (!alive) return { ok: false, reason: 'retargeted' }
     if (!proposal.value) return { ok: false, reason: 'missing' }
     // 重复提交在这里拦住：结果不明时**只查不重发**，不能靠按钮禁用来保证。
     if (busy.value || verifying.value) return { ok: false, reason: 'busy' }
@@ -272,7 +276,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
       try {
         fresh = await api.getProposal(book, pid, { silent: true })
       } catch {
-        if (gen !== generation) return { ok: false, reason: 'retargeted' }
+        if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
         // **没拿到快照 = 状态没核实到**。别按「有没有 response」分流：
         // 404 / 403 / 5xx 都是**读不到**，不是「服务端给了权威答复」——
         // 只有 200 且是提案本身才算答复。读不到就摆「重新加载」的路，
@@ -280,7 +284,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         stateUnknown.value = true
         return { ok: false, reason: 'stale' }
       }
-      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
       if (!fresh || typeof fresh !== 'object') {
         staleDetected.value = true
         return { ok: false, reason: 'stale' }
@@ -308,7 +312,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         // 的策略，客户端塞一个空串不该把它变成一次密码校验。
         if (String(password || '')) payload.password = password
         const response = await api.confirmProposal(book, pid, payload)
-        if (gen !== generation) {
+        if (!alive || gen !== generation) {
           // 请求已经成功落到发起账套：即使视图回执要丢弃，别的标签页也得作废缓存。
           notifyBookChanged(book, 'mcp-proposal')
           return { ok: false, reason: 'retargeted' }
@@ -316,7 +320,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         await applyConfirmResponse(response, gen)
         // 换过目标时 applyConfirmResponse 会丢弃回执；只认代数，避免把「回执形状陌生
         // + 重读取不到」误判成换目标。写入已成功，照发起账套发通知（不是新账套）。
-        if (gen !== generation) {
+        if (!alive || gen !== generation) {
           notifyBookChanged(book, 'mcp-proposal')
           return { ok: false, reason: 'retargeted' }
         }
@@ -324,12 +328,12 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         notifyBookChanged(book, 'mcp-proposal')
         return { ok: true }
       } catch (error) {
-        if (gen !== generation) return { ok: false, reason: 'retargeted' }
+        if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
         if (error?.response) {
           // 服务端明确拒绝（摘要旧了、已被别人处理、密码不对……）：
           // 把权威状态拉回来，按钮跟着变。
           await refreshQuietly()
-          if (gen !== generation) return { ok: false, reason: 'retargeted' }
+          if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
           return { ok: false, reason: 'rejected', error }
         }
         // **没有响应 = 结果不明**：可能已经执行成功，也可能没有。
@@ -343,7 +347,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
       }
     } finally {
       // 旧目标的 finally 不能清掉新目标正在提交的 busy。
-      if (gen === generation) busy.value = false
+      if (alive && gen === generation) busy.value = false
     }
   }
 
@@ -366,10 +370,10 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   } = {}) {
     for (let i = 0; i < attempts; i += 1) {
       await delay(waitMs)
-      if (gen !== generation) return { recovered: false, status: '', discarded: true }
+      if (!alive || gen !== generation) return { recovered: false, status: '', discarded: true }
       try {
         const fresh = await api.getProposal(book, pid, { silent: true })
-        if (gen !== generation) return { recovered: false, status: '', discarded: true }
+        if (!alive || gen !== generation) return { recovered: false, status: '', discarded: true }
         if (!fresh || typeof fresh !== 'object') continue
         const applied = applyProposal(fresh)
         staleDetected.value = false
@@ -388,9 +392,10 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         // 服务端还停在待审：**不代表失败**（别的标签页可能正在执行），继续核实。
       } catch {
         // 网络还没恢复，下一轮再试
-        if (gen !== generation) return { recovered: false, status: '', discarded: true }
+        if (!alive || gen !== generation) return { recovered: false, status: '', discarded: true }
       }
     }
+    if (!alive || gen !== generation) return { recovered: false, status: '', discarded: true }
     // 短核实用完了，还是没结论：**放开按钮**。
     //
     // 硬撑着不放，两颗按钮就一直灰着 —— 页面看着像死了，用户除了刷新没别的
@@ -405,6 +410,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
 
   /** 驳回（不改业务数据，只关掉提案）。 */
   async function reject() {
+    if (!alive) return { ok: false, reason: 'retargeted' }
     if (!proposal.value) return { ok: false, reason: 'missing' }
     if (busy.value || verifying.value) return { ok: false, reason: 'busy' }
     if (terminal.value) return { ok: false, reason: 'terminal' }
@@ -418,17 +424,17 @@ export function useProposalReview(bookId, proposalId, options = {}) {
       const response = await api.rejectProposal(book, pid, { preview_digest: digest })
       // 提案列表/审核页在同账套的其他标签页里也要跟着变。
       notifyBookChanged(book, 'mcp-proposal')
-      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
       await applyConfirmResponse(response, gen)
-      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
       return { ok: true }
     } catch (error) {
-      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
       await refreshQuietly()
-      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!alive || gen !== generation) return { ok: false, reason: 'retargeted' }
       return { ok: false, reason: 'rejected', error }
     } finally {
-      if (gen === generation) busy.value = false
+      if (alive && gen === generation) busy.value = false
     }
   }
 
@@ -439,6 +445,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * 摘要去确认另一张，那是在没人看过的那份预览上落库。
    */
   async function retarget(nextBookId, nextProposalId) {
+    if (!alive) return null
     // 先换代：任何在途请求从这里开始作废（包括 A → B → A 回到同一张）。
     generation += 1
     snapshotSeq += 1
@@ -457,8 +464,10 @@ export function useProposalReview(bookId, proposalId, options = {}) {
 
   /** 切回前台 / 每 30 秒：重验一次状态。只订阅、不重挂页面。 */
   function start() {
+    if (!alive) return
     stop()
     focusHandler = () => {
+      if (!alive) return
       now.value = Date.now()
       void refreshQuietly()
     }
@@ -472,6 +481,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
       document.addEventListener('visibilitychange', visibilityHandler)
     }
     timer = setInterval(() => {
+      if (!alive) return
       now.value = Date.now()
       if (typeof document !== 'undefined' && document.hidden) return
       if (terminal.value) return
@@ -493,6 +503,19 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     }
     focusHandler = null
     visibilityHandler = null
+  }
+
+  /**
+   * 页面卸载：停掉轮询，并让所有在途确认、驳回与核实循环整趟作废。
+   *
+   * 与 stop() 分开：stop() 只是暂停轮询，之后仍可 start()；
+   * 一旦离开页面，旧实例就不该再发写请求或改写自己的状态。
+   */
+  function dispose() {
+    if (!alive) return
+    alive = false
+    generation += 1
+    stop()
   }
 
   return {
@@ -518,5 +541,6 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     retarget,
     start,
     stop,
+    dispose,
   }
 }

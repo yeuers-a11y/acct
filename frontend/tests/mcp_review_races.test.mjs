@@ -601,6 +601,97 @@ await t('两次状态轮询乱序返回，旧回包不能覆盖新回包', async
 })
 
 console.log('')
+console.log('== 审核页卸载：迟到回包与核实循环 ==')
+
+await t('卸载后确认前重验晚回：不再发确认，也不改旧页', async () => {
+  const gate = deferred()
+  let gets = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      gets += 1
+      return gets === 2 ? gate.promise : proposal()
+    },
+    [`POST ${CONFIRM}`]: () => proposal({ status: 'APPLIED', can_confirm: false }),
+  })
+  const review = freshReview()
+  try {
+    await review.load()
+    const pending = review.confirm('pw')
+    await until(() => gets === 2, '确认前重验发出')
+    review.dispose()
+    gate.resolve(proposal())
+    const result = await pending
+    assert.equal(result.reason, 'retargeted')
+    assert.equal(stub.count('POST', CONFIRM), 0, '离页后仍把确认请求发出去了')
+    assert.equal(review.status.value, 'PENDING')
+    assert.equal(review.staleDetected.value, false)
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('确认请求在途卸载：晚到回执不能把旧页改成已执行', async () => {
+  const gate = deferred()
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => proposal(),
+    [`POST ${CONFIRM}`]: () => gate.promise.then(() => proposal({
+      status: 'APPLIED', can_confirm: false, result: [{ voucher_no: '记0012' }],
+    })),
+  })
+  const review = freshReview()
+  try {
+    await review.load()
+    const pending = review.confirm('pw')
+    await until(() => stub.count('POST', CONFIRM) === 1, '确认请求发出')
+    review.dispose()
+    gate.resolve()
+    const result = await pending
+    assert.equal(result.reason, 'retargeted')
+    assert.equal(review.status.value, 'PENDING')
+    assert.equal(review.terminal.value, false, '离页后的回执仍改写了旧实例')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('结果不明核实期间卸载：停止后续查询，也不再写「没核实到」', async () => {
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => proposal(),
+    [`POST ${CONFIRM}`]: () => ({ __error: new Error('Network Error') }),
+  })
+  const review = freshReview({ recoverAttempts: 3, recoverWaitMs: 20 })
+  try {
+    await review.load()
+    const pending = review.confirm('pw')
+    await until(() => review.verifying.value, '进入结果核实')
+    review.dispose()
+    const getsAfterStop = stub.count('GET', DETAIL)
+    await wait(80)
+    assert.equal(stub.count('GET', DETAIL), getsAfterStop, '离页后核实循环仍在查状态')
+    assert.equal(review.stateUnknown.value, false, '离页后仍把旧实例写成了状态未知')
+    assert.equal((await pending).reason, 'retargeted')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('驳回请求在途卸载：晚到回执不能把旧页标成已驳回', async () => {
+  const gate = deferred()
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => proposal(),
+    [`POST ${REJECT}`]: () => gate.promise.then(() => proposal({
+      status: 'REJECTED', can_confirm: false,
+    })),
+  })
+  const review = freshReview()
+  try {
+    await review.load()
+    const pending = review.reject()
+    await until(() => stub.count('POST', REJECT) === 1, '驳回请求发出')
+    review.dispose()
+    gate.resolve()
+    const result = await pending
+    assert.equal(result.reason, 'retargeted')
+    assert.equal(review.status.value, 'PENDING')
+    assert.equal(review.terminal.value, false, '离页后的驳回回执仍改写了旧实例')
+  } finally { stub.restore(); review.stop() }
+})
+
+console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()
 process.exit(fail === 0 ? 0 : 1)
