@@ -30,7 +30,7 @@ from app.accounting import importer as svc_import
 from app.accounting import organize as svc_organize
 from app.accounting import vouchers as svc
 from app.accounting.util import constraint_name, find_period, money
-from app.api.schemas import BatchIds, VoucherIn
+from app.api.schemas import BatchIds, DbId, VoucherIn
 from app.core.business_time import business_today
 from app.core import idempotency as idem
 from app.core.db import begin_repeatable_read, get_db
@@ -197,11 +197,11 @@ def _book_period(db: Session, book: Book, period_id: int | None, label: str) -> 
 
 @router.get("")
 def query(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-          from_period_id: Optional[int] = None, to_period_id: Optional[int] = None,
+          from_period_id: Optional[DbId] = None, to_period_id: Optional[DbId] = None,
           date_from: Optional[date] = None, date_to: Optional[date] = None,
           status: Optional[str] = None, source: Optional[str] = None,
           keyword: Optional[str] = None, min_amount: Optional[Decimal] = None,
-          max_amount: Optional[Decimal] = None, subject_id: Optional[int] = None,
+          max_amount: Optional[Decimal] = None, subject_id: Optional[DbId] = None,
           sort: str = Query(svc.DEFAULT_SORT, pattern="^(no_asc|no_desc|date_asc|date_desc)$"),
           page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
     # 总数与本页来自不同 SQL：固定同一快照，并发新增/删除不会让二者错位。
@@ -422,7 +422,7 @@ def update(voucher_id: int, payload: VoucherIn, book: Book = Depends(get_my_book
 
 
 @router.delete("/{voucher_id}")
-def remove(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def remove(voucher_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
            _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     v = db.get(Voucher, voucher_id)
     if v is None or v.book_id != book.id:

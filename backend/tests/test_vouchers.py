@@ -1516,6 +1516,38 @@ def test_分录科目编号越界被拒_不是500(client, auth, book):
     assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
 
 
+@pytest.mark.parametrize("field", ["from_period_id", "to_period_id", "subject_id"])
+def test_凭证查询的越界编号被拒_不是500(client, auth, book, field):
+    r = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={field: 2_147_483_648},
+    )
+    assert r.status_code == 422, f"{field} 返回 {r.status_code}：{r.text}"
+    ok = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={field: 2_147_483_647},
+    )
+    expected = 404 if field.endswith("period_id") else 200
+    assert ok.status_code == expected, (
+        f"{field} 的最大合法值没有走正常业务处理：{ok.status_code} {ok.text}"
+    )
+
+
+def test_删除路径的越界凭证编号被拒_不是500(client, auth, book):
+    r = client.delete(
+        f"/api/books/{book.id}/vouchers/2147483648",
+        headers=auth,
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+    ok = client.delete(
+        f"/api/books/{book.id}/vouchers/2147483647",
+        headers=auth,
+    )
+    assert ok.status_code == 404, f"最大合法编号应走不存在判断：{ok.status_code} {ok.text}"
+
+
 def test_金额量级越界时凭证没有落库(client, db, auth, book, subjects):
     """拒绝要干净：不能留下一张「半张凭证」。"""
     before = db.scalar(select(func.count()).select_from(Voucher))
