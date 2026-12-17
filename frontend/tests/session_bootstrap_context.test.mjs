@@ -158,6 +158,89 @@ await test('同一会话并发 bootstrap 仍共享一趟请求', async () => {
   }
 })
 
+await test('启动期间用户切账套，旧回包不得把账套与期间拨回去', async () => {
+  const gate = deferred()
+  const realGet = http.get
+  http.get = (url) => {
+    if (url === '/bootstrap') return gate.promise
+    if (url === '/books/12/periods') {
+      return Promise.resolve({
+        data: [{ id: 122, book_id: 12, code: '2026-01', locked: false }],
+      })
+    }
+    return Promise.resolve({ data: [] })
+  }
+  const store = fresh()
+  store.applyToken({ access_token: 'tok', user: { id: 1, username: 'boss' } })
+  store.books = [
+    { id: 11, name: '账套11', latest_year: 2026 },
+    { id: 12, name: '账套12', latest_year: 2026 },
+  ]
+  store.bookId = 11
+  store.periods = [{ id: 111, book_id: 11, code: '2026-01', locked: false }]
+  store.periodId = 111
+  store.periodsBookId = 11
+  store.booksLoaded = true
+  store.contextStatus = 'ready'
+  try {
+    const booting = store.bootstrap()
+    await store.setBook(12)
+    assert.equal(store.bookId, 12)
+    assert.equal(store.periodId, 122)
+
+    gate.resolve({
+      data: {
+        ...payload(1, 11),
+        selected_period_id: 111,
+      },
+    })
+    const result = await booting
+    assert.equal(store.bookId, 12, '旧 bootstrap 把账套拨回 11 了')
+    assert.equal(store.periodId, 122, '旧 bootstrap 把期间拨回 11 的期间了')
+    assert.equal(store.periodsBookId, 12)
+    assert.deepEqual(store.periods.map((period) => period.id), [122])
+    assert.equal(store.contextStatus, 'ready')
+    assert.equal(result, null)
+  } finally {
+    http.get = realGet
+  }
+})
+
+await test('启动期间用户改期间，旧回包不得把顶栏期间拨回去', async () => {
+  const gate = deferred()
+  const realGet = http.get
+  http.get = () => gate.promise
+  const store = fresh()
+  store.applyToken({ access_token: 'tok', user: { id: 1, username: 'boss' } })
+  store.books = [{ id: 11, name: '账套11', latest_year: 2026 }]
+  store.bookId = 11
+  store.periods = [
+    { id: 111, book_id: 11, code: '2026-01', locked: false },
+    { id: 112, book_id: 11, code: '2026-02', locked: false },
+  ]
+  store.periodId = 111
+  store.periodsBookId = 11
+  store.booksLoaded = true
+  store.contextStatus = 'ready'
+  try {
+    const booting = store.bootstrap()
+    store.setPeriod(112)
+    gate.resolve({
+      data: {
+        ...payload(1, 11),
+        selected_period_id: 111,
+      },
+    })
+    const result = await booting
+    assert.equal(store.periodId, 112, '旧 bootstrap 把用户刚选的期间拨回 111 了')
+    assert.equal(store.bookId, 11)
+    assert.equal(store.contextStatus, 'ready')
+    assert.equal(result, null)
+  } finally {
+    http.get = realGet
+  }
+})
+
 console.log(`\n通过 ${pass} / 失败 ${fail}`)
 await vite.close()
 process.exit(fail === 0 ? 0 : 1)

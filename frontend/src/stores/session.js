@@ -44,6 +44,17 @@ function isCurrentBootstrap(store, token, epoch) {
   return store.token === token && (bootstrapEpoch.get(store) || 0) === epoch
 }
 
+function isSameBootstrapContext(store, bookId, periodId) {
+  return store.bookId === bookId && store.periodId === periodId
+}
+
+function abandonStaleBootstrap(store, previousStatus) {
+  if (store.contextStatus === 'refreshing' || store.contextStatus === 'loading') {
+    store.contextStatus = store.books.length ? 'ready' : previousStatus
+  }
+  return null
+}
+
 function nextPeriodLoadSeq(store) {
   const seq = (periodLoadSeq.get(store) || 0) + 1
   periodLoadSeq.set(store, seq)
@@ -847,13 +858,19 @@ const useSessionStoreBase = defineStore('session', {
       const previous = bootstrapPromises.get(this)
       if (previous && previous.token === token) return previous.promise
 
+      const bookId = this.bookId
+      const periodId = this.periodId
+      const previousStatus = this.contextStatus
       const epoch = bootstrapEpoch.get(this) || 0
       this.contextStatus = this.books.length ? 'refreshing' : 'loading'
       let promise
       promise = (async () => {
         try {
-          const data = await authApi.bootstrap(this.bookId, this.periodId)
+          const data = await authApi.bootstrap(bookId, periodId)
           if (!isCurrentBootstrap(this, token, epoch)) return null
+          if (!isSameBootstrapContext(this, bookId, periodId)) {
+            return abandonStaleBootstrap(this, previousStatus)
+          }
           if (!data || !Array.isArray(data.books) || !Array.isArray(data.periods)) {
             await this.loadBooks()
             if (!isCurrentBootstrap(this, token, epoch)) return null
@@ -867,12 +884,18 @@ const useSessionStoreBase = defineStore('session', {
           const status = error?.response?.status
           if (status === 404 || status === 405) {
             if (!isCurrentBootstrap(this, token, epoch)) return null
+            if (!isSameBootstrapContext(this, bookId, periodId)) {
+              return abandonStaleBootstrap(this, previousStatus)
+            }
             await this.loadBooks()
             if (!isCurrentBootstrap(this, token, epoch)) return null
             this.contextStatus = 'ready'
             return { books: this.books, periods: this.periods, user: this.user }
           }
           if (!isCurrentBootstrap(this, token, epoch)) return null
+          if (!isSameBootstrapContext(this, bookId, periodId)) {
+            return abandonStaleBootstrap(this, previousStatus)
+          }
           this.contextStatus = this.books.length ? 'snapshot-error' : 'error'
           throw error
         } finally {
