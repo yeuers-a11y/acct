@@ -2314,20 +2314,39 @@ async function doDismissReview(row) {
 }
 
 async function doCommit() {
-  if (!activeStatementId.value) return
+  const bookId = store.bookId
+  const statementId = activeStatementId.value
+  if (!bookId || !statementId || committing.value) return
   committing.value = true
   try {
-    const result = await api.commitVouchers(store.bookId, activeStatementId.value)
+    let result
+    try {
+      result = await api.commitVouchers(bookId, statementId)
+    } catch (e) {
+      ElMessage.error(e?.response?.data?.detail || '生成凭证失败')
+      return
+    }
     const failed = result.failures?.length || 0
     if (failed) {
       ElMessage.warning(`生成了 ${result.created_count} 张凭证，${failed} 条没生成（见流水明细里的原因）`)
     } else {
       ElMessage.success(`生成了 ${result.created_count} 张凭证`)
     }
-    await loadRows()
-    await loadAll()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '生成凭证失败')
+    // 请求已经成功，但用户可能已经切去另一份对账单或另一本账；旧页面的刷新
+    // 不能落到新页面上，更不能把新页面刚拿到的清单抹掉。
+    if (store.bookId !== bookId || activeStatementId.value !== statementId) return
+    // 服务端已经处理过这一份计划。刷新慢或失败时先撤掉可提交清单，
+    // 否则旧按钮还能再点一次，用户会以为刚才没有生成成功。
+    plan.value = null
+    try {
+      await loadRows()
+      if (store.bookId !== bookId || activeStatementId.value !== statementId) return
+      await loadAll()
+    } catch {
+      if (store.bookId === bookId && activeStatementId.value === statementId) {
+        ElMessage.warning('凭证已生成，但页面刷新失败，请手动刷新')
+      }
+    }
   } finally {
     committing.value = false
   }
