@@ -343,7 +343,8 @@
                   按指定重新解析
                 </el-button>
                 <el-button
-                  :disabled="!store.canWrite || !manualMappingCount"
+                  :disabled="!store.canWrite || !manualMappingCount || reparsing || savingProfile"
+                  :loading="savingProfile"
                   @click="rememberFormat"
                 >
                   记住这个格式
@@ -371,7 +372,9 @@
                 <el-table-column label="命中" width="80" prop="hit_count" />
                 <el-table-column label="操作" width="80">
                   <template #default="{ row }">
-                    <el-button link type="danger" :disabled="!store.canWrite" @click="doDeleteProfile(row)">
+                    <el-button link type="danger"
+                               :disabled="!store.canWrite || savingProfile || deletingProfileId !== null"
+                               @click="doDeleteProfile(row)">
                       删除
                     </el-button>
                   </template>
@@ -452,12 +455,15 @@
               />
             </el-form-item>
             <el-form-item>
-              <el-button type="primary" :disabled="!store.canWrite" :loading="savingRule" @click="saveRule">
+              <el-button type="primary" :disabled="!store.canWrite || deletingRuleId !== null"
+                         :loading="savingRule" @click="saveRule">
                 {{ editingRuleId ? '保存修改' : '新增规则' }}
               </el-button>
               <!-- **编辑中给一条退路**：不然点完「保存修改」之后，
                    表单还摆着刚才那条内容，看不出是「还在改」还是「忘了保存」。 -->
-              <el-button v-if="editingRuleId" :disabled="!store.canWrite" @click="cancelEditRule">
+              <el-button v-if="editingRuleId"
+                         :disabled="!store.canWrite || savingRule || deletingRuleId !== null"
+                         @click="cancelEditRule">
                 取消
               </el-button>
             </el-form-item>
@@ -563,10 +569,14 @@
                 <!-- **编辑走上面那张表单**（2026-10-28）：表格只负责「看」，
                      改的动作有明确的入口 —— 点「编辑」把那条规则调进表单，
                      占位符、示例、预览都还在那儿。 -->
-                <el-button link type="primary" :disabled="!store.canWrite" @click="startEditRule(row)">
+                <el-button link type="primary"
+                           :disabled="!store.canWrite || savingRule || deletingRuleId !== null"
+                           @click="startEditRule(row)">
                   编辑
                 </el-button>
-                <el-button link type="danger" :disabled="!store.canWrite" @click="doDeleteRule(row)">
+                <el-button link type="danger"
+                           :disabled="!store.canWrite || savingRule || deletingRuleId !== null"
+                           @click="doDeleteRule(row)">
                   删除
                 </el-button>
               </template>
@@ -1289,7 +1299,11 @@ const suspicious = ref(null)
 /** 存疑凭证是懒加载的 —— 加载完之前不许说「没有存疑凭证」（那是句假话）。 */
 const loadingSuspicious = ref(false)
 
-const loading = ref(false)
+const {
+  loading,
+  run: runAllLoad,
+  isStale: isAllLoadStale,
+} = useLatestLoad('bank/all')
 /** 只认最新一趟：连点两份对账单时，先发后到的旧清单/旧流水不许写回（F61）。 */
 const rowsLoad = useLatestLoad('bank/rows')
 const planLoad = useLatestLoad('bank/plan')
@@ -1309,6 +1323,9 @@ const reparsing = ref(false)
 const deletingStatementId = ref(null)
 const committing = ref(false)
 const savingRule = ref(false)
+const deletingRuleId = ref(null)
+const savingProfile = ref(false)
+const deletingProfileId = ref(null)
 const savingPlan = ref(false)
 const reclassifying = ref(false)
 /** 正在复核的行 id —— 复核中把这一行的两颗按钮置灰。 */
@@ -1697,17 +1714,23 @@ const manualMappingCount = computed(() => Object.keys(manualMapping).filter(
 ).length)
 
 async function loadAll() {
-  loading.value = true
+  const bookId = store.bookId
+  const year = store.currentYear
+  if (!bookId) return
   try {
-    const [list, flat, ruleList, profileList, issueData] = await Promise.all([
-      api.listStatements(store.bookId),
-      subjectApi.subjectFlat(store.bookId, {
-        year: store.currentYear, include_inactive: true,
+    const loaded = await runAllLoad(() => Promise.all([
+      api.listStatements(bookId),
+      subjectApi.subjectFlat(bookId, {
+        year, include_inactive: true,
       }),
-      api.listRules(store.bookId),
-      api.listProfiles(store.bookId),
-      api.listFundLineIssues(store.bookId),
-    ])
+      api.listRules(bookId),
+      api.listProfiles(bookId),
+      api.listFundLineIssues(bookId),
+    ]))
+    if (isAllLoadStale(loaded)
+      || store.bookId !== bookId
+      || store.currentYear !== year) return
+    const [list, flat, ruleList, profileList, issueData] = loaded
     // **共享卡上的对账单只引用、不并入本账套台账**：它没有宿主侧的 id，
     // 也不能在这一页制证 / 删除。混进 statements 会让「选对账单」拿到
     // 一个空 id，所以这里就分开存。
@@ -1723,9 +1746,8 @@ async function loadAll() {
       if (again) current.value = again
     }
   } catch (e) {
+    if (store.bookId !== bookId || store.currentYear !== year) return
     ElMessage.error(e?.response?.data?.detail || '加载失败')
-  } finally {
-    loading.value = false
   }
 }
 
@@ -2461,6 +2483,7 @@ async function doCommit() {
 }
 
 async function saveRule() {
+  if (savingRule.value || deletingRuleId.value) return
   if (!ruleForm.account_subject_code) {
     ElMessage.warning('先选这张卡 —— 规则只对它管的那张卡生效')
     return
@@ -2476,6 +2499,7 @@ async function saveRule() {
     return
   }
   savingRule.value = true
+  const bookId = store.bookId
   const editing = editingRuleId.value
   // **只发表单上有的字段**：``active`` 不在表单里（表格只显示它），
   // 发了就会把一条被停用的规则**偷偷改回启用**。
@@ -2489,40 +2513,66 @@ async function saveRule() {
   }
   try {
     if (editing) {
-      await api.updateRule(store.bookId, editing, payload)
+      await api.updateRule(bookId, editing, payload)
     } else {
-      await api.createRule(store.bookId, { ...payload, active: true })
+      await api.createRule(bookId, { ...payload, active: true })
+    }
+    if (store.bookId !== bookId) {
+      ElMessage.success(editing ? '已保存原账套的规则修改' : '已在原账套新增规则')
+      return
     }
     editingRuleId.value = null
     editingRuleKeyword.value = ''
     resetRuleForm()
     await loadAll()
+    if (store.bookId !== bookId) return
     ElMessage.success(editing ? '已保存这条规则' : '已新增规则')
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || (editing ? '保存规则失败' : '新增规则失败'))
+    const detail = e?.response?.data?.detail || (editing ? '保存规则失败' : '新增规则失败')
+    ElMessage.error(store.bookId === bookId ? detail : `原账套规则保存失败：${detail}`)
   } finally {
     savingRule.value = false
   }
 }
 
 async function doDeleteRule(row) {
+  if (savingRule.value || deletingRuleId.value) return
+  const bookId = store.bookId
+  deletingRuleId.value = row.id
   try {
-    await api.deleteRule(store.bookId, row.id)
+    await api.deleteRule(bookId, row.id)
+    if (store.bookId !== bookId) {
+      ElMessage.success('已删除原账套的规则')
+      return
+    }
     // **正在编辑的就是这一条** → 表单得回到「新增」的样子，
     // 不然下一次点「保存修改」会 PATCH 一条已经不存在的规则。
     if (editingRuleId.value === row.id) cancelEditRule()
     await loadAll()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '删除规则失败')
+    const detail = e?.response?.data?.detail || '删除规则失败'
+    ElMessage.error(store.bookId === bookId ? detail : `原账套删除规则失败：${detail}`)
+  } finally {
+    deletingRuleId.value = null
   }
 }
 
 async function doDeleteProfile(row) {
+  if (savingProfile.value || deletingProfileId.value) return
+  const bookId = store.bookId
+  deletingProfileId.value = row.id
   try {
-    await api.deleteProfile(store.bookId, row.id)
+    await api.deleteProfile(bookId, row.id)
+    if (store.bookId !== bookId) {
+      ElMessage.success('已删除原账套的格式画像')
+      return
+    }
     await loadAll()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '删除格式失败')
+    const detail = e?.response?.data?.detail || '删除格式失败'
+    ElMessage.error(store.bookId === bookId ? detail : `原账套删除格式失败：${detail}`)
+  } finally {
+    deletingProfileId.value = null
   }
 }
 
@@ -2563,17 +2613,28 @@ async function applyManualMapping() {
 }
 
 async function rememberFormat() {
-  if (!current.value) return
+  if (!current.value || savingProfile.value || reparsing.value || deletingStatementId.value) return
+  const bookId = store.bookId
+  const fingerprint = current.value.diagnosis?.fingerprint
   const mapping = toColumnMapping(manualMapping)
+  savingProfile.value = true
   try {
-    await api.saveProfile(store.bookId, {
-      fingerprint: current.value.diagnosis?.fingerprint,
+    await api.saveProfile(bookId, {
+      fingerprint,
       column_mapping: mapping,
     })
+    if (store.bookId !== bookId) {
+      ElMessage.success('已记住原账套的格式')
+      return
+    }
     await loadAll()
+    if (store.bookId !== bookId) return
     ElMessage.success('已记住这个格式')
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '保存格式失败')
+    const detail = e?.response?.data?.detail || '保存格式失败'
+    ElMessage.error(store.bookId === bookId ? detail : `原账套保存格式失败：${detail}`)
+  } finally {
+    savingProfile.value = false
   }
 }
 

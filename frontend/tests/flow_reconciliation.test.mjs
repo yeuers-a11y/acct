@@ -1132,7 +1132,7 @@ t('规则编辑走表单：点「编辑」把那条规则调进表单', () => {
   assert.match(VIEW, /function cancelEditRule\(\)/)
   // **改的时候只发表单上有的字段** —— ``active`` 不在表单里（表格只显示它），
   // 发了就会把一条被停用的规则**偷偷改回启用**。
-  assert.match(VIEW, /api\.updateRule\(store\.bookId, editing, payload\)/)
+  assert.match(VIEW, /const bookId = store\.bookId[\s\S]*api\.updateRule\(bookId, editing, payload\)/)
   assert.doesNotMatch(VIEW, /api\.updateRule\([^)]*\{\s*\.\.\.ruleForm\s*\}/)
 })
 
