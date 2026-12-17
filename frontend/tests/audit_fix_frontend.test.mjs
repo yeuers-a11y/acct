@@ -138,6 +138,7 @@ t('**行为**：体检请求失败 → RENUM 被按住，执行时并说清楚�
     const invalidatePreview = deps.invalidatePreview
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
+    let alive = true
     ${grabFn('currentContext', src)}
     ${grabFn('sameContext', src)}
     ${grabFn('samePlanContext', src)}
@@ -205,6 +206,7 @@ t('体检成功 → checkFailed 归位', async () => {
     const invalidateCheck = deps.invalidateCheck
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
+    let alive = true
     ${grabFn('currentContext', src)}
     ${grabFn('sameContext', src)}
     ${grabFn('payload', src)}

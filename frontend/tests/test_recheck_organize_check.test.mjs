@@ -152,6 +152,7 @@ function organize(over = {}) {
     const invalidatePreview = deps.invalidatePreview
     const voucherApi = deps.voucherApi
     const ElMessage = deps.ElMessage
+    let alive = true
     ${grabComputed('checkState', ORGANIZE)}
     ${grabComputed('hasOrderIssue', ORGANIZE)}
     ${grabComputed('outOfOrder', ORGANIZE)}

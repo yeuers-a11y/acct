@@ -140,10 +140,12 @@ function harness(over = {}) {
       runPreview, isPreviewStale, invalidatePreview, voucherApi,
       ElMessageBox, ElMessage,
     } = deps
+    let alive = true
     ${FUNCTIONS}
     return {
       currentContext, sameContext, samePlanContext, payload, clearPlan,
       loadCheck, loadPlan, preview, apply,
+      unmount() { alive = false },
     }
   `)(deps)
   return { ...deps, ...page, said }
@@ -360,4 +362,117 @@ test('整理落库后方案刷新失败，不恢复旧方案为可提交状态',
   assert.equal(page.said.success.length, 1)
   assert.equal(page.said.warning.length, 1)
   assert.match(page.said.warning[0], /已整理 2 张凭证，但最新方案刷新失败/)
+})
+
+test('确认框打开期间离页，不再执行整理', async () => {
+  const confirm = deferred()
+  let organizeCalls = 0
+  const page = harness({
+    plan: { value: { total_changed: 2 } },
+    planContext: { value: { bookId: 1, periodId: 11, strategy: 'SORT_DATE' } },
+    voucherApi: {
+      voucherPeriodCheck: async () => ({ time_out_of_order: [] }),
+      organizePreview: async () => ({ total_changed: 0, total_gaps: 0 }),
+      organize: async () => {
+        organizeCalls++
+        return { total_changed: 2 }
+      },
+    },
+    ElMessageBox: { confirm: () => confirm.promise },
+  })
+
+  const request = page.apply()
+  page.unmount()
+  confirm.resolve(true)
+  await request
+
+  assert.equal(organizeCalls, 0)
+  assert.equal(page.plan.value.total_changed, 2)
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.applying.value, false)
+})
+
+test('整理请求在途离页，不提示也不刷新旧方案', async () => {
+  const started = deferred()
+  const reply = deferred()
+  let previewCalls = 0
+  const page = harness({
+    plan: { value: { total_changed: 2 } },
+    planContext: { value: { bookId: 1, periodId: 11, strategy: 'SORT_DATE' } },
+    voucherApi: {
+      voucherPeriodCheck: async () => ({ time_out_of_order: [] }),
+      organizePreview: async () => {
+        previewCalls++
+        return { total_changed: 0, total_gaps: 0 }
+      },
+      organize: () => {
+        started.resolve()
+        return reply.promise
+      },
+    },
+  })
+
+  const request = page.apply()
+  await started.promise
+  page.unmount()
+  reply.resolve({ total_changed: 2 })
+  await request
+
+  assert.equal(previewCalls, 0)
+  assert.equal(page.plan.value.total_changed, 2)
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.said.warning.length, 0)
+  assert.equal(page.applying.value, false)
+})
+
+test('体检请求在途离页，不回填旧页状态', async () => {
+  const reply = deferred()
+  const initial = { __state: 'ok', time_out_of_order: [] }
+  const page = harness({
+    check: { value: initial },
+    voucherApi: {
+      voucherPeriodCheck: () => reply.promise,
+      organizePreview: async () => ({}),
+      organize: async () => ({}),
+    },
+  })
+
+  const loading = page.loadCheck()
+  const beforeUnmount = page.check.value
+  page.unmount()
+  reply.resolve({ time_out_of_order: [], scope: '离页后返回' })
+  await loading
+
+  assert.equal(page.check.value, beforeUnmount)
+  assert.equal(page.checkFailed.value, false)
+})
+
+test('方案预览请求在途离页，不落旧方案也不提示', async () => {
+  const reply = deferred()
+  let previewCalls = 0
+  const page = harness({
+    voucherApi: {
+      voucherPeriodCheck: async () => ({ time_out_of_order: [] }),
+      organizePreview: () => {
+        previewCalls++
+        return reply.promise
+      },
+      organize: async () => ({}),
+    },
+  })
+
+  const running = page.preview()
+  page.unmount()
+  reply.resolve({ total_changed: 3, total_gaps: 0 })
+  await running
+
+  assert.equal(previewCalls, 1)
+  assert.equal(page.plan.value, null)
+  assert.equal(page.planContext.value, null)
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.said.warning.length, 0)
+})
+
+test('整理凭证页卸载时关闭存活标记', () => {
+  assert.match(VIEW, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })

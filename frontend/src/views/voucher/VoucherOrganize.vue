@@ -118,7 +118,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Select } from '@element-plus/icons-vue'
 import * as voucherApi from '@/api/voucher'
@@ -127,6 +127,11 @@ import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
 
 const store = useSessionStore()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 /** 默认按日期升序：用户点开这个页面多半就是嫌现在的号跟日期对不上 */
 const strategy = ref('SORT_DATE')
 
@@ -229,6 +234,7 @@ function clearPlan() {
 }
 
 async function loadCheck() {
+  if (!alive) return
   const context = currentContext()
   if (!context.bookId || !context.periodId) {
     invalidateCheck()
@@ -243,6 +249,7 @@ async function loadCheck() {
   try {
     const result = await runCheck(() =>
       voucherApi.voucherPeriodCheck(context.bookId, context.periodId))
+    if (!alive) return
     if (isCheckStale(result) || !sameContext(context)) return
     check.value = {
       __state: 'ok',
@@ -251,7 +258,7 @@ async function loadCheck() {
     checkFailed.value = false
   } catch {
     // 账套/期间已经换走时，旧请求失败不能给新范围贴上「体检失败」。
-    if (!sameContext(context)) return
+    if (!alive || !sameContext(context)) return
     // 失败**不等于**「没有时序问题」—— 见 checkFailed 的说明。
     check.value = { __state: 'failed' }
     checkFailed.value = true
@@ -259,8 +266,10 @@ async function loadCheck() {
 }
 
 async function loadPlan(context, { announce = true } = {}) {
+  if (!alive) return false
   const next = await runPreview(() =>
     voucherApi.organizePreview(context.bookId, payload(context)))
+  if (!alive) return false
   if (isPreviewStale(next) || !samePlanContext(context)) return false
   plan.value = next
   planContext.value = context
@@ -275,6 +284,7 @@ async function loadPlan(context, { announce = true } = {}) {
 }
 
 async function preview() {
+  if (!alive) return
   // 体检没跑成功时，「按当前顺序重新编号」不能执行 ——
   // 选项虽然禁掉了，可 URL 里恢复出来的 strategy 可能已经是 RENUM。
   if (strategy.value === 'RENUM' && renumBlocked.value) {
@@ -314,7 +324,7 @@ watch(() => [store.bookId, store.periodId], () => {
 watch(strategy, clearPlan)
 
 async function apply() {
-  if (applying.value) return
+  if (!alive || applying.value) return
   const context = planContext.value ? { ...planContext.value } : null
   if (!context || !plan.value?.total_changed || !samePlanContext(context)) {
     clearPlan()
@@ -331,12 +341,14 @@ async function apply() {
     } catch {
       return
     }
+    if (!alive) return
     // 确认框打开期间切换账套、期间或策略，都不能把刚才看到的旧方案提交出去。
     if (!samePlanContext(context)) {
       clearPlan()
       return
     }
     const res = await voucherApi.organize(context.bookId, payload(context))
+    if (!alive) return
     ElMessage.success(`已整理 ${res.total_changed} 张凭证`)
     if (planContext.value?.bookId === context.bookId
       && planContext.value?.periodId === context.periodId
@@ -348,7 +360,7 @@ async function apply() {
     try {
       await loadPlan(context)
     } catch {
-      if (samePlanContext(context)) {
+      if (alive && samePlanContext(context)) {
         ElMessage.warning(`已整理 ${res.total_changed} 张凭证，但最新方案刷新失败，请重新查看方案`)
       }
     }
