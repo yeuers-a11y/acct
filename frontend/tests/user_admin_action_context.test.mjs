@@ -126,7 +126,7 @@ function makeHarness(handlers = {}) {
         return (handlers.protection || (async () => null))()
       },
       setRegistration(value) {
-        return (handlers.registration || (async () => ({ registration_enabled: value })))()
+        return (handlers.registration || (async () => ({ registration_enabled: value })))(value)
       },
       createUser(payload) {
         calls.creates.push(payload)
@@ -159,6 +159,7 @@ function makeHarness(handlers = {}) {
       ElMessageBox, sysApi,
     } = deps
     let loadSeq = 0
+    let registrationSeq = 0
     ${['load', 'toggleRegistration', 'saveUser', 'saveBooks', 'savePassword', 'remove', 'unlock']
     .map((name) => grabFn(name)).join('\n')}
     return { load, toggleRegistration, saveUser, saveBooks, savePassword, remove, unlock }
@@ -206,6 +207,49 @@ await test('连续重载用户列表时，先发后到的旧用户与旧账套�
   await oldRun
   assert.deepEqual(page.users.value, [{ id: 2, username: 'new' }])
   assert.deepEqual(page.books.value, [{ id: 2, name: '乙账套' }])
+})
+
+await test('自助注册已保存后，先前发出的旧配置读取不得把开关拨回去', async () => {
+  const oldConfig = deferred()
+  let readStarted
+  const reading = new Promise((resolve) => { readStarted = resolve })
+  const page = makeHarness({
+    getRegistration: () => {
+      readStarted()
+      return oldConfig.promise
+    },
+    registration: async (value) => ({ registration_enabled: value }),
+  })
+
+  const loading = page.functions.load()
+  await reading
+  await page.functions.toggleRegistration(true)
+  assert.equal(page.registration.value, true)
+
+  oldConfig.resolve({ registration_enabled: false })
+  await loading
+  assert.equal(page.registration.value, true,
+    '旧的注册配置读取把刚保存成功的开关拨回去了')
+})
+
+await test('自助注册已保存后，旧配置读取失败也不得把开关按成关闭', async () => {
+  const oldConfig = deferred()
+  let readStarted
+  const reading = new Promise((resolve) => { readStarted = resolve })
+  const page = makeHarness({
+    getRegistration: () => {
+      readStarted()
+      return oldConfig.promise
+    },
+    registration: async (value) => ({ registration_enabled: value }),
+  })
+
+  const loading = page.functions.load()
+  await reading
+  await page.functions.toggleRegistration(true)
+  oldConfig.reject(new Error('旧配置读取失败'))
+  await loading
+  assert.equal(page.registration.value, true)
 })
 
 await test('删除确认期间连点只弹一次，取消后释放锁且不发请求', async () => {

@@ -313,6 +313,9 @@ function blankGrant() {
 }
 
 let loadSeq = 0
+// 自助注册开关独立于整张用户/账套列表：用户可在初始加载尚未取回配置时
+// 直接保存新状态，此时旧配置回包（无论成功或失败）都不能把开关拨回去。
+let registrationSeq = 0
 async function load() {
   const seq = ++loadSeq
   const nextUsers = await sysApi.users()
@@ -321,16 +324,20 @@ async function load() {
   const nextBooks = await sysApi.allBooks()
   if (seq !== loadSeq) return
   books.value = nextBooks
+  const regSeq = registrationSeq
   try {
     const reg = await sysApi.getRegistration()
-    if (seq !== loadSeq) return
-    registration.value = !!reg?.registration_enabled
+    if (seq === loadSeq && regSeq === registrationSeq) {
+      registration.value = !!reg?.registration_enabled
+    }
   } catch {
-    if (seq !== loadSeq) return
-    // 读不到就当作关闭：这一行控制的是一个安全相关开关，
-    // 显示成「开」而后端其实关着，比反过来更危险。
-    registration.value = false
+    if (seq === loadSeq && regSeq === registrationSeq) {
+      // 读不到就当作关闭：这一行控制的是一个安全相关开关，
+      // 显示成「开」而后端其实关着，比反过来更危险。
+      registration.value = false
+    }
   }
+  if (seq !== loadSeq) return
   try {
     const nextProtection = await sysApi.getLoginProtection()
     if (seq !== loadSeq) return
@@ -349,11 +356,14 @@ async function toggleRegistration(value) {
   }
   const before = !value
   regBusy.value = true
+  registrationSeq += 1
   try {
     const reg = await sysApi.setRegistration(value)
+    registrationSeq += 1
     registration.value = !!reg?.registration_enabled
     ElMessage.success(value ? '已开放自助注册' : '已关闭自助注册')
   } catch (e) {
+    registrationSeq += 1
     // 拨回去：让界面回到后端确认过的那个状态，而不是停在没保存上的假象。
     registration.value = before
     ElMessage.error(errorText(e, '保存失败'))
