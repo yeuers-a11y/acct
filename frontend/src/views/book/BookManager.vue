@@ -448,16 +448,16 @@ const groupValueOf = (row) => (row.internal_group ? INTERNAL_GROUP_ID : (row.gro
 
 /** 新建一个分组。 */
 async function openCreateGroup() {
-  if (groupMutating.value) return
+  if (!viewAlive || groupMutating.value) return
   groupMutating.value = true
   try {
     const name = await askGroupName('给这一组起个名字', '新建分组')
-    if (!name) return
+    if (!viewAlive || !name) return
     try {
       await store.createBookGroup(name)
-      ElMessage.success('分组建好了')
+      if (viewAlive) ElMessage.success('分组建好了')
     } catch (e) {
-      ElMessage.error(e?.response?.data?.detail || '分组没建成')
+      if (viewAlive) ElMessage.error(e?.response?.data?.detail || '分组没建成')
     }
   } finally {
     groupMutating.value = false
@@ -466,15 +466,15 @@ async function openCreateGroup() {
 
 /** 改组名。组里的账套与组内先后都不动。 */
 async function renameGroup(sec) {
-  if (groupMutating.value) return
+  if (!viewAlive || groupMutating.value) return
   groupMutating.value = true
   try {
     const name = await askGroupName('改这一组的名字', '分组改名', sec.name)
-    if (!name) return
+    if (!viewAlive || !name) return
     try {
       await store.renameBookGroup(sec.id, name)
     } catch (e) {
-      ElMessage.error(e?.response?.data?.detail || '改名没成')
+      if (viewAlive) ElMessage.error(e?.response?.data?.detail || '改名没成')
     }
   } finally {
     groupMutating.value = false
@@ -483,7 +483,7 @@ async function renameGroup(sec) {
 
 /** 删掉一个分组。**组里的账套回到「未分组」，一本都不少。 */
 async function removeGroup(sec) {
-  if (groupMutating.value) return
+  if (!viewAlive || groupMutating.value) return
   groupMutating.value = true
   try {
     try {
@@ -493,11 +493,12 @@ async function removeGroup(sec) {
         { type: 'warning', confirmButtonText: '移除', cancelButtonText: '算了' }
       )
     } catch { return }          // 点了「算了」不算错误
+    if (!viewAlive) return
     try {
       await store.deleteBookGroup(sec.id)
-      ElMessage.success('分组已删除')
+      if (viewAlive) ElMessage.success('分组已删除')
     } catch (e) {
-      ElMessage.error(e?.response?.data?.detail || '分组没删掉')
+      if (viewAlive) ElMessage.error(e?.response?.data?.detail || '分组没删掉')
     }
   } finally {
     groupMutating.value = false
@@ -517,7 +518,7 @@ async function removeGroup(sec) {
  * - 一本在内部账套里的账选了别的组 → 先从内部账套里取出来，再换个人分组。
  */
 async function onPickGroup(row, v) {
-  if (groupMutating.value) return
+  if (!viewAlive || groupMutating.value) return
   groupMutating.value = true
   try {
     if (v === INTERNAL_GROUP_ID) {
@@ -530,23 +531,24 @@ async function onPickGroup(row, v) {
       try {
         await store.setInternalGroup(row.id, true)
       } catch (e) {
-        ElMessage.error(errorText(e, `放入「${INTERNAL_GROUP_NAME}」失败`))
+        if (viewAlive) ElMessage.error(errorText(e, `放入「${INTERNAL_GROUP_NAME}」失败`))
         return
       }
-      ElMessage.success(`已放进「${INTERNAL_GROUP_NAME}」`)
+      if (viewAlive) ElMessage.success(`已放进「${INTERNAL_GROUP_NAME}」`)
       return
     }
     let target = v
     let created = ''
     if (v === NEW_GROUP) {
       const name = await askGroupName('给这一组起个名字', '新建分组')
-      if (!name) return
+      if (!viewAlive || !name) return
       try {
         const g = await store.createBookGroup(name)
+        if (!viewAlive) return
         target = g.id
         created = name
       } catch (e) {
-        ElMessage.error(errorText(e, '新建分组失败'))
+        if (viewAlive) ElMessage.error(errorText(e, '新建分组失败'))
         return
       }
     }
@@ -555,14 +557,16 @@ async function onPickGroup(row, v) {
       try {
         await store.setInternalGroup(row.id, false)
       } catch (e) {
-        ElMessage.error(errorText(e, `移出「${INTERNAL_GROUP_NAME}」失败`))
+        if (viewAlive) ElMessage.error(errorText(e, `移出「${INTERNAL_GROUP_NAME}」失败`))
         return
       }
+      if (!viewAlive) return
       leftInternal = true
     }
     try {
       await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
     } catch (e) {
+      if (!viewAlive) return
       const prefix = created ? `新分组「${created}」已建立，` : ''
       if (leftInternal) {
         ElMessage.error(

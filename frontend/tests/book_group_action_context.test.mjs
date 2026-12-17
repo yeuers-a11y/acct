@@ -2,7 +2,8 @@
  * 账套分组的写操作互斥。
  *
  * 分组新建、改名、删除和单本换组共同改写同一份布局；尤其在「内部账套」
- * 移出后再分组时需要两次请求，不能允许用户连点后交错执行。
+ * 移出后再分组时需要两次请求，不能允许用户连点后交错执行。离页后晚到的
+ * 确认、提示与写入回包也不能继续改旧页、创建/删除分组或弹提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -54,7 +55,7 @@ async function waitUntil(predicate, message) {
 function makeHarness(handlers = {}) {
   const calls = {
     confirm: 0, deletes: [], internal: [], groups: [],
-    groupCreates: [], errors: [], successes: [],
+    groupCreates: [], renames: [], errors: [], successes: [],
   }
   const store = {
     shellMode: true,
@@ -74,9 +75,14 @@ function makeHarness(handlers = {}) {
       calls.deletes.push(id)
       return (handlers.deleteBookGroup || (async () => {}))(id)
     },
+    async renameBookGroup(id, name) {
+      calls.renames.push([id, name])
+      return (handlers.renameBookGroup || (async () => ({ id, name })))(id, name)
+    },
   }
   const ref = (value) => ({ value })
   const page = new Function('deps', `
+    let viewAlive = true
     const {
       ref, store, ElMessage, ElMessageBox, errorText,
       NEW_GROUP, UNGROUPED, INTERNAL_GROUP_ID, INTERNAL_GROUP_NAME,
@@ -87,7 +93,10 @@ function makeHarness(handlers = {}) {
     ${grabFn('renameGroup')}
     ${grabFn('removeGroup')}
     ${grabFn('onPickGroup')}
-    return { groupMutating, openCreateGroup, renameGroup, removeGroup, onPickGroup }
+    return {
+      groupMutating, openCreateGroup, renameGroup, removeGroup, onPickGroup,
+      unmount() { viewAlive = false },
+    }
   `)({
     ref,
     store,
@@ -237,6 +246,149 @@ await test('新建分组本身失败时，明确停在新建分组这一步', as
 
   assert.deepEqual(page.calls.errors, ['新建分组失败'])
   assert.deepEqual(page.calls.groups, [])
+  assert.equal(page.groupMutating.value, false)
+})
+
+console.log('== 离页后的分组操作 ==')
+
+await test('删除分组确认期间离页，确认后不再删除或提示', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const running = page.removeGroup({ id: 3, name: '旧组', books: [{ id: 7 }] })
+  await waitUntil(() => page.calls.confirm === 1, '没有打开删除确认')
+
+  page.unmount()
+  answer.resolve()
+  await running
+
+  assert.deepEqual(page.calls.deletes, [])
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.groupMutating.value, false)
+})
+
+await test('删除分组请求在途离页，晚到成功和失败都不提示', async () => {
+  const success = deferred()
+  const page = makeHarness({
+    confirm: async () => true,
+    deleteBookGroup: () => success.promise,
+  })
+  const running = page.removeGroup({ id: 3, name: '旧组', books: [] })
+  await waitUntil(() => page.calls.deletes.length === 1, '没有发出删除请求')
+  page.unmount()
+  success.resolve()
+  await running
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+
+  const failure = deferred()
+  const failing = makeHarness({
+    confirm: async () => true,
+    deleteBookGroup: () => failure.promise,
+  })
+  const failingRun = failing.removeGroup({ id: 4, name: '旧组', books: [] })
+  await waitUntil(() => failing.calls.deletes.length === 1, '没有发出删除请求')
+  failing.unmount()
+  failure.reject(new Error('删除失败'))
+  await failingRun
+  assert.deepEqual(failing.calls.successes, [])
+  assert.deepEqual(failing.calls.errors, [])
+})
+
+await test('新建分组输入期间离页，拿到名字后也不再创建', async () => {
+  const name = deferred()
+  const page = makeHarness({ askGroupName: () => name.promise })
+  const running = page.openCreateGroup()
+  await waitUntil(() => page.groupMutating.value === true, '没有进入新建流程')
+
+  page.unmount()
+  name.resolve('新组')
+  await running
+
+  assert.deepEqual(page.calls.groupCreates, [])
+  assert.deepEqual(page.calls.successes, [])
+  assert.equal(page.groupMutating.value, false)
+})
+
+await test('改名输入期间离页，拿到名字后也不再保存', async () => {
+  const name = deferred()
+  const page = makeHarness({ askGroupName: () => name.promise })
+  const running = page.renameGroup({ id: 3, name: '旧组' })
+  await waitUntil(() => page.groupMutating.value === true, '没有进入改名流程')
+
+  page.unmount()
+  name.resolve('新名字')
+  await running
+
+  assert.deepEqual(page.calls.renames, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.groupMutating.value, false)
+})
+
+await test('新建分组请求在途离页，晚到成功和失败都不提示', async () => {
+  const success = deferred()
+  const page = makeHarness({ createBookGroup: () => success.promise })
+  const running = page.openCreateGroup()
+  await waitUntil(() => page.calls.groupCreates.length === 1, '没有发出新建请求')
+  page.unmount()
+  success.resolve({ id: 9, name: '新组' })
+  await running
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.errors, [])
+
+  const failure = deferred()
+  const failing = makeHarness({ createBookGroup: () => failure.promise })
+  const failingRun = failing.openCreateGroup()
+  await waitUntil(() => failing.calls.groupCreates.length === 1, '没有发出新建请求')
+  failing.unmount()
+  failure.reject(new Error('重名'))
+  await failingRun
+  assert.deepEqual(failing.calls.successes, [])
+  assert.deepEqual(failing.calls.errors, [])
+})
+
+await test('换组时新建分组请求在途离页，不再把账套放进分组', async () => {
+  const reply = deferred()
+  const page = makeHarness({ createBookGroup: () => reply.promise })
+  const running = page.onPickGroup({ id: 7 }, 'new')
+  await waitUntil(() => page.calls.groupCreates.length === 1, '没有发出新建分组请求')
+
+  page.unmount()
+  reply.resolve({ id: 9, name: '新组' })
+  await running
+
+  assert.deepEqual(page.calls.groups, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.deepEqual(page.calls.successes, [])
+})
+
+await test('移出内部账套请求在途离页，不再继续设置个人分组', async () => {
+  const reply = deferred()
+  const page = makeHarness({ setInternalGroup: () => reply.promise })
+  const running = page.onPickGroup({ id: 7, internal_group: true }, 4)
+  await waitUntil(() => page.calls.internal.length === 1, '没有发出移出请求')
+
+  page.unmount()
+  reply.resolve(false)
+  await running
+
+  assert.deepEqual(page.calls.groups, [])
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.groupMutating.value, false)
+})
+
+await test('设置分组请求晚到失败且页面已离开，不再弹错误提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ setBookGroup: () => reply.promise })
+  const running = page.onPickGroup({ id: 7 }, 4)
+  await waitUntil(() => page.calls.groups.length === 1, '没有发出换组请求')
+
+  page.unmount()
+  reply.reject(new Error('换组失败'))
+  await running
+
+  assert.deepEqual(page.calls.errors, [])
+  assert.deepEqual(page.calls.successes, [])
   assert.equal(page.groupMutating.value, false)
 })
 
