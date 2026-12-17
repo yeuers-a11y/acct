@@ -745,21 +745,42 @@ async function submitEdit() {
   const payload = { ...editForm }
   saving.value = true
   try {
-    const res = await api.updateBook(target.id, payload)
-    await store.loadBooks()
-    const stillEditing = editVisible.value && editTarget.value === target
-    if (stillEditing) editVisible.value = false
+    let res
+    try {
+      res = await api.updateBook(target.id, payload)
+    } catch (e) {
+      if (viewAlive) ElMessage.error(e?.response?.data?.detail || '保存失败')
+      return
+    }
     // 账套名改成「删除」时，**账套本身没了** —— 不是改了个名。
     // 那时磁贴会从列表里消失，提示一句「账套已删除」，
     // 不解释这套机制：界面上没有删除按钮，也没有「改名即删除」的说明，
     // 只有真去改这个名字的人会撞上它。
-    if (res && res.deleted) {
-      ElMessage.success(stillEditing ? '账套已删除' : '原账套已删除')
-    } else {
-      ElMessage.success(stillEditing ? '已保存' : '原账套已保存')
+    const deleted = Boolean(res && res.deleted)
+    const otherSaved = deleted ? '原账套已删除' : '原账套已保存'
+    try {
+      await store.loadBooks()
+    } catch {
+      const stillEditing = viewAlive
+        && editVisible.value
+        && editTarget.value === target
+      if (stillEditing) editVisible.value = false
+      if (viewAlive) {
+        const saved = stillEditing
+          ? (deleted ? '账套已删除' : '账套已保存')
+          : otherSaved
+        ElMessage.warning(`${saved}，但列表刷新失败；请刷新后查看`)
+      }
+      return
     }
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '保存失败')
+    if (!viewAlive) return
+    const stillEditing = editVisible.value && editTarget.value === target
+    if (stillEditing) editVisible.value = false
+    if (deleted) {
+      ElMessage.success(stillEditing ? '账套已删除' : otherSaved)
+    } else {
+      ElMessage.success(stillEditing ? '已保存' : otherSaved)
+    }
   } finally {
     saving.value = false
   }
