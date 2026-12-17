@@ -85,7 +85,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, Lock } from '@element-plus/icons-vue'
@@ -133,6 +133,11 @@ const skipping = ref(false)
 const navigating = ref(false)
 const actionBusy = ref(false)
 const importVisible = ref(false)
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 /** 当前落在第几步。没有 init 时按第 1 步处理（fail-closed），与 initStep 同一口径 */
 const currentStep = computed(() => initStep(init.value))
@@ -161,7 +166,7 @@ async function refresh() {
   actionBusy.value = true
   try {
     const loaded = await store.loadInit(bookId, currentYear)
-    if (seq !== refreshSeq) return false
+    if (!alive || seq !== refreshSeq) return false
     return !!loaded && targetId.value === bookId && year.value === currentYear
   } finally {
     if (seq === refreshSeq) actionBusy.value = false
@@ -221,13 +226,16 @@ async function keepChart() {
   keeping.value = true
   try {
     const res = await api.keepChartSubjects(bookId, currentYear)
+    if (!alive) return false
     // 后端把最新的 init 一并带回来了，直接就地更新，不必再拉一次
     store.markInit(bookId, res.init)
-    ElMessage.success('已沿用系统标准科目表')
-    emit('updated', res.init)
+    if (targetId.value === bookId && year.value === currentYear) {
+      ElMessage.success('已沿用系统标准科目表')
+      emit('updated', res.init)
+    }
     return true
   } catch (e) {
-    if (targetId.value === bookId && year.value === currentYear) {
+    if (alive && targetId.value === bookId && year.value === currentYear) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
     return false
@@ -243,7 +251,7 @@ async function onSubjectsImported() {
   const bookId = targetId.value
   const currentYear = year.value
   if (!await refresh()) return false
-  if (targetId.value !== bookId || year.value !== currentYear) return false
+  if (!alive || targetId.value !== bookId || year.value !== currentYear) return false
   emit('updated', init.value)
   return true
 }
@@ -280,19 +288,22 @@ async function skipOpenings() {
     actionBusy.value = false
     return false
   }
-  if (targetId.value !== bookId || year.value !== currentYear) {
+  if (!alive || targetId.value !== bookId || year.value !== currentYear) {
     actionBusy.value = false
     return false
   }
   skipping.value = true
   try {
     const res = await api.skipOpenings(bookId, currentYear)
+    if (!alive) return false
     store.markInit(bookId, res.init)
-    ElMessage.success('已记下：本期无期初余额')
-    emit('updated', res.init)
+    if (targetId.value === bookId && year.value === currentYear) {
+      ElMessage.success('已记下：本期无期初余额')
+      emit('updated', res.init)
+    }
     return true
   } catch (e) {
-    if (targetId.value === bookId && year.value === currentYear) {
+    if (alive && targetId.value === bookId && year.value === currentYear) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
     return false
@@ -313,7 +324,7 @@ async function goOpenings() {
   try {
     store.markInit(bookId, currentInit)
     if (store.bookId !== bookId) await store.setBook(bookId)
-    if (targetId.value !== bookId || year.value !== currentYear) return false
+    if (!alive || targetId.value !== bookId || year.value !== currentYear) return false
     visible.value = false
     emit('updated', currentInit)
     await router.push({ path: '/openings', query: { import: '1' } })

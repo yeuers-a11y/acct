@@ -120,12 +120,13 @@ function makeHarness(handlers = {}) {
       navigating, actionBusy, importVisible, visible, FOOTER_DONE,
       FOOTER_OPENINGS, store, router, api, ElMessage, ElMessageBox, emit,
     } = deps
+    let alive = true
     let refreshSeq = 0
     ${['refresh', 'beforeClose', 'onFooterClick', 'close', 'reset', 'keepChart',
       'onSubjectsImported', 'skipOpenings', 'goOpenings'].map(grabFn).join('\n')}
     return {
       refresh, beforeClose, onFooterClick, close, reset, keepChart, onSubjectsImported,
-      skipOpenings, goOpenings,
+      skipOpenings, goOpenings, unmount() { alive = false },
     }
   `)(state)
   return { ...state, calls, functions, currentInit }
@@ -216,8 +217,6 @@ await test('沿用科目表固定目标并在成功后回写，失败同样释�
   assert.equal(page.keeping.value, true)
   assert.equal(await duplicate, false)
 
-  page.targetId.value = 8
-  page.year.value = 2027
   reply.resolve({ init: { book_id: 7, year: 2026, subjects_ready: true } })
   assert.equal(await running, true)
   assert.deepEqual(page.calls.marks, [[7, { book_id: 7, year: 2026, subjects_ready: true }]])
@@ -233,6 +232,22 @@ await test('沿用科目表固定目标并在成功后回写，失败同样释�
   assert.equal(failed.calls.errors.includes('操作失败'), true)
   assert.equal(failed.keeping.value, false)
   assert.equal(failed.actionBusy.value, false)
+})
+
+await test('沿用科目表回包已切上下文时只更新原账套，不向新上下文弹成功或发 updated', async () => {
+  const reply = deferred()
+  const page = makeHarness({ keep: () => reply.promise })
+  const running = page.functions.keepChart()
+  page.targetId.value = 8
+  page.year.value = 2027
+  reply.resolve({ init: { book_id: 7, year: 2026, subjects_ready: true } })
+
+  assert.equal(await running, true)
+  assert.deepEqual(page.calls.marks, [[7, { book_id: 7, year: 2026, subjects_ready: true }]])
+  assert.deepEqual(page.calls.updates, [])
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.keeping.value, false)
+  assert.equal(page.actionBusy.value, false)
 })
 
 await test('跳过无期初在确认前上锁，确认期间切账套不再发请求', async () => {
@@ -257,6 +272,71 @@ await test('跳过无期初在确认前上锁，确认期间切账套不再发�
   assert.equal(failed.calls.skips.length, 1)
   assert.equal(failed.skipping.value, false)
   assert.equal(failed.actionBusy.value, false)
+})
+
+await test('跳过无期初回包已切上下文时只更新原账套，不向新上下文弹成功或发 updated', async () => {
+  const answer = deferred()
+  const reply = deferred()
+  const page = makeHarness({
+    confirm: () => answer.promise,
+    skip: () => reply.promise,
+  })
+  const running = page.functions.skipOpenings()
+  answer.resolve(true)
+  await Promise.resolve()
+  assert.equal(page.calls.skips.length, 1)
+
+  page.targetId.value = 8
+  page.year.value = 2027
+  reply.resolve({ init: { book_id: 7, year: 2026, openings_ready: true } })
+
+  assert.equal(await running, true)
+  assert.deepEqual(page.calls.marks, [[7, { book_id: 7, year: 2026, openings_ready: true }]])
+  assert.deepEqual(page.calls.updates, [])
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.skipping.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('卸载后确认无期初不得继续发请求，请求中卸载也不得回写或弹提示', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const running = page.functions.skipOpenings()
+  page.functions.unmount()
+  answer.resolve(true)
+  assert.equal(await running, false)
+  assert.equal(page.calls.skips.length, 0)
+  assert.equal(page.calls.marks.length, 0)
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.actionBusy.value, false)
+
+  const reply = deferred()
+  const sent = makeHarness({ skip: () => reply.promise })
+  const request = sent.functions.skipOpenings()
+  await Promise.resolve()
+  assert.equal(sent.calls.skips.length, 1)
+  sent.functions.unmount()
+  reply.resolve({ init: { book_id: 7, year: 2026, openings_ready: true } })
+  assert.equal(await request, false)
+  assert.equal(sent.calls.marks.length, 0)
+  assert.equal(sent.calls.updates.length, 0)
+  assert.equal(sent.calls.successes.length, 0)
+  assert.equal(sent.actionBusy.value, false)
+})
+
+await test('沿用科目表请求中卸载不得回写或弹提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ keep: () => reply.promise })
+  const running = page.functions.keepChart()
+  page.functions.unmount()
+  reply.resolve({ init: { book_id: 7, year: 2026, subjects_ready: true } })
+
+  assert.equal(await running, false)
+  assert.equal(page.calls.marks.length, 0)
+  assert.equal(page.calls.updates.length, 0)
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.keeping.value, false)
+  assert.equal(page.actionBusy.value, false)
 })
 
 await test('跳转期初页固定账套、年度与 init，切账套等待后不再关向导或跳转', async () => {
@@ -284,6 +364,23 @@ await test('跳转期初页固定账套、年度与 init，切账套等待后不
   assert.equal(switched.actionBusy.value, false)
 })
 
+await test('跳转期初页等待切账套时卸载，不得关向导、发 updated 或导航', async () => {
+  const switching = deferred()
+  const page = makeHarness({ setBook: () => switching.promise })
+  page.store.bookId = 8
+  const running = page.functions.goOpenings()
+  assert.deepEqual(page.calls.setBooks, [7])
+  page.functions.unmount()
+  switching.resolve()
+
+  assert.equal(await running, false)
+  assert.equal(page.calls.pushes.length, 0)
+  assert.equal(page.calls.updates.length, 0)
+  assert.equal(page.visible.value, true)
+  assert.equal(page.navigating.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
 await test('科目导入完成只回刷点击时的目标，刷新失败不误发 updated', async () => {
   const page = makeHarness()
   assert.equal(await page.functions.onSubjectsImported(), true)
@@ -304,6 +401,7 @@ await test('模板控件在统一入口锁下禁用，写按钮显示各自加�
   assert.match(PAGE, /<el-button :loading="skipping" :disabled="actionBusy" @click="skipOpenings">/)
   assert.match(PAGE, /<el-button v-if="!allDone" :disabled="actionBusy" @click="close">/)
   assert.match(PAGE, /:disabled="!subjectsDone \|\| actionBusy" @click="onFooterClick"/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
