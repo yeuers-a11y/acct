@@ -140,7 +140,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, Check, Close, Connection, Document, DocumentCopy, InfoFilled, Loading, Upload, Warning } from '@element-plus/icons-vue'
@@ -163,6 +163,10 @@ const parseProgress = ref(0)
 const created = ref([])
 // 一趟解析/确认属于同一份导入会话：关闭、重选、切换入口或账套后旧晚回作废。
 let importSeq = 0
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
 /**
  * 宽度跟着步骤走：选文件 / 导入完成这两步的内容本身就被限在 770 / 690，
  * 撑到 1120 只会在两侧各空出一大片，看着不是「大气」而是不精致；预览那一步
@@ -233,7 +237,7 @@ function removeFile(uid) {
   files.value = files.value.filter(file => file.uid !== uid)
 }
 async function parseFiles() {
-  if (busy.value || !files.value.length) return false
+  if (!alive || busy.value || !files.value.length) return false
   const seq = ++importSeq
   const bookId = store.bookId
   if (!bookId) return false
@@ -243,14 +247,14 @@ async function parseFiles() {
   const fingerprints = new Map()
   try {
     for (const file of batch) {
-      if (seq !== importSeq || store.bookId !== bookId) return false
+      if (!alive || seq !== importSeq || store.bookId !== bookId) return false
       file.parsing = true
       file.error = ''
       file.preview = null
       file.duplicate = ''
       try {
         const preview = await api.previewTemplateImport(file.raw, bookId)
-        if (seq !== importSeq || store.bookId !== bookId) return false
+        if (!alive || seq !== importSeq || store.bookId !== bookId) return false
         file.preview = preview
         const fingerprint = file.preview.document.source.fingerprint
         file.duplicate = fingerprints.get(fingerprint) || ''
@@ -258,16 +262,16 @@ async function parseFiles() {
         file.selected = !file.duplicate && !file.preview.existing
         file.subjectMapping = Object.fromEntries(file.preview.subjects.filter(subject => subject.matched).map(subject => [subject.code, subject.code]))
       } catch (error) {
-        if (seq !== importSeq || store.bookId !== bookId) return false
+        if (!alive || seq !== importSeq || store.bookId !== bookId) return false
         file.error = typeof error.response?.data?.detail === 'string' ? error.response.data.detail : '解析失败，请检查文件或重试'
       } finally {
-        if (seq === importSeq) {
+        if (alive && seq === importSeq) {
           file.parsing = false
           parseProgress.value++
         }
       }
     }
-    if (seq !== importSeq || store.bookId !== bookId) return false
+    if (!alive || seq !== importSeq || store.bookId !== bookId) return false
     if (parsedFiles.value.length) {
       activeUid.value = (selectedFiles.value[0] || parsedFiles.value[0]).uid
       step.value = 1
@@ -278,7 +282,7 @@ async function parseFiles() {
   }
 }
 async function commit() {
-  if (busy.value || !canImport.value) return false
+  if (!alive || busy.value || !canImport.value) return false
   const seq = ++importSeq
   const bookId = store.bookId
   if (!bookId) return false
@@ -289,6 +293,7 @@ async function commit() {
   busy.value = true
   try {
     const result = await api.importTemplates(documents, bookId, acceptWarnings)
+    if (!alive) return false
     if (seq !== importSeq || store.bookId !== bookId) {
       ElMessage.success(`已导入原账套的 ${result.created.length} 张报表模板`)
       return false

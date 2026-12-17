@@ -4,7 +4,8 @@
  * 解析按文件顺序逐个读取并匹配当前账套科目，确认时把勾选、名称与科目映射
  * 拼成 documents 发出。两趟都必须固定入口账套与文件批次：等待期间切换
  * 账套、关闭/重选或重置后，旧预览不能落进新账套的预览步，旧确认也不能
- * 把新账套的列表刷新或页面推进到完成步。
+ * 把新账套的列表刷新或页面推进到完成步。弹窗卸载后则不再继续解析后续文件，
+ * 也不再推进旧步骤、发起通知或弹原账套导入提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -142,9 +143,13 @@ function makeHarness(handlers = {}) {
       parseProgress, created, parsedFiles, selectedFiles, canImport,
       store, uploadRef, router, api, ElMessage, emit,
     } = deps
+    let alive = true
     let importSeq = 0
     ${['addFile', 'removeFile', 'parseFiles', 'commit', 'backToFiles', 'close', 'openReport', 'reset'].map(grabFn).join('\n')}
-    return { addFile, removeFile, parseFiles, commit, backToFiles, close, openReport, reset }
+    return {
+      addFile, removeFile, parseFiles, commit, backToFiles, close, openReport, reset,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -300,6 +305,72 @@ await test('关闭、重选与打开报表在忙碌时让路，空闲时作废�
   page.functions.reset()
   assert.equal(page.files.value.length, 0)
   assert.equal(page.step.value, 0)
+})
+
+console.log('')
+console.log('== 离页后的解析与确认 ==')
+
+await test('解析请求在途离页，后续文件不再解析也不回填旧页', async () => {
+  const gate = deferred()
+  const page = makeHarness({ preview: () => gate.promise })
+  page.files.value = [makeFile(1, '甲.rep'), makeFile(2, '乙.rep')]
+  const running = page.functions.parseFiles()
+  assert.deepEqual(page.calls.previews, [['甲.rep', 7]])
+
+  page.functions.unmount()
+  gate.resolve(previewFor('甲.rep', 'fp-a'))
+  await running
+
+  assert.deepEqual(page.calls.previews, [['甲.rep', 7]])
+  assert.equal(page.files.value[0].preview, null)
+  assert.equal(page.files.value[1].preview, null)
+  assert.equal(page.parseProgress.value, 0)
+  assert.equal(page.step.value, 0)
+  assert.equal(page.busy.value, false)
+})
+
+await test('确认请求在途离页，不推进完成步也不通知旧父级', async () => {
+  const gate = deferred()
+  const page = makeHarness({ import: () => gate.promise })
+  const file = makeFile(1, '甲.rep')
+  file.preview = previewFor('甲.rep', 'fp-a')
+  page.files.value = [file]
+  page.step.value = 1
+  const running = page.functions.commit()
+
+  page.functions.unmount()
+  gate.resolve({ created: [{ id: 9, name: '甲.rep' }] })
+  assert.equal(await running, false)
+
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.imported, [])
+  assert.deepEqual(page.created.value, [])
+  assert.equal(page.step.value, 1)
+  assert.equal(page.busy.value, false)
+})
+
+await test('确认离页后原账套才回包，不再向其他页面提示导入成功', async () => {
+  const gate = deferred()
+  const page = makeHarness({ import: () => gate.promise })
+  const file = makeFile(1, '甲.rep')
+  file.preview = previewFor('甲.rep', 'fp-a')
+  page.files.value = [file]
+  page.step.value = 1
+  const running = page.functions.commit()
+
+  page.functions.unmount()
+  page.store.bookId = 8
+  gate.resolve({ created: [{ id: 9, name: '甲.rep' }] })
+  await running
+
+  assert.deepEqual(page.calls.successes, [])
+  assert.deepEqual(page.calls.imported, [])
+  assert.equal(page.step.value, 1)
+})
+
+await test('报表导入弹窗卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 console.log('')
