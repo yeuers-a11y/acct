@@ -138,7 +138,7 @@ console.log('')
 console.log('== 组件确实用上了（源码级断言） ==')
 
 t('磁贴必须可拖，且声明了排布容器', () => {
-  assert.match(BOOKS, /draggable="true"/, '卡片不能拖')
+  assert.match(BOOKS, /:draggable="!orderSaving"/, '卡片不能在非保存期间拖动')
   assert.match(BOOKS, /@dragstart|onDragstart/, '没有拖拽起点')
   assert.match(BOOKS, /@drop|onDrop/, '没有落点')
 })

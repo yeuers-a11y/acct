@@ -49,7 +49,7 @@
             class="book-tile"
             :class="{ 'is-current': row.id === store.bookId, 'is-dragging': row.id === dragId }"
             :aria-label="`账套：${row.name}（组内第 ${row.seq} 个）`"
-            draggable="true"
+            :draggable="!orderSaving"
             tabindex="0"
             @dragstart="onDragStart(row, $event)"
             @dragend="onDragEnd"
@@ -301,6 +301,8 @@ const uninitialized = (row) => hasInit(row.init) && initStep(row.init) !== STEP_
 
 /** 正在被拖的那本（置灰用） */
 const dragId = ref(0)
+/** 排序是整份列表覆盖写，上一趟未落库前不再叠加下一趟，避免先发后到。 */
+const orderSaving = ref(false)
 /** 拖动开始时的顺序：拖到空白处松手、或落库失败，都拿它还原 */
 let rollback = null
 /** 这一轮拖动是否以「drop」收尾。dragend 一定触发，drop 之后也会 ——
@@ -308,6 +310,10 @@ let rollback = null
 let landed = false
 
 function onDragStart(row, event) {
+  if (orderSaving.value) {
+    event.preventDefault()
+    return
+  }
   dragId.value = row.id
   rollback = store.books.slice()
   landed = false
@@ -345,19 +351,30 @@ function onDragOver(row, event) {
 
 async function onDrop() {
   landed = true
-  const next = store.books
+  const optimistic = store.books
+  const next = optimistic.slice()
   const prev = rollback
   const movedId = dragId.value        // 拖的那一本要在清掉之前记下来
   dragId.value = 0
   rollback = null
   if (!prev || sameOrder(prev, next)) return   // 拖了个寂寞就别打扰后端
+  if (orderSaving.value) return
+  orderSaving.value = true
   try {
     await api.saveBookOrder(orderIds(next), movedId)
   } catch (e) {
     // 前端已经换了序，不退回去的话用户眼前是一套**存不住**的顺序，
     // 刷新一下就弹回原样 —— 那比一开始就不动更让人不信这个功能
-    store.books = prev
-    ElMessage.error(e?.response?.data?.detail || '排序没存住，已还原')
+    // 只退掉「仍是这一趟写出的顺序」。等待期间分组或其他来源如果已经
+    // 改了布局，拿旧快照覆盖会把后来发生的变化也一起抹掉。
+    const stillMine = store.books === optimistic && sameOrder(store.books, next)
+    if (stillMine) store.books = prev
+    if (viewAlive) {
+      ElMessage.error(e?.response?.data?.detail
+        || (stillMine ? '排序没存住，已还原' : '排序没存住，列表已变化，请刷新确认'))
+    }
+  } finally {
+    orderSaving.value = false
   }
 }
 
@@ -374,6 +391,7 @@ async function onTileKeydown(row, event) {
   const delta = moveDelta(event)
   if (!delta) return
   event.preventDefault()
+  if (orderSaving.value) return
   const prev = store.books.slice()
   // 键盘排也只管**组内**（与拖拽同一条路）：在组员那一段里挪一格，
   // 再并回整份列表。
@@ -383,11 +401,18 @@ async function onTileKeydown(row, event) {
   if (!moved) return                            // 组内到头了
   const next = mergeScope(prev, scope, moved)
   store.books = next
+  orderSaving.value = true
   try {
     await api.saveBookOrder(orderIds(next), row.id)
   } catch (e) {
-    store.books = prev
-    ElMessage.error(e?.response?.data?.detail || '排序没存住，已还原')
+    const stillMine = store.books === next && sameOrder(store.books, next)
+    if (stillMine) store.books = prev
+    if (viewAlive) {
+      ElMessage.error(e?.response?.data?.detail
+        || (stillMine ? '排序没存住，已还原' : '排序没存住，列表已变化，请刷新确认'))
+    }
+  } finally {
+    orderSaving.value = false
   }
 }
 
