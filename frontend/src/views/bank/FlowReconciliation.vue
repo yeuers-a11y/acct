@@ -350,7 +350,7 @@
                   按指定重新解析
                 </el-button>
                 <el-button
-                  :disabled="!store.canWrite || !manualMappingCount || reparsing || savingProfile"
+                  :disabled="!store.canWrite || !manualMappingCount || statementBusy"
                   :loading="savingProfile"
                   @click="rememberFormat"
                 >
@@ -380,7 +380,7 @@
                 <el-table-column label="操作" width="80">
                   <template #default="{ row }">
                     <el-button link type="danger"
-                               :disabled="!store.canWrite || savingProfile || deletingProfileId !== null"
+                               :disabled="!store.canWrite || statementBusy"
                                @click="doDeleteProfile(row)">
                       删除
                     </el-button>
@@ -1359,6 +1359,8 @@ const reclassifying = ref(false)
 const rowDecisionBusy = ref(new Set())
 const statementStructureBusy = computed(() => (
   committing.value || uploading.value || reparsing.value || deletingStatementId.value !== null
+  || savingProfile.value
+  || deletingProfileId.value !== null
 ))
 const statementBusy = computed(() => (
   statementStructureBusy.value
@@ -2675,7 +2677,7 @@ async function doDeleteRule(row) {
 }
 
 async function doDeleteProfile(row) {
-  if (savingProfile.value || deletingProfileId.value) return
+  if (statementBusy.value) return
   const bookId = store.bookId
   deletingProfileId.value = row.id
   try {
@@ -2730,7 +2732,7 @@ async function applyManualMapping() {
 }
 
 async function rememberFormat() {
-  if (!current.value || savingProfile.value || reparsing.value || deletingStatementId.value) return
+  if (!current.value || statementBusy.value) return
   const bookId = store.bookId
   const fingerprint = current.value.diagnosis?.fingerprint
   const mapping = toColumnMapping(manualMapping)

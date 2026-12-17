@@ -112,6 +112,19 @@ function makeRuleHarness() {
     resets: 0, cancels: 0, loads: 0,
     successes: [], errors: [],
   }
+  const savingProfile = { value: false }
+  const deletingProfileId = { value: null }
+  let statementBusyOverride = false
+  const statementBusy = {
+    get value() {
+      return statementBusyOverride
+        || savingProfile.value
+        || deletingProfileId.value !== null
+    },
+    set value(value) {
+      statementBusyOverride = Boolean(value)
+    },
+  }
   const state = {
     store: { bookId: 7 },
     ruleForm: {
@@ -126,8 +139,9 @@ function makeRuleHarness() {
     editingRuleKeyword: { value: '' },
     savingRule: { value: false },
     deletingRuleId: { value: null },
-    savingProfile: { value: false },
-    deletingProfileId: { value: null },
+    savingProfile,
+    statementBusy,
+    deletingProfileId,
     reparsing: { value: false },
     deletingStatementId: { value: null },
     current: { value: { diagnosis: { fingerprint: 'fp-1' } } },
@@ -158,7 +172,7 @@ function makeRuleHarness() {
   const functions = new Function('deps', `
     const {
       store, ruleForm, editingRuleId, editingRuleKeyword,
-      savingRule, deletingRuleId, savingProfile, deletingProfileId,
+      savingRule, deletingRuleId, savingProfile, statementBusy, deletingProfileId,
       reparsing, deletingStatementId, current, manualMapping,
       api, ElMessage, resetRuleForm, cancelEditRule, loadAll,
       unknownTemplateFields, toColumnMapping,
@@ -287,6 +301,47 @@ await test('删除规则响应晚回，不取消新账套中的编辑', async ()
   assert.match(harness.calls.successes.join('\n'), /原账套/)
 })
 
+await test('整份对账单写锁在途时，格式画像新增与删除都不发请求', async () => {
+  const harness = makeRuleHarness()
+  harness.statementBusy.value = true
+
+  await harness.rememberFormat()
+  await harness.doDeleteProfile({ id: 31 })
+
+  assert.equal(harness.calls.profiles.length, 0)
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.savingProfile.value, false)
+  assert.equal(harness.deletingProfileId.value, null)
+})
+
+await test('记住格式在途时，删除格式画像不再发请求', async () => {
+  const harness = makeRuleHarness()
+  const saving = harness.rememberFormat()
+  await waitUntil(() => harness.calls.profiles.length === 1, '没有保存格式画像')
+
+  await harness.doDeleteProfile({ id: 31 })
+
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.deletingProfileId.value, null)
+  harness.requests.save.resolve({})
+  await saving
+  assert.equal(harness.savingProfile.value, false)
+})
+
+await test('删除格式画像在途时，记住格式不再发请求', async () => {
+  const harness = makeRuleHarness()
+  const deleting = harness.doDeleteProfile({ id: 31 })
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有删除格式画像')
+
+  await harness.rememberFormat()
+
+  assert.equal(harness.calls.profiles.length, 0)
+  assert.equal(harness.savingProfile.value, false)
+  harness.requests.remove.resolve({})
+  await deleting
+  assert.equal(harness.deletingProfileId.value, null)
+})
+
 await test('记住格式期间切账套，不刷新当前页且保留固定参数', async () => {
   const harness = makeRuleHarness()
   const saving = harness.rememberFormat()
@@ -316,6 +371,17 @@ await test('删除格式画像期间切账套，只删除原账套记录', async
   assert.equal(harness.calls.loads, 0)
   assert.equal(harness.deletingProfileId.value, null)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('格式画像按钮服从整份对账单写锁', () => {
+  assert.match(
+    SRC,
+    /:disabled="!store\.canWrite \|\| !manualMappingCount \|\| statementBusy"[\s\S]{0,80}:loading="savingProfile"/,
+  )
+  assert.match(
+    SRC,
+    /:disabled="!store\.canWrite \|\| statementBusy"[\s\S]{0,80}@click="doDeleteProfile\(row\)"/,
+  )
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  flow_rule_context: ${pass} passed, ${fail} failed`)

@@ -482,15 +482,28 @@ await test('手动列映射晚回时不覆盖已经切到的新账套', async ()
   assert.match(harness.calls.successes.join('\n'), /原账套/)
 })
 
-await test('整份对账单写锁覆盖生成、解析、删除与全部行级写入', () => {
-  assert.match(
-    SRC,
-    /const statementStructureBusy = computed\(\(\) => \([\s\S]*?committing\.value \|\| uploading\.value \|\| reparsing\.value \|\| deletingStatementId\.value !== null/,
-  )
-  assert.match(
-    SRC,
-    /const statementBusy = computed\(\(\) => \([\s\S]*?statementStructureBusy\.value[\s\S]*?directionBusy\.value\.size > 0[\s\S]*?rowDecisionBusy\.value\.size > 0[\s\S]*?savingPlan\.value[\s\S]*?reclassifying\.value/,
-  )
+await test('整份对账单写锁覆盖生成、上传、解析、删除、格式画像与全部行级写入', () => {
+  const busy = /const statementStructureBusy = computed\(([\s\S]*?)\)\nconst statementBusy = computed\(([\s\S]*?)\)\nconst pickedFile/.exec(SRC)
+  assert.ok(busy, '找不到整份对账单写锁计算式')
+  for (const marker of [
+    'committing.value',
+    'uploading.value',
+    'reparsing.value',
+    'deletingStatementId.value !== null',
+    'savingProfile.value',
+    'deletingProfileId.value !== null',
+  ]) {
+    assert.ok(busy[1].includes(marker), `整份对账单写锁漏了 ${marker}`)
+  }
+  for (const marker of [
+    'statementStructureBusy.value',
+    'directionBusy.value.size > 0',
+    'rowDecisionBusy.value.size > 0',
+    'savingPlan.value',
+    'reclassifying.value',
+  ]) {
+    assert.ok(busy[2].includes(marker), `全页写锁漏了 ${marker}`)
+  }
 })
 
 await test('流水加载期间切账套，旧流水不能覆盖新页面', async () => {
