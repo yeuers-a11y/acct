@@ -180,14 +180,15 @@ def test_申报销售额与账面收入对得上(db, book, admin_user):
 
 
 def test_税额两项口径(db, book, admin_user):
-    """增值税与附加税**分开**比：销项 6000、城建税 720，各对各的。"""
+    """增值税按余额比，附加税仍按计提比，两项分开。"""
     _book_with_q1(db, book, admin_user)
     result = compare(db, book, [_vat_q1()])
 
     vat = _row(result, "申报增值税应纳")
     assert vat.left == Decimal("6000.00")    # 申报应纳税额合计
-    assert vat.right == Decimal("6000.00")   # 账上销项税额的本期贷方发生额
-    assert not vat.is_diff
+    # 销项税额贷 6000、转出借 6000，期末余额为 0。
+    assert vat.right == Decimal("0.00")
+    assert vat.is_diff
 
     surcharge = _row(result, "申报附加税")
     assert surcharge.left == Decimal("720.00")    # 城建税
@@ -197,6 +198,37 @@ def test_税额两项口径(db, book, admin_user):
     # 只比申报额与计提额：不产出「实缴 / 期末未交」这类净额行
     assert not [r for r in result.rows if r.item.startswith("账上实缴")]
     assert not [r for r in result.rows if r.item.startswith("期末未交")]
+
+
+def test_增值税取科目余额_借贷都参与且带上期余额(db, book, admin_user):
+    """不是只看本期贷方，也不是只看本期发生净额，而是季度末科目余额。"""
+    _book_with_q1(db, book, admin_user)
+    output_vat = _subject(db, book, "22210106")
+    cash = _subject(db, book, "1002")
+    _post(db, book, admin_user, date(2026, 3, 15), [
+        {"subject_id": cash.id, "direction": "DEBIT", "amount": "10000.00",
+         "summary": "本期销项"},
+        {"subject_id": output_vat.id, "direction": "CREDIT",
+         "amount": "10000.00", "summary": "本期销项"},
+    ])
+    _post(db, book, admin_user, date(2026, 3, 20), [
+        {"subject_id": output_vat.id, "direction": "DEBIT",
+         "amount": "2000.00", "summary": "冲减销项"},
+        {"subject_id": cash.id, "direction": "CREDIT", "amount": "2000.00",
+         "summary": "冲减销项"},
+    ])
+
+    # Q1 期末余额 = 原 0 + 贷 10000 − 借 2000 = 贷方 8000。
+    result = compare(db, book, [_vat_q1()])
+    assert _row(result, "申报增值税应纳").right == Decimal("8000.00")
+
+    # Q2 没有发生额，但余额应承接 Q1 的 8000，而不是归零。
+    q2 = replace(_vat_q1(), quarter=2, filename="增值税2026Q2.pdf")
+    result = compare(db, book, [_vat_q1(), q2])
+    rows = [r for r in result.rows
+            if r.item == "申报增值税应纳 vs 账上增值税计提"]
+    q2_row = next(r for r in rows if r.quarter == 2)
+    assert q2_row.right == Decimal("8000.00")
 
 
 def test_差额一分也算差异(db, book, admin_user):
@@ -228,6 +260,40 @@ def test_年报逐项与账面全年比(db, book, admin_user):
     result = compare(db, book, [annual])
     assert not _row(result, "年报营业收入").is_diff
     assert not _row(result, "年报税金及附加").is_diff
+
+
+def test_有年报时四季度所得税不再与账面收入重复比(db, book, admin_user):
+    q4 = Filing(
+        form=F.CIT_PREPAY, filename="所得税2026Q4.pdf", year=2026, quarter=4,
+        values={
+            "cit.revenue": _v("cit.revenue", "营业收入", ytd="100000.00"),
+            "cit.cost": _v("cit.cost", "营业成本", ytd="40000.00"),
+        },
+    )
+    annual = Filing(
+        form=F.CIT_ANNUAL, filename="2026年度所得税.pdf", year=2026,
+        quarter=None,
+        values={"cit.revenue": _v("cit.revenue", "营业收入",
+                                  annual="100000.00")},
+    )
+
+    without_annual = compare(db, book, [q4])
+    assert _row(without_annual, "所得税申报营业收入").quarter == 4
+
+    with_annual = compare(db, book, [q4, annual])
+    assert not any(
+        r.item.startswith("所得税申报营业收入") and r.quarter == 4
+        for r in with_annual.rows
+    )
+    # 只跳过收入；四季度成本行和年报收入行仍在。
+    assert _row(with_annual, "所得税申报营业成本").quarter == 4
+    assert _row(with_annual, "年报营业收入").quarter is None
+
+    # 只有同一年有年报才跳过；别年的年报不能替代本年。
+    other_year = replace(
+        annual, year=2025, filename="2025年度所得税.pdf")
+    with_other_annual = compare(db, book, [q4, other_year])
+    assert _row(with_other_annual, "所得税申报营业收入").quarter == 4
 
 
 def test_账上没有这一段期间就说清楚而不是比出零(db, book, admin_user):
@@ -294,23 +360,31 @@ def test_科目设置_默认就是内置的那一套(db, book):
     payload = service.account_settings(db, book, 2026)
     items = {item["key"]: item for item in payload["items"]}
     assert items["vat"]["codes"] == ["22210106"]
+    assert items["vat"]["caliber"] == "balance"
     assert items["surcharge"]["codes"] == ["5403"]
     assert items["vat"]["source"] == "default"
     assert payload["years"] == [2026]
 
 
 def test_科目设置_改了之后账面数按新科目算(db, book, admin_user):
-    """把增值税指到别的科目，账面计提就按那个科目取 —— 这是设置存在的意义。"""
+    """把增值税指到别的科目，账面余额就按那个科目取 —— 这是设置存在的意义。"""
     _book_with_q1(db, book, admin_user)
-    service.save_account_settings(db, book, 2026, {"vat": ["222102"]})
+    other_tax = _subject(db, book, "222103")
+    cash = _subject(db, book, "1002")
+    _post(db, book, admin_user, date(2026, 3, 25), [
+        {"subject_id": cash.id, "direction": "DEBIT", "amount": "2500.00",
+         "summary": "其他应交税"},
+        {"subject_id": other_tax.id, "direction": "CREDIT",
+         "amount": "2500.00", "summary": "其他应交税"},
+    ])
+    service.save_account_settings(db, book, 2026, {"vat": ["222103"]})
 
     result = compare(db, book, [_vat_q1()])
-    # 222102 未交增值税：本期贷方 6000（转出那一笔），计提仍是 6000
-    assert _row(result, "申报增值税应纳").right == Decimal("6000.00")
+    assert _row(result, "申报增值税应纳").right == Decimal("2500.00")
 
     service.save_account_settings(db, book, 2026, {"vat": ["22210101"]})
     result = compare(db, book, [_vat_q1()])
-    # 22210101 进项税额：本月没有发生额 → 计提 0，与申报差 6000
+    # 22210101 进项税额：期末没有余额 → 与申报差 6000
     row = _row(result, "申报增值税应纳")
     assert row.right == Decimal("0.00")
     assert row.is_diff

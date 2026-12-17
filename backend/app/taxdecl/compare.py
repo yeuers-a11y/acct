@@ -25,7 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.business_time import business_today
-from app.ledger.engine import ZERO, LedgerEngine
+from app.ledger.engine import ZERO, LedgerEngine, orient
 from app.models import Book, Subject, Voucher
 from app.taxdecl import forms as F
 from app.taxdecl import settings as S
@@ -43,7 +43,7 @@ PL_ITEMS: tuple[str, ...] = (
     "invest", "non_op_income", "non_op_expense",
 )
 
-#: 税额项：**计提数**口径（与损益项的净额口径不是一回事，见 settings 模块）。
+#: 税额项（增值税取科目余额，附加税取计提数，见 settings 模块）。
 #:
 #: 增值税与附加税**分开比** —— 账上它们记在不同的科目上，合成一个数去跟
 #: 申报表的合计比，差在哪里就说不清了。
@@ -338,6 +338,36 @@ class _BookView:
         self._amounts[key] = out
         return out
 
+    def account_balance(self, year: int, first: int, last: int, item: str
+                        ) -> dict[str, Decimal] | None:
+        """所配科目在区间末的**科目余额**；账套没这一段则返回 None。
+
+        增值税按用户要求取余额：包含期初余额和本期借贷方发生额，不再只取
+        贷方。比较栏以「贷方余额为正、借方余额为负」展示，因此缴纳、转出
+        等借方发生额会参与抵减，而不会凭空消失。
+        """
+        key = ("account_balance", year, first, last, item)
+        if key in self._amounts:
+            return self._amounts[key]
+        rng = self.range_ords(year, first, last)
+        if rng is None:
+            self._amounts[key] = None
+            return None
+        _from_ord, to_ord, _missing = rng
+
+        subs = self.subjects(year)
+        pairs = [subs[code] for code in self.codes(year, item) if code in subs]
+        ids = [s.id for s in pairs]
+        figures = self.eng.compute(ids, to_ord) if ids else {}
+
+        total = ZERO
+        for subj in pairs:
+            # Figures.closing 是借正贷负；税额比较栏要的是贷方为正。
+            total += orient(figures[subj.id].closing, credit_natural=True)
+        out = {item: total}
+        self._amounts[key] = out
+        return out
+
     # -- 未记账凭证 --
 
     def unposted_count(self) -> int:
@@ -376,7 +406,8 @@ def compare(db: Session, book: Book, filings: list[Filing]) -> CompareResult:
 
     for filing in sorted((f for f in filings if f.quarter is not None),
                          key=lambda f: (f.year or 0, f.quarter or 0, f.form)):
-        _book_rows(view, filing, result)
+        _book_rows(view, filing, result,
+                   has_annual_cit=filing.year in cit_y)
     for filing in sorted(cit_y.values(), key=lambda f: f.year or 0):
         _annual_rows(view, filing, result)
 
@@ -417,7 +448,8 @@ def _missing_subject_notices(view: _BookView, result: CompareResult,
                 f"{'、'.join(missing)} 不在这一年的科目表里，账面这一项按 0 计")
 
 
-def _book_rows(view: _BookView, filing: Filing, result: CompareResult) -> None:
+def _book_rows(view: _BookView, filing: Filing, result: CompareResult,
+               *, has_annual_cit: bool = False) -> None:
     """申报表的收入 / 成本 vs 账面。"""
     if filing.year is None or filing.quarter is None:
         return
@@ -442,11 +474,15 @@ def _book_rows(view: _BookView, filing: Filing, result: CompareResult) -> None:
         result.notices.append(
             f"{filing.label()}：账面没有这一段会计期间，累计收入成本未比对")
         return
-    result.rows.append(DiffRow(
-        "申报与账面", filing.year, filing.quarter,
-        "所得税申报营业收入（累计）/ 账面营业收入（累计）",
-        "申报本年累计", filing.value("cit.revenue"), "账面本年累计", book["revenue"],
-    ))
+    # 同一年有年报时，第四季度预缴表不再与账面收入比：年报的全年营业收入
+    # 已经单独与账面全年比过，Q4 累计再比一次只会重复一行。
+    if not (filing.quarter == 4 and has_annual_cit):
+        result.rows.append(DiffRow(
+            "申报与账面", filing.year, filing.quarter,
+            "所得税申报营业收入（累计）/ 账面营业收入（累计）",
+            "申报本年累计", filing.value("cit.revenue"), "账面本年累计",
+            book["revenue"],
+        ))
     result.rows.append(DiffRow(
         "申报与账面", filing.year, filing.quarter,
         "所得税申报营业成本（累计）/ 账面营业成本（累计）",
@@ -498,9 +534,10 @@ def _tax_rows(view: _BookView, vat: dict[tuple[int, int], Filing],
     for filing in sorted(vat.values(), key=lambda f: (f.year or 0, f.quarter or 0)):
         year, quarter = filing.year, filing.quarter
 
-        # 增值税：申报表的「应纳税额合计」对账上配好的增值税科目的计提数。
+        # 增值税：申报表的「应纳税额合计」对账上配好的增值税科目余额。
         declared_vat = filing.value("vat.tax.total")
-        book_vat = view.accrual(year, quarter * 3 - 2, quarter * 3, "vat")
+        book_vat = view.account_balance(
+            year, quarter * 3 - 2, quarter * 3, "vat")
         result.rows.append(DiffRow(
             "税额", year, quarter,
             "申报增值税应纳 vs 账上增值税计提",

@@ -994,6 +994,10 @@ onMounted(refresh)
   background: #fff5e6;
   color: #b45309;
 }
+.card-caliber.balance {
+  background: #e8f5ef;
+  color: #167052;
+}
 .card-caliber.net {
   background: #eef2f8;
   color: #5a6b85;

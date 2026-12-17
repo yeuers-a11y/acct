@@ -78,11 +78,12 @@ export function settingsYearOptions(payload) {
   ]
 }
 
-/** 税额项：取计提数的，和损益项（取净额）不是一回事。 */
+/** 税额项：增值税取科目余额、附加税取计提数，和损益项的净额不是一回事。 */
 const TAX_ITEM_KEYS = new Set(['vat', 'surcharge'])
 
-// 口径徽章文案：计提（增值税、附加税）vs 净额（收入、成本、费用）。
+// 口径徽章文案：科目余额（增值税）、计提（附加税）与净额（损益项）。
 export function caliberLabel(caliber) {
+  if (caliber === 'balance') return '余额口径'
   return caliber === 'accrual' ? '计提口径' : '净额口径'
 }
 
@@ -101,7 +102,7 @@ export function settingsGroups(items) {
     out.push({
       key: 'tax',
       title: '税额项',
-      desc: '增值税、附加税的计提数怎么从账上取',
+      desc: '增值税取科目余额，附加税取计提数',
       items: tax,
     })
   }

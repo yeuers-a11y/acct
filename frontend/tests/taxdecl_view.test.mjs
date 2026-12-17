@@ -207,7 +207,8 @@ t('科目设置分组：空的组不出现', () => {
   assert.equal(settingsGroups([{ key: 'revenue', name: '营业收入' }]).length, 1)
 })
 
-t('口径徽章：计提与净额两种', () => {
+t('口径徽章：余额、计提与净额三种', () => {
+  assert.equal(caliberLabel('balance'), '余额口径')
   assert.equal(caliberLabel('accrual'), '计提口径')
   assert.equal(caliberLabel('net'), '净额口径')
 })
