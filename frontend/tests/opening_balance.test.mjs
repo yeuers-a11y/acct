@@ -210,8 +210,13 @@ t('标题写的是「年度期初余额」', () => {
   assert.ok(!/data\.period\}\s*期初余额/.test(SRC), '标题还在按期间写')
 })
 t('保存与导出也按年度', () => {
-  assert.ok(/setOpenings\(store\.bookId,\s*rows,\s*store\.currentYear\)/.test(SRC),
-    '保存还在按期间写')
+  const save = SRC.slice(SRC.indexOf('async function save()'), SRC.indexOf('/**', SRC.indexOf('async function save()')))
+  assert.ok(/setOpenings\(context\.bookId,\s*rows,\s*context\.year\)/.test(save),
+    '保存没有固定发起时的账套和年度')
+  assert.ok(/const context = \{ \.\.\.loadedContext \}/.test(save),
+    '保存没有固定页面已加载的上下文')
+  assert.ok(/loadedContext\.bookId !== store\.bookId/.test(save),
+    '保存前没有核对当前账套')
   assert.ok(/year:\s*store\.currentYear/.test(SRC), '导出还在按期间导')
 })
 t('换月份不重挂这一页（否则刚录了一半的数就没了）', () => {

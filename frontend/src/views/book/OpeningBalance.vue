@@ -1,5 +1,5 @@
 <template>
-  <div class="page">
+  <div class="page" v-loading="loading">
     <div class="page-head">
       <h2 class="page-title">年度期初余额</h2>
     </div>
@@ -131,6 +131,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import BookInitDialog from '@/components/BookInitDialog.vue'
 import OpeningImportDialog from '@/components/OpeningImportDialog.vue'
 import { downloadFile } from '@/api/print'
@@ -146,6 +147,7 @@ const store = useSessionStore()
 const router = useRouter()
 const route = useRoute()
 const data = ref({ period: '', year: '', editable: false, reason: '', subjects: [] })
+let loadedContext = null
 const amounts = reactive({})
 /** 每行期初的「实际方位」。科目属性只是通常方向，允许逐行翻转 —— 应收账款出现
  *  贷方余额、应交税费为负都是真实业务，强按属性纠正会把余额方向洗掉。 */
@@ -155,8 +157,8 @@ const sides = reactive({})
  *  跟凭证页 AmountGrid 里 amountInputText 一个道理（同一套净化、同一套规矩）。 */
 const drafts = reactive({})
 const dirty = ref(false)
-/** 这一页没有数据可看的原因（拉数失败 / 年份还没定）。空着比摆着上一份强。 */
-const loadError = ref('')
+/** 只认最新一趟：换账套或年度后，先发的那份期初不能写进新页面。 */
+const { loading, error: loadError, run, isStale, invalidate } = useLatestLoad('opening/get')
 const saving = ref(false)
 const keyword = ref('')
 const importVisible = ref(false)
@@ -463,6 +465,7 @@ function rowsOf(cat) {
  * 这种「数字对不上」最难自查：人只看见自己录进去的那些格子。
  */
 function clearData() {
+  loadedContext = null
   data.value = {
     period: '', year: store.currentYear ?? '', editable: false, reason: '', subjects: []
   }
@@ -486,8 +489,15 @@ async function load() {
     loadError.value = '还没有选定年度'
     return
   }
+  const context = { bookId: store.bookId, year: store.currentYear }
+  clearData()
+  loadError.value = ''
   try {
-    const res = await api.getOpenings(store.bookId, store.currentYear)
+    const res = await run(() => api.getOpenings(context.bookId, context.year))
+    if (isStale(res)
+      || store.bookId !== context.bookId
+      || store.currentYear !== context.year) return
+    loadedContext = context
     data.value = res
     for (const k of Object.keys(amounts)) delete amounts[k]
     for (const k of Object.keys(sides)) delete sides[k]
@@ -504,6 +514,7 @@ async function load() {
     }
     dirty.value = false
   } catch (e) {
+    if (store.bookId !== context.bookId || store.currentYear !== context.year) return
     // 拉数失败：**清空**这一页，绝不留着上一份数据。
     // 留着的话，屏幕上摆的是旧年份的数，标题写的是新年份 ——
     // 在那个状态下点「保存期初余额」，存的是旧数据。
@@ -515,6 +526,7 @@ async function load() {
 }
 
 async function save() {
+  if (saving.value) return
   const rows = data.value.subjects
     // 过滤条件跟合计用的是**同一个** amountOf：以前这里写的是
     // `Number(框里的字) !== 0`，NaN 也算「有余额」，于是脏输入的行被算进
@@ -527,6 +539,16 @@ async function save() {
   if (!balanced.value) {
     return ElMessage.error(`借贷不平：${diffTag.value}，不能保存`)
   }
+  if (!loadedContext
+    || loadedContext.bookId !== store.bookId
+    || loadedContext.year !== store.currentYear
+    || data.value.year !== loadedContext.year) {
+    return ElMessage.warning('当前期初数据已变化，请重新加载后再保存')
+  }
+  const context = { ...loadedContext }
+  const sameContext = () => (
+    store.bookId === context.bookId && store.currentYear === context.year
+  )
   // ---- 保存是**整年替换**，空表会把手里的期初全抹掉 --------------------
   //
   // 后端 ``set_openings`` 的语义是「这一年的期初 = 我发过去的这些行」：
@@ -539,31 +561,41 @@ async function save() {
   // 于是「刷新 → 清空 → 保存 → 抹掉」成了一个闭环，钱再也进不去。
   //
   // 所以这里拦一道：空表要保存，先把「会抹掉多少」说清楚，让人确认。
-  if (!rows.length && storedCount.value > 0) {
-    try {
-      await ElMessageBox.confirm(
-        `这一页上一行数都没有，但库里 ${data.value.year} 年度已经有 `
-        + `${storedCount.value} 条期初余额。保存会把它们**全部清空**。`
-        + '确定要这样保存吗？',
-        '保存会清空这一年的期初',
-        { type: 'warning', confirmButtonText: '确定清空', cancelButtonText: '返回检查' }
-      )
-    } catch {
-      return
-    }
-  }
   saving.value = true
   try {
-    const res = await api.setOpenings(store.bookId, rows, store.currentYear)
-    // 后端在同一次事务里把初始化第 2 步标成了完成，顺手把最新的 init 带回来。
-    // **必须写回 store**：第 2 步是在**另一个页面**（账套管理）上显示的，
-    // 不写回去的话，用户从这儿回到账套管理，向导和卡片都还在说「还没做」——
-    // 而那一步他明明刚刚做完了。
-    store.markInit(store.bookId, res?.init)
-    ElMessage.success(`已保存 ${rows.length} 条期初余额`)
-    await load()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '保存失败')
+    if (!rows.length && storedCount.value > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `这一页上一行数都没有，但库里 ${context.year} 年度已经有 `
+          + `${storedCount.value} 条期初余额。保存会把它们**全部清空**。`
+          + '确定要这样保存吗？',
+          '保存会清空这一年的期初',
+          { type: 'warning', confirmButtonText: '确定清空', cancelButtonText: '返回检查' }
+        )
+      } catch {
+        return
+      }
+      if (!sameContext()) {
+        ElMessage.warning('账套或年度已切换，未保存原期初余额')
+        return
+      }
+    }
+    try {
+      const res = await api.setOpenings(context.bookId, rows, context.year)
+      // 后端在同一次事务里把初始化第 2 步标成了完成，顺手把最新的 init 带回来。
+      // **必须写回 store**：第 2 步是在**另一个页面**（账套管理）上显示的，
+      // 不写回去的话，用户从这儿回到账套管理，向导和卡片都还在说「还没做」——
+      // 而那一步他明明刚刚做完了。
+      store.markInit(context.bookId, res?.init)
+      const stillHere = sameContext()
+      ElMessage.success(stillHere
+        ? `已保存 ${rows.length} 条期初余额`
+        : `已保存原账套的 ${rows.length} 条期初余额`)
+      if (stillHere) await load()
+    } catch (e) {
+      const detail = e?.response?.data?.detail || '保存失败'
+      ElMessage.error(sameContext() ? detail : `原账套期初余额保存失败：${detail}`)
+    }
   } finally {
     saving.value = false
   }
