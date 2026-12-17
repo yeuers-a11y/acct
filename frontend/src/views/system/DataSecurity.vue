@@ -7,7 +7,7 @@
 
     <!-- ── 一、能不能备：开关与 OSS 参数 ─────────────────────────── -->
     <div class="card">
-      <el-form :model="form" label-width="142px" class="ds-form">
+      <el-form :model="form" label-width="142px" class="ds-form" :disabled="saving">
         <el-form-item label="定时备份">
           <el-switch v-model="form.enabled" />
           <span class="muted form-hint">
@@ -80,7 +80,7 @@
         每天备份一次、每周一次、每月一次；一份产物归到它够格的<b>最高那一档</b>，
         所以月初那次是永久档，不必再为同一天补一份 30 天后会被删掉的日备份。
       </p>
-      <el-form :model="form" label-width="142px" class="ds-form keep-form">
+      <el-form :model="form" label-width="142px" class="ds-form keep-form" :disabled="saving">
         <el-form-item label="天备份">
           <el-input-number v-model="form.keep_daily_days" :min="1" :max="3650" controls-position="right" style="width: 150px" />
           <span class="unit">天</span>

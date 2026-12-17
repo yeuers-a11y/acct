@@ -272,5 +272,13 @@ await test('四类按钮均受入口锁保护，离页停止轮询', () => {
   assert.match(PAGE, /onBeforeUnmount\(stopPolling\)/)
 })
 
+await test('配置保存期间，两张配置表单的全部输入都禁用', () => {
+  const forms = [...PAGE.matchAll(/<el-form(?=\s)[^>]*>/g)]
+  assert.equal(forms.length, 2)
+  for (const form of forms) {
+    assert.match(form[0], /:disabled="saving"/)
+  }
+})
+
 console.log(`\n${pass} 通过，${fail} 失败`)
 if (fail) process.exit(1)
