@@ -3,7 +3,7 @@
   <div class="page">
     <div class="heading">
       <div><h2>计划任务</h2><p>到点自动执行的系统作业：现在开还是关、下次什么时候跑、上次跑成了什么样。</p></div>
-      <div class="tools"><el-button :loading="loading || runsLoading" @click="refresh">刷新</el-button></div>
+      <div class="tools"><el-button :loading="refreshing" :disabled="refreshing" @click="refresh">刷新</el-button></div>
     </div>
 
     <h3 class="section">任务清单</h3>
@@ -55,6 +55,9 @@ import { formatDateTime } from '@/utils/datetime'
 
 const tasks = ref([]), runs = ref([])
 const loading = ref(false), runsLoading = ref(false)
+const refreshing = ref(false)
+let tasksSeq = 0
+let runsSeq = 0
 
 const WEEK = { 0: '日', 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
 
@@ -144,24 +147,47 @@ function durationText(row) {
 const taskNameOf = key => String(key || '').split(':').pop() || key || '—'
 
 async function loadTasks() {
-  if (loading.value) return
+  if (loading.value) return false
+  const seq = ++tasksSeq
   loading.value = true
   try {
-    tasks.value = await api.schedulerTasks()
-  } catch { /* 具体错误由拦截器提示 */ }
-  finally { loading.value = false }
+    const data = await api.schedulerTasks()
+    if (seq !== tasksSeq) return false
+    tasks.value = data
+    return true
+  } catch {
+    /* 具体错误由拦截器提示 */
+    return false
+  }
+  finally { if (seq === tasksSeq) loading.value = false }
 }
 
-async function loadRuns() {
-  if (runsLoading.value) return
+async function loadRuns(force = false) {
+  if (runsLoading.value && !force) return false
+  const seq = ++runsSeq
   runsLoading.value = true
   try {
-    runs.value = await api.schedulerRuns(50)
-  } catch { /* 具体错误由拦截器提示 */ }
-  finally { runsLoading.value = false }
+    const data = await api.schedulerRuns(50)
+    if (seq !== runsSeq) return false
+    runs.value = data
+    return true
+  } catch {
+    /* 具体错误由拦截器提示 */
+    return false
+  }
+  finally { if (seq === runsSeq) runsLoading.value = false }
 }
 
-async function refresh() { await Promise.all([loadTasks(), loadRuns()]) }
+async function refresh() {
+  if (refreshing.value) return false
+  refreshing.value = true
+  try {
+    const [tasksOk, runsOk] = await Promise.all([loadTasks(), loadRuns(true)])
+    return tasksOk && runsOk
+  } finally {
+    refreshing.value = false
+  }
+}
 
 let timer
 onMounted(() => {
@@ -169,7 +195,11 @@ onMounted(() => {
   // 执行记录跟着时间往前走，定时补一次。
   timer = setInterval(() => { void loadRuns() }, 20000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  tasksSeq += 1
+  runsSeq += 1
+})
 </script>
 
 <style scoped>
