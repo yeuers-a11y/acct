@@ -180,9 +180,12 @@ test('改姓名调的是 PATCH /auth/me', () => {
 
 test('改密码调的是 POST /auth/me/password，且带上了当前密码', () => {
   assert.match(API, /http\.post\('\/auth\/me\/password'/, '改密码走的接口不对')
-  assert.match(VIEW, /current_password: pwd\.current_password/,
+  assert.match(VIEW, /const currentPassword = pwd\.current_password/,
+    '当前密码没有在点击时固定')
+  assert.match(VIEW, /current_password: currentPassword/,
     '当前密码没发过去 —— 服务端验的就是它')
-  assert.match(VIEW, /new_password: pwd\.new_password/, '新密码没发过去')
+  assert.match(VIEW, /const newPassword = pwd\.new_password/, '新密码没有在点击时固定')
+  assert.match(VIEW, /new_password: newPassword/, '新密码没发过去')
 })
 
 test('改完密码要清本地会话并回登录页', () => {

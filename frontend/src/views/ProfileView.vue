@@ -18,13 +18,15 @@
                   v-model="profile.real_name"
                   maxlength="64"
                   placeholder="例如：黄纪幸"
+                  :disabled="savingName"
                   @keyup.enter="saveName"
                 />
               </el-form-item>
             </div>
 
             <div class="form-actions">
-              <el-button type="primary" :loading="savingName" @click="saveName">保存姓名</el-button>
+              <el-button type="primary" :loading="savingName" :disabled="savingName"
+                         @click="saveName">保存姓名</el-button>
             </div>
           </el-form>
         </div>
@@ -44,6 +46,7 @@
                   show-password
                   autocomplete="current-password"
                   placeholder="现在正在用的密码"
+                  :disabled="savingPwd"
                 />
               </el-form-item>
 
@@ -54,6 +57,7 @@
                   show-password
                   autocomplete="new-password"
                   placeholder="至少 6 位"
+                  :disabled="savingPwd"
                 />
               </el-form-item>
 
@@ -64,12 +68,14 @@
                   show-password
                   autocomplete="new-password"
                   placeholder="再输一遍"
+                  :disabled="savingPwd"
                 />
               </el-form-item>
             </div>
 
             <div class="form-actions">
-              <el-button type="primary" :loading="savingPwd" @click="savePassword">
+              <el-button type="primary" :loading="savingPwd" :disabled="savingPwd"
+                         @click="savePassword">
                 修改密码
               </el-button>
             </div>
@@ -100,40 +106,55 @@ watch(() => store.user?.real_name,
   { immediate: true })
 
 async function saveName() {
+  if (savingName.value) return
+  const userId = store.user?.id
+  if (!userId) return
   const name = (profile.real_name || '').trim()
   savingName.value = true
   try {
     const data = await authApi.updateProfile({ real_name: name })
+    if (store.user?.id !== userId) return
     store.applyProfile(data)
     profile.real_name = data?.real_name ?? name
     ElMessage.success('姓名已保存')
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '保存失败')
+    if (store.user?.id === userId) {
+      ElMessage.error(e?.response?.data?.detail || '保存失败')
+    }
   } finally {
     savingName.value = false
   }
 }
 
 async function savePassword() {
+  if (savingPwd.value) return
   if (pwd.new_password !== pwd.confirm) {
     ElMessage.error('两次输入的新密码不一致')
     return
   }
+  const userId = store.user?.id
+  if (!userId) return
+  const currentPassword = pwd.current_password
+  const newPassword = pwd.new_password
   savingPwd.value = true
   try {
     await authApi.changePassword({
-      current_password: pwd.current_password,
-      new_password: pwd.new_password
+      current_password: currentPassword,
+      new_password: newPassword
     })
+    if (store.user?.id !== userId) return
     await ElMessageBox.alert(
       '密码已修改。这个账号所有在用令牌都已作废（包括这一次的），请用新密码重新登录。',
       '请重新登录',
       { confirmButtonText: '去登录' }
     ).catch(() => {})
+    if (store.user?.id !== userId) return
     store.logout({ remote: false })
     router.push('/login')
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '修改失败')
+    if (store.user?.id === userId) {
+      ElMessage.error(e?.response?.data?.detail || '修改失败')
+    }
   } finally {
     savingPwd.value = false
     pwd.current_password = ''
