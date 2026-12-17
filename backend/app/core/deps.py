@@ -81,7 +81,7 @@ def get_current_user(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
     try:
         user_id = int(sub)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
     jti = payload.get("jti")
     if jti:
@@ -97,7 +97,11 @@ def get_current_user(
         revoked = False
     if user is None or not user.active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在或已停用")
-    if int(payload.get("tv", 0)) != (user.token_version or 0):
+    try:
+        token_version = int(payload.get("tv", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
+    if token_version != (user.token_version or 0):
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             "访问令牌已失效（密码或账号状态已变更），请重新登录")

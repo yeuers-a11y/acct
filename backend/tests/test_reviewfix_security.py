@@ -304,6 +304,15 @@ def test_sub不是数字的令牌也是401(client):
     assert r.status_code == 401, r.text
 
 
+def test_令牌版本不是整数也是401(client, admin_user):
+    token = jwt.encode(
+        {"iss": settings.jwt_issuer, "sub": str(admin_user.id),
+         "tv": "not-a-number", "exp": int(time.time()) + 600},
+        settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    r = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401, r.text
+
+
 # ============================================================================
 # P1-2：PG 原文不回给客户端
 # ============================================================================
