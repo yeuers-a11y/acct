@@ -233,6 +233,69 @@ await t('令牌失效被清（refreshMe 失败）：只清本地，不补一条�
   assert.equal(spy.calls.length, 0, '被动失效也去记一条 LOGOUT，审计上就成假的了')
 })
 
+console.log('== 期间读取只认最新一趟 ==')
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
+await t('同一账套连续拉期间时，先发后到的旧响应不能覆盖新响应', async () => {
+  const s = fresh({ bookId: 7 })
+  const oldReply = deferred()
+  const newReply = deferred()
+  let call = 0
+  const originalGet = http.get
+  http.get = () => (call++ === 0 ? oldReply.promise : newReply.promise)
+  try {
+    const oldRun = s.loadPeriods()
+    const newRun = s.loadPeriods()
+    newReply.resolve({ data: [{ id: 2, year: 2026, month: 2, locked: false }] })
+    await newRun
+    oldReply.resolve({ data: [{ id: 1, year: 2026, month: 1, locked: false }] })
+    await oldRun
+    assert.deepEqual(s.periods.map((p) => p.id), [2])
+    assert.equal(s.periodId, 2)
+  } finally {
+    http.get = originalGet
+  }
+})
+
+await t('清登录态与 bootstrap 回写都会作废在途的期间读取', async () => {
+  const s = fresh({ bookId: 7 })
+  const oldReply = deferred()
+  const originalGet = http.get
+  http.get = () => oldReply.promise
+  try {
+    const oldRun = s.loadPeriods()
+    s.clearLocal()
+    oldReply.resolve({ data: [{ id: 1, year: 2026, month: 1, locked: false }] })
+    await oldRun
+    assert.deepEqual(s.periods, [])
+  } finally {
+    http.get = originalGet
+  }
+
+  const bootReply = deferred()
+  const booted = fresh({ bookId: 7 })
+  http.get = () => bootReply.promise
+  try {
+    const oldRun = booted.loadPeriods()
+    booted.applyBootstrap({
+      selected_book_id: 7,
+      books: [{ id: 7, role: 'OWNER' }],
+      periods: [{ id: 9, year: 2026, month: 9, locked: false }],
+    })
+    bootReply.resolve({ data: [{ id: 1, year: 2026, month: 1, locked: false }] })
+    await oldRun
+    assert.deepEqual(booted.periods.map((p) => p.id), [9])
+  } finally {
+    http.get = originalGet
+  }
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

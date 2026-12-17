@@ -10,6 +10,13 @@ import { isWritableRole } from '@/utils/roles'
 /** 已经装过「切账套」守卫的 store 实例（一个 store 只装一次）。 */
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
+const periodLoadSeq = new WeakMap()
+
+function nextPeriodLoadSeq(store) {
+  const seq = (periodLoadSeq.get(store) || 0) + 1
+  periodLoadSeq.set(store, seq)
+  return seq
+}
 
 /** 上下文快照的存储键。一个用户一份。 */
 const CONTEXT_SNAPSHOT_KEY = 'cwq_context_v1'
@@ -757,6 +764,7 @@ const useSessionStoreBase = defineStore('session', {
     /** 将 bootstrap 的权威结果写入 Pinia，并更新仅包含上下文元数据的快照。 */
     applyBootstrap(data = {}) {
       ensureBookSwitchWatch(this)
+      nextPeriodLoadSeq(this)
       if (data.user) {
         this.user = data.user
         localStorage.setItem('cwq_user', JSON.stringify(data.user))
@@ -861,6 +869,7 @@ const useSessionStoreBase = defineStore('session', {
       this.token = ''
       this.user = null
       this.books = []
+      nextPeriodLoadSeq(this)
       // 分组也是**这个人的账**：下一个登录的人不该接着看他的分组。
       this.bookGroups = []
       // 二次验证进行中的状态也是**这个人的账**：上一个用户停在「等邮件」
@@ -1004,6 +1013,7 @@ const useSessionStoreBase = defineStore('session', {
       await this.loadPeriods()
     },
     async loadPeriods() {
+      const seq = nextPeriodLoadSeq(this)
       const bookId = this.bookId
       if (!bookId) {
         this.periods = []
@@ -1015,7 +1025,7 @@ const useSessionStoreBase = defineStore('session', {
       // 期间是**账套的属性**：请求在路上时用户可能又切了账套。
       // 旧账套的那份这时候回来，直接盖上去就是「拿着 A 的期间查 B」。
       // 所以只在账套还是那个账套时才落。
-      if (this.bookId !== bookId) return
+      if (this.bookId !== bookId || periodLoadSeq.get(this) !== seq) return
       this.periods = periods
       this.periodsBookId = bookId
       if (!this.periods.find((p) => p.id === this.periodId)) {

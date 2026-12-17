@@ -5,7 +5,7 @@
         <h2 class="page-title">批量打印</h2>
         <span class="muted">勾几个月的会计期间，一次印完这些期间的记账凭证。</span>
       </div>
-      <el-button type="primary" :disabled="!selected.length" @click="openPrint">
+      <el-button type="primary" :loading="opening" :disabled="!selected.length || opening" @click="openPrint">
         打印所选凭证（{{ selected.length }} 个月）
       </el-button>
     </div>
@@ -142,6 +142,7 @@ function selectYearPeriods() {
 }
 
 const printVisible = ref(false)
+const opening = ref(false)
 const printPath = computed(() => `/books/${store.bookId}/print/vouchers.html`)
 /**
  * 打印范围在**点按钮的那一刻**定格（`printScope`），而不是一直跟着 `selected` 走：
@@ -154,11 +155,22 @@ const printInvoicePages = ref(0)
 const printParams = computed(() => ({ period_ids: printScope.value.join(',') }))
 
 async function openPrint() {
-  // 先拉一次最新期间：发票数与凭证数都从这里来，拿旧的数拦人或放行都不对。
-  await refreshPeriods()
-  printScope.value = [...selected.value]
-  printInvoicePages.value = invoiceTotal(store.periods, printScope.value)
-  printVisible.value = true
+  if (opening.value || !selected.value.length) return false
+  const bookId = store.bookId
+  const scope = [...selected.value]
+  if (!bookId || !scope.length) return false
+  opening.value = true
+  try {
+    // 先拉一次最新期间：发票数与凭证数都从这里来，拿旧的数拦人或放行都不对。
+    await refreshPeriods()
+    if (store.bookId !== bookId) return false
+    printScope.value = scope
+    printInvoicePages.value = invoiceTotal(store.periods, scope)
+    printVisible.value = true
+    return true
+  } finally {
+    opening.value = false
+  }
 }
 </script>
 
