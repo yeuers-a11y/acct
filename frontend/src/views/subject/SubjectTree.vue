@@ -81,7 +81,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowRight, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/subject'
@@ -111,7 +111,13 @@ const appliedKeyword = ref('')
  * 同时在途。慢的那一趟晚到，就把**已经被删掉的科目**又画回树上，
  * 用户看着像「删不掉」。口径与账簿三视图一致（composables/useLatestLoad.js）。
  */
-const { loading, error: loadError, run, isStale } = useLatestLoad('subject/tree')
+const { loading, error: loadError, run, isStale, invalidate } = useLatestLoad('subject/tree')
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+  invalidate()
+})
 
 /**
  * 这一页的**写动作**在途守卫（审计 §7 路线图 44 / §3.29 同款修法）。
@@ -365,6 +371,7 @@ const hitCount = computed(() => {
 })
 
 async function load() {
+  if (!alive) return
   const bookId = store.bookId
   const targetYear = year.value
   if (!bookId || !targetYear) {
@@ -385,7 +392,7 @@ async function load() {
     return
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「树上还是旧账套的科目」。
-  if (isStale(d) || store.bookId !== bookId || year.value !== targetYear) return
+  if (!alive || isStale(d) || store.bookId !== bookId || year.value !== targetYear) return
   tree.value = d
   loadedContext = { bookId, year: targetYear }
 }
@@ -406,7 +413,7 @@ async function load() {
 async function onSubjectsChanged(bookId = store.bookId, targetYear = year.value) {
   ledgerCache.invalidateBook(bookId)
   notifyBookChanged(bookId, 'subject-changed')
-  if (store.bookId !== bookId || year.value !== targetYear) return
+  if (!alive || store.bookId !== bookId || year.value !== targetYear) return
   await load()
 }
 
@@ -421,10 +428,12 @@ function openEdit(subject) {
 }
 
 async function onImported() {
+  if (!alive) return
   const bookId = store.bookId
   const targetYear = year.value
   await store.loadBooks()
   await onSubjectsChanged(bookId, targetYear)
+  if (!alive) return
   if (store.bookId === bookId && year.value === targetYear) ElMessage.success('科目表已覆盖导入')
   else ElMessage.success('原账套的科目表已覆盖导入')
 }
@@ -436,7 +445,7 @@ async function onImported() {
  * 以后再加一个写动作就会漏掉一处（这正是这个 bug 能长期存活的原因）。
  */
 async function withBusy(fn) {
-  if (busy.value) return
+  if (!alive || busy.value) return
   busy.value = true
   try {
     await fn()
@@ -456,6 +465,7 @@ async function remove(row) {
     } catch {
       return // 用户点了「取消」—— 不是错误
     }
+    if (!alive) return
     if (store.bookId !== bookId || year.value !== targetYear) {
       ElMessage.warning('账套或年度已切换，未删除原科目')
       return
@@ -471,6 +481,7 @@ async function remove(row) {
     }
     ledgerCache.invalidateBook(bookId)
     notifyBookChanged(bookId, 'subject-changed')
+    if (!alive) return
     if (store.bookId !== bookId || year.value !== targetYear) {
       ElMessage.success('已删除原账套的科目')
       return

@@ -218,13 +218,18 @@ function makeImportHarness() {
 function makeTreeHarness() {
   const deleteGate = deferred()
   const confirmGate = deferred()
+  const bookLoadGate = deferred()
   const loadGates = [deferred(), deferred()]
   const calls = {
     deletes: [], loads: 0, invalidated: [], notified: [],
     successes: [], warnings: [], confirms: 0,
   }
   const state = {
-    store: { bookId: 7, canWrite: true },
+    store: {
+      bookId: 7,
+      canWrite: true,
+      loadBooks: () => bookLoadGate.promise,
+    },
     year: { value: 2026 },
     tree: { value: [{ id: 99 }] },
     busy: { value: false },
@@ -237,13 +242,17 @@ function makeTreeHarness() {
   let seq = 0
   const STALE = Symbol('stale')
   const functions = new Function('deps', `
+    let alive = true
     let loadedContext = null
     const {
       store, year, tree, busy, removingId, ElMessage, ElMessageBox,
       api, run, isStale, ledgerCache, notifyBookChanged,
     } = deps
-    ${['load', 'onSubjectsChanged', 'withBusy', 'remove'].map((name) => grabFn(name, TREE)).join('\n')}
-    return { load, onSubjectsChanged, withBusy, remove }
+    ${['load', 'onSubjectsChanged', 'withBusy', 'remove', 'onImported'].map((name) => grabFn(name, TREE)).join('\n')}
+    return {
+      load, onSubjectsChanged, withBusy, remove, onImported,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     ElMessageBox: {
@@ -271,7 +280,7 @@ function makeTreeHarness() {
     notifyBookChanged(bookId) { calls.notified.push(bookId) },
   })
   return {
-    ...functions, ...state, calls, confirmGate, deleteGate, loadGates,
+    ...functions, ...state, calls, confirmGate, deleteGate, bookLoadGate, loadGates,
   }
 }
 
@@ -548,6 +557,73 @@ await test('删除请求在途切换账套时只完成原账套删除，不刷�
   assert.deepEqual(harness.calls.notified, [7])
   assert.equal(harness.calls.loads, 0)
   assert.match(harness.calls.successes.join('\n'), /原账套/)
+})
+
+await test('删除确认框等待期间离页，不再发出删除科目请求', async () => {
+  const harness = makeTreeHarness()
+  const running = harness.remove({ id: 51, code: '1002', name: '银行存款' })
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开删除确认框')
+  harness.unmount()
+  harness.confirmGate.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  harness.deleteGate.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.loads > 0) harness.loadGates[0].resolve([])
+  await running
+
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.busy.value, false)
+})
+
+await test('删除请求在途离页后仍作废缓存与通知，但不再刷新旧页面或弹完成提示', async () => {
+  const harness = makeTreeHarness()
+  const running = harness.remove({ id: 51, code: '1002', name: '银行存款' })
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开删除确认框')
+  harness.confirmGate.resolve()
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有发出删除请求')
+  harness.unmount()
+  harness.deleteGate.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.loads > 0) harness.loadGates[0].resolve([])
+  await running
+
+  assert.deepEqual(harness.calls.invalidated, [7])
+  assert.deepEqual(harness.calls.notified, [7])
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.busy.value, false)
+})
+
+await test('科目变更通知在离页后仍作废缓存，但不再向旧页面发树请求', async () => {
+  const harness = makeTreeHarness()
+  harness.unmount()
+  const running = harness.onSubjectsChanged(7, 2026)
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.loads > 0) harness.loadGates[0].resolve([])
+  await running
+
+  assert.deepEqual(harness.calls.invalidated, [7])
+  assert.deepEqual(harness.calls.notified, [7])
+  assert.equal(harness.calls.loads, 0)
+})
+
+await test('科目导入完成回调离页后仍同步缓存，但不再刷新或弹旧提示', async () => {
+  const harness = makeTreeHarness()
+  const running = harness.onImported()
+  harness.unmount()
+  harness.bookLoadGate.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.loads > 0) harness.loadGates[0].resolve([])
+  await running
+
+  assert.deepEqual(harness.calls.invalidated, [7])
+  assert.deepEqual(harness.calls.notified, [7])
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+})
+
+await test('科目树页面卸载钩子会作废在途加载并停止后续副作用', () => {
+  assert.match(TREE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*invalidate\(\)\s*\}\)/)
 })
 
 await test('覆盖导入确认期间，关闭、取消与返回改文件入口均被禁用', () => {

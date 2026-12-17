@@ -153,6 +153,7 @@ function makeEnv() {
   }
   const src = `${grabFn('withBusy')}\n${grabFn('remove')}`
   const factory = new Function('deps', `
+    let alive = true
     const busy = deps.busy
     const removingId = deps.removingId
     const api = deps.api
@@ -240,6 +241,7 @@ t('**行为**：过期的那一趟不写进树上', async () => {
   const tree = { value: [{ id: 1, code: '1001' }] }
   const seen = []
   const factory = new Function('deps', `
+    let alive = true
     let loadedContext = deps.loadedContext || null
     const store = deps.store
     const year = deps.year
@@ -274,6 +276,7 @@ t('**行为**：过期的那一趟不写进树上', async () => {
 
 t('没有账套或年度时不发请求', async () => {
   const factory = new Function('deps', `
+    let alive = true
     let loadedContext = null
     const store = deps.store
     const year = deps.year

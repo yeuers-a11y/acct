@@ -55,6 +55,7 @@ function makeHarness(handler) {
     },
   }
   const load = new Function('deps', `
+    let alive = true
     let loadedContext = null
     const { store, year, tree, api, run, isStale } = deps
     ${grabFn('load')}
