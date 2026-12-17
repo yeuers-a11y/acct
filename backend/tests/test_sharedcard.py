@@ -5198,3 +5198,51 @@ def test_共享卡确认与合并请求体分录编号越界时返回422(
         "merge_group_ids": [gap["id"]], "bank": [], "entries": [HUGE],
     })
     assert response.status_code == 422, response.text[:300]
+
+
+def test_共享卡建立关联拒绝非字符串银行编号(shared, client, auth, loaded):
+    """MCP 关联在查询银行交易映射前，不能拿对象/数组当字典键。"""
+    url = shared + f"/cards/{loaded['card_id']}/voucher-links"
+    for bank in ([{}], [["nested"]], [{"id": "tx"}]):
+        response = client.post(
+            url, headers=auth, json={"bank": bank, "entries": []})
+        assert response.status_code == 422, (
+            bank, response.status_code, response.text[:300])
+
+
+def test_共享卡补流水拒绝非法列表元素(continuous_case, client, auth):
+    """补流水不能拿对象元素构造集合，也不能把对象分录当合法编号。"""
+    path, _workspace, tx, entry, _payload = continuous_case
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date',
+                  'period', 'subject_code', 'amount_cents', 'direction',
+                  'summary', 'voucher_status')
+    gap = _json(client.post(path + "/reconciliations", headers=auth, json={
+        "bank": [],
+        "entries": [entry["id"]],
+        "bank_snapshot": [],
+        "entry_snapshot": [{k: entry.get(k) for k in entry_keys}],
+        "note": "暂缺银行流水",
+    }))["group"]
+    for bank, entries in (([{}], []), ([tx["id"]], [{}])):
+        response = client.post(path + "/reconciliations", headers=auth, json={
+            "group_id": gap["id"], "bank": bank, "entries": entries,
+        })
+        assert response.status_code == 422, (
+            bank, entries, response.status_code, response.text[:300])
+
+
+def test_共享卡工作台导出拒绝非法行编号(shared, client, auth, loaded):
+    """导出清单按类型校验：银行侧是字符串，账面侧是数据库整数主键。"""
+    url = shared + f"/cards/{loaded['card_id']}/export-view"
+    cases = (
+        ("bank", [{}]),
+        ("bank", [["nested"]]),
+        ("entry", [{}]),
+        ("entry", ["123"]),
+        ("entry", [HUGE]),
+    )
+    for kind, ids in cases:
+        response = client.post(
+            url, headers=auth, json={"kind": kind, "ids": ids})
+        assert response.status_code == 422, (
+            kind, ids, response.status_code, response.text[:300])

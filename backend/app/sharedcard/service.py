@@ -206,6 +206,14 @@ def _db_ids(value, label: str = "编号") -> list[int]:
     return value
 
 
+def _str_ids(value, label: str = "编号") -> list[str]:
+    """校验请求体里的字符串标识列表，避免非法元素在集合/映射处抛异常。"""
+    if not isinstance(value, list) or any(
+            not isinstance(item, str) for item in value):
+        _fail("%s不合法。" % label)
+    return value
+
+
 def _lock_card(ctx: Ctx, card_id: int) -> None:
     """把同一张共享卡上的状态变更排成先后顺序。
 
@@ -5769,10 +5777,15 @@ def link(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
-    tx_ids = payload.get("bank") or []
-    entry_ids = payload.get("entries") or []
+    tx_ids = payload.get("bank")
+    entry_ids = payload.get("entries")
+    if tx_ids is None:
+        tx_ids = []
+    if entry_ids is None:
+        entry_ids = []
     if not isinstance(tx_ids, list) or not isinstance(entry_ids, list):
         _fail("bank 与 entries 都要是列表。")
+    tx_ids = _str_ids(tx_ids, "银行交易编号")
     entry_ids = _db_ids(entry_ids, "账面分录编号")
     is_plain_link = payload.get("group_id") is None and payload.get("merge_group_ids") is None
     if is_plain_link and not entry_ids:
@@ -5831,12 +5844,16 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
     if group.get("direction") not in ("IN", "OUT", "MIXED") or not group.get("entry_snapshot"):
         _fail("只有含账面分录的容缺组可以补流水。")
     entry_ids = payload.get("entries")
-    if isinstance(entry_ids, list) and entry_ids \
-            and not set(entry_ids) <= set(group.get("entries") or []):
-        _fail("所选分录不属于这个容缺组。")
+    if entry_ids is not None:
+        entry_ids = _db_ids(entry_ids, "账面分录编号")
+        if entry_ids and not set(entry_ids) <= set(group.get("entries") or []):
+            _fail("所选分录不属于这个容缺组。")
     tx_map = {t["id"]: t for t in model.get("transactions", [])}
     tx_ids = payload.get("bank")
-    if not isinstance(tx_ids, list) or not tx_ids or len(set(tx_ids)) != len(tx_ids):
+    if not isinstance(tx_ids, list) or not tx_ids:
+        _fail("请选择要补进这个核对组的银行交易。")
+    tx_ids = _str_ids(tx_ids, "银行交易编号")
+    if len(set(tx_ids)) != len(tx_ids):
         _fail("请选择要补进这个核对组的银行交易。")
     bank = [tx_map.get(key) for key in tx_ids]
     if not all(bank):
@@ -6274,6 +6291,10 @@ def export_view(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("导出类型不对。")
     if not isinstance(ids, list) or not ids or len(ids) > 20000:
         _fail("请选择要导出的行。")
+    if kind == "entry":
+        ids = _db_ids(ids, "账面分录编号")
+    else:
+        ids = _str_ids(ids, "银行交易编号")
     if len(set(ids)) != len(ids):
         _fail("导出清单里有重复的行。")
     model = _live_workspace(ctx, card_id, with_ledger=(kind == "entry"), book_only=(kind == "entry"))
