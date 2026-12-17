@@ -63,6 +63,11 @@ def test_收件人按逗号拆分并去重():
     assert got == ["a@x.com", "b@x.com"], "重复的地址应当去重且保持原顺序"
 
 
+def test_通知时间戳固定使用业务时区():
+    text = notify_events._now_text()
+    assert text.endswith("UTC+08:00"), f"通知时间不是北京时间：{text}"
+
+
 def test_不合法的收件人被跳过而不是整份拒绝():
     """一个地址写错，不该让另外几个也配不上。
 

@@ -30,8 +30,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime, timezone
 
+from app.core.business_time import business_now
 from app.notify import mailer
 from app.notify.config import notify_enabled, recipients, smtp_config
 
@@ -176,10 +176,10 @@ _budget = _EventBudget()
 def _now_text() -> str:
     """给邮件正文用的时间戳。
 
-    用**本地时间**而不是 UTC：收件人是人，看到的应该是他自己时钟上的
-    时刻，便于和「当时我看到什么」对上。
+    固定用业务时区而不是进程本地时区：邮件展示的“当时”应与账套的
+    会计日期、打印时间同一口径，不能随部署机器所在时区变化。
     """
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    return business_now().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
 def _load(db=None):
