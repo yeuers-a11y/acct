@@ -59,6 +59,15 @@ def _render_value(resp):
                        for c in row["cells"] if c["col_no"] == 3)["value"]
 
 
+def test_单元格坐标越界返回422(client, auth, book, tpl):
+    r = client.put(
+        f"/api/reports/{tpl}/cells?book_id={book.id}",
+        headers=auth,
+        json=[{"row_no": 2_147_483_648, "col_no": 1, "formula": ""}],
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_报表页面默认含未记账凭证(client, auth, db, book, periods,
                               make_voucher, tpl):
     """``/api/reports/{id}/render`` 不带参数时，含未记账凭证。"""

@@ -598,6 +598,6 @@ class RetainedSubjectIn(BaseModel):
 
 # ---- 报表 ----
 class CellIn(BaseModel):
-    row_no: int
-    col_no: int
+    row_no: DbId
+    col_no: DbId
     formula: str
