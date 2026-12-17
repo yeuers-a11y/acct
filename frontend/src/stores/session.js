@@ -11,12 +11,19 @@ import { isWritableRole } from '@/utils/roles'
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
 const periodLoadSeq = new WeakMap()
+const bookGroupLoadSeq = new WeakMap()
 const initLoadSeq = new WeakMap()
 const initLoadEpoch = new WeakMap()
 
 function nextPeriodLoadSeq(store) {
   const seq = (periodLoadSeq.get(store) || 0) + 1
   periodLoadSeq.set(store, seq)
+  return seq
+}
+
+function nextBookGroupLoadSeq(store) {
+  const seq = (bookGroupLoadSeq.get(store) || 0) + 1
+  bookGroupLoadSeq.set(store, seq)
   return seq
 }
 
@@ -794,6 +801,7 @@ const useSessionStoreBase = defineStore('session', {
     applyBootstrap(data = {}) {
       ensureBookSwitchWatch(this)
       nextPeriodLoadSeq(this)
+      nextBookGroupLoadSeq(this)
       invalidateInitLoads(this)
       if (data.user) {
         this.user = data.user
@@ -900,6 +908,7 @@ const useSessionStoreBase = defineStore('session', {
       this.user = null
       this.books = []
       nextPeriodLoadSeq(this)
+      nextBookGroupLoadSeq(this)
       invalidateInitLoads(this)
       // 分组也是**这个人的账**：下一个登录的人不该接着看他的分组。
       this.bookGroups = []
@@ -1171,25 +1180,33 @@ const useSessionStoreBase = defineStore('session', {
 
     /** 拉一次分组。**拿不到不算失败** —— 分组只是界面上的一段段。 */
     async loadBookGroups() {
+      const seq = nextBookGroupLoadSeq(this)
       try {
         const groups = await bookApi.listBookGroups()
+        if (bookGroupLoadSeq.get(this) !== seq) return this.bookGroups
         this.bookGroups = Array.isArray(groups) ? groups : []
       } catch (e) {
-        console.warn('[session] 分组拉取失败，沿用上一次那份', e)
+        if (bookGroupLoadSeq.get(this) === seq) {
+          console.warn('[session] 分组拉取失败，沿用上一次那份', e)
+        }
       }
       return this.bookGroups
     },
 
     /** 新建一个分组。新组排在已有组的后面（后端定的组序）。 */
     async createBookGroup(name) {
+      nextBookGroupLoadSeq(this)
       const g = await bookApi.createBookGroup(name)
+      nextBookGroupLoadSeq(this)
       this.bookGroups = [...this.bookGroups, g]
       return g
     },
 
     /** 改组名。组里的账套与组内先后都不动。 */
     async renameBookGroup(id, name) {
+      nextBookGroupLoadSeq(this)
       const g = await bookApi.renameBookGroup(id, name)
+      nextBookGroupLoadSeq(this)
       this.bookGroups = this.bookGroups.map((x) => (x.id === g.id ? g : x))
       return g
     },
@@ -1202,7 +1219,9 @@ const useSessionStoreBase = defineStore('session', {
      * 界面上那一段会变成空的，而账套从列表里消失了。
      */
     async deleteBookGroup(id) {
+      nextBookGroupLoadSeq(this)
       await bookApi.deleteBookGroup(id)
+      nextBookGroupLoadSeq(this)
       this.bookGroups = this.bookGroups.filter((g) => g.id !== id)
       const drop = (b) => (Number(b.group_id) === Number(id) ? { ...b, group_id: null } : b)
       this.books = this.books.map(drop)
