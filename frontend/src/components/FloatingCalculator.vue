@@ -367,6 +367,7 @@ function onCalcKeydown(e) {
 /* ── 剪贴板复制反馈 ───────────────────────────────────────────────── */
 const copiedHint = ref('')
 let copyTimer = null
+let alive = true
 
 async function copyText(text, kind) {
   if (!text) return
@@ -379,6 +380,7 @@ async function copyText(text, kind) {
   } catch {
     ok = false
   }
+  if (!alive) return
   if (!ok) {
     try {
       const ta = document.createElement('textarea')
@@ -393,10 +395,13 @@ async function copyText(text, kind) {
       ok = false
     }
   }
+  if (!alive) return
   if (ok) {
     copiedHint.value = kind
     clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { copiedHint.value = '' }, 1400)
+    copyTimer = setTimeout(() => {
+      if (alive) copiedHint.value = ''
+    }, 1400)
   }
 }
 
@@ -405,11 +410,16 @@ function copyChineseAmount() {
 }
 
 onMounted(() => {
-  if (open.value) void nextTick(() => syncPositionBounds())
+  if (open.value) {
+    void nextTick(() => {
+      if (alive) syncPositionBounds()
+    })
+  }
   window.addEventListener('resize', syncPositionBounds)
 })
 
 onUnmounted(() => {
+  alive = false
   clearTimeout(copyTimer)
   window.removeEventListener('resize', syncPositionBounds)
   window.removeEventListener('pointermove', onDragMove)
