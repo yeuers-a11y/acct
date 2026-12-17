@@ -14,7 +14,7 @@
       />
 
       <div class="row mb">
-        <el-button type="primary" :disabled="!isAdmin" @click="openCreate">
+        <el-button type="primary" :disabled="!isAdmin || busy || regBusy" @click="openCreate">
           <el-icon><Plus /></el-icon>&nbsp;新建用户
         </el-button>
       </div>
@@ -25,7 +25,7 @@
            真正的闸门在 /api/auth/register，见 backend/app/api/auth.py）。 -->
       <div class="row mb reg-row">
         <span class="title">允许自助注册</span>
-        <el-switch v-model="registration" :loading="regBusy" :disabled="!isAdmin"
+        <el-switch v-model="registration" :loading="regBusy" :disabled="!isAdmin || regBusy || busy"
                    @change="toggleRegistration" />
         <span class="hint">
           {{ registration ? '任何人都能用手机号自行建号，建号后仍需管理员分配账套' : '关闭，登录页不显示注册入口' }}
@@ -88,24 +88,27 @@
         <el-table-column label="拓展功能" width="150">
           <template #default="{ row }">
             <el-checkbox :model-value="!!row.extensions?.sharedcard"
-                         :disabled="!isAdmin || extBusy.has(row.id)"
+                         :disabled="!isAdmin || extBusy.has(row.id) || busy || regBusy"
                          @change="(v) => saveExtension(row, 'sharedcard', v)">共享卡对账</el-checkbox>
             <br />
             <el-checkbox :model-value="!!row.extensions?.periodic"
-                         :disabled="!isAdmin || extBusy.has(row.id)"
+                         :disabled="!isAdmin || extBusy.has(row.id) || busy || regBusy"
                          title="取消后该用户打不开周期记账，他配的规则也不会再被每日任务自动补记"
                          @change="(v) => saveExtension(row, 'periodic', v)">周期记账</el-checkbox>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="290" align="center">
           <template #default="{ row }">
-            <el-button link type="primary" :disabled="!isAdmin" @click="openBooks(row)">授权</el-button>
-            <el-button link type="primary" :disabled="!isAdmin" @click="openReset(row)">重置密码</el-button>
+            <el-button link type="primary" :disabled="!isAdmin || busy || regBusy"
+                       @click="openBooks(row)">授权</el-button>
+            <el-button link type="primary" :disabled="!isAdmin || busy || regBusy"
+                       @click="openReset(row)">重置密码</el-button>
             <!-- 解锁只在真的锁着时才可点：按钮常驻但置灰，比「有时突然
                  多出一个按钮」好 —— 管理员一眼就知道这个位置管这件事。 -->
-            <el-button link type="warning" :disabled="!isAdmin || !row.locked"
+            <el-button link type="warning" :disabled="!isAdmin || !row.locked || busy || regBusy"
                        @click="unlock(row)">解锁</el-button>
-            <el-button link type="danger" :disabled="!isAdmin || row.username === 'admin'"
+            <el-button link type="danger"
+                       :disabled="!isAdmin || row.username === 'admin' || busy || regBusy || extBusy.has(row.id)"
                        @click="remove(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -116,14 +119,16 @@
     <el-dialog v-model="dlgUser" title="新建用户" width="520px">
       <el-form :model="userForm" label-width="86px">
         <el-form-item label="账号">
-          <el-input v-model="userForm.username" :maxlength="USERNAME_MAX" show-word-limit />
+          <el-input v-model="userForm.username" :maxlength="USERNAME_MAX" show-word-limit
+                    :disabled="busy" />
         </el-form-item>
         <el-form-item label="姓名">
-          <el-input v-model="userForm.real_name" :maxlength="REAL_NAME_MAX" show-word-limit />
+          <el-input v-model="userForm.real_name" :maxlength="REAL_NAME_MAX" show-word-limit
+                    :disabled="busy" />
         </el-form-item>
         <el-form-item label="初始密码">
           <el-input v-model="userForm.password" type="password" show-password
-                    :placeholder="`至少 ${PASSWORD_MIN} 位`" />
+                    :placeholder="`至少 ${PASSWORD_MIN} 位`" :disabled="busy" />
         </el-form-item>
       </el-form>
       <el-divider content-position="left">账套授权</el-divider>
@@ -131,20 +136,21 @@
         <el-table-column prop="label" label="账套" min-width="230" />
         <el-table-column label="角色" width="180">
           <template #default="{ row }">
-            <el-select v-model="userForm.books[row.id].role" size="small" style="width: 100%">
+            <el-select v-model="userForm.books[row.id].role" size="small" style="width: 100%"
+                       :disabled="busy">
               <el-option v-for="r in ROLES" :key="r" :label="ROLE_CN[r]" :value="r" />
             </el-select>
           </template>
         </el-table-column>
         <el-table-column label="授权" width="80" align="center">
           <template #default="{ row }">
-            <el-checkbox v-model="userForm.books[row.id].on" />
+            <el-checkbox v-model="userForm.books[row.id].on" :disabled="busy" />
           </template>
         </el-table-column>
       </el-table>
       <template #footer>
-        <el-button @click="dlgUser = false">取消</el-button>
-        <el-button type="primary" :loading="busy" @click="saveUser">创建</el-button>
+        <el-button :disabled="busy" @click="dlgUser = false">取消</el-button>
+        <el-button type="primary" :loading="busy" :disabled="busy" @click="saveUser">创建</el-button>
       </template>
     </el-dialog>
 
@@ -155,18 +161,20 @@
         <el-table-column label="角色" width="180">
           <template #default="{ row }">
             <el-select v-model="grant.books[row.id].role" size="small" style="width: 100%"
-                       :disabled="!grant.books[row.id].on">
+                       :disabled="!grant.books[row.id].on || busy">
               <el-option v-for="r in ROLES" :key="r" :label="ROLE_CN[r]" :value="r" />
             </el-select>
           </template>
         </el-table-column>
         <el-table-column label="授权" width="80" align="center">
-          <template #default="{ row }"><el-checkbox v-model="grant.books[row.id].on" /></template>
+          <template #default="{ row }">
+            <el-checkbox v-model="grant.books[row.id].on" :disabled="busy" />
+          </template>
         </el-table-column>
       </el-table>
       <template #footer>
-        <el-button @click="dlgBooks = false">取消</el-button>
-        <el-button type="primary" :loading="busy" @click="saveBooks">保存</el-button>
+        <el-button :disabled="busy" @click="dlgBooks = false">取消</el-button>
+        <el-button type="primary" :loading="busy" :disabled="busy" @click="saveBooks">保存</el-button>
       </template>
     </el-dialog>
 
@@ -178,7 +186,7 @@
         </el-form-item>
         <el-form-item label="新密码">
           <el-input v-model="newPassword" type="password" show-password
-                    :placeholder="`至少 ${PASSWORD_MIN} 位`" />
+                    :placeholder="`至少 ${PASSWORD_MIN} 位`" :disabled="busy" />
         </el-form-item>
       </el-form>
       <!-- 重置密码 = 撤销该账号的全部在用令牌（审计 P2-01）。
@@ -189,8 +197,8 @@
         :title="resetHint" class="mb"
       />
       <template #footer>
-        <el-button @click="dlgReset = false">取消</el-button>
-        <el-button type="primary" :loading="busy" @click="savePassword">重置</el-button>
+        <el-button :disabled="busy" @click="dlgReset = false">取消</el-button>
+        <el-button type="primary" :loading="busy" :disabled="busy" @click="savePassword">重置</el-button>
       </template>
     </el-dialog>
   </div>
@@ -301,26 +309,42 @@ function blankGrant() {
   return g
 }
 
+let loadSeq = 0
 async function load() {
-  users.value = await sysApi.users()
-  books.value = await sysApi.allBooks()
+  const seq = ++loadSeq
+  const nextUsers = await sysApi.users()
+  if (seq !== loadSeq) return
+  users.value = nextUsers
+  const nextBooks = await sysApi.allBooks()
+  if (seq !== loadSeq) return
+  books.value = nextBooks
   try {
     const reg = await sysApi.getRegistration()
+    if (seq !== loadSeq) return
     registration.value = !!reg?.registration_enabled
   } catch {
+    if (seq !== loadSeq) return
     // 读不到就当作关闭：这一行控制的是一个安全相关开关，
     // 显示成「开」而后端其实关着，比反过来更危险。
     registration.value = false
   }
   try {
-    protection.value = await sysApi.getLoginProtection()
+    const nextProtection = await sysApi.getLoginProtection()
+    if (seq !== loadSeq) return
+    protection.value = nextProtection
   } catch {
+    if (seq !== loadSeq) return
     // 拿不到就**什么都不显示** —— 界面不该在没确认过状态时断言任何事。
     protection.value = null
   }
 }
 
 async function toggleRegistration(value) {
+  if (regBusy.value || busy.value) {
+    registration.value = !value
+    return
+  }
+  const before = !value
   regBusy.value = true
   try {
     const reg = await sysApi.setRegistration(value)
@@ -328,7 +352,7 @@ async function toggleRegistration(value) {
     ElMessage.success(value ? '已开放自助注册' : '已关闭自助注册')
   } catch (e) {
     // 拨回去：让界面回到后端确认过的那个状态，而不是停在没保存上的假象。
-    registration.value = !value
+    registration.value = before
     ElMessage.error(errorText(e, '保存失败'))
   } finally {
     regBusy.value = false
@@ -336,6 +360,7 @@ async function toggleRegistration(value) {
 }
 
 function openCreate() {
+  if (busy.value || regBusy.value) return
   Object.assign(userForm, {
     username: '', real_name: '', password: '', books: blankGrant(),
   })
@@ -343,6 +368,7 @@ function openCreate() {
 }
 
 async function saveUser() {
+  if (busy.value) return
   // 前端先挡并说人话。后端那份是最后一道网（审计 P2-6/P2-7：
   // 超长与畸形输入在后端是 422，但把 422 原样弹给管理员并不能告诉她怎么改）。
   const nameProblem = usernameProblem(userForm.username)
@@ -361,25 +387,33 @@ async function saveUser() {
   }
   busy.value = true
   try {
-    await sysApi.createUser({
-      username: userForm.username,
-      real_name: userForm.real_name,
-      password: userForm.password,
-      books: Object.entries(userForm.books)
-        .filter(([, v]) => v.on)
-        .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role })),
-    })
+    try {
+      await sysApi.createUser({
+        username: userForm.username,
+        real_name: userForm.real_name,
+        password: userForm.password,
+        books: Object.entries(userForm.books)
+          .filter(([, v]) => v.on)
+          .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role })),
+      })
+    } catch (e) {
+      ElMessage.error(errorText(e, '创建失败'))
+      return
+    }
     ElMessage.success('已创建')
     dlgUser.value = false
-    await load()
-  } catch (e) {
-    ElMessage.error(errorText(e, '创建失败'))
+    try {
+      await load()
+    } catch {
+      ElMessage.warning('用户已创建，但列表刷新失败；请刷新后查看')
+    }
   } finally {
     busy.value = false
   }
 }
 
 function openBooks(row) {
+  if (busy.value || regBusy.value) return
   target.value = row
   grant.books = blankGrant()
   row.books.forEach((b) => { grant.books[b.book_id] = { on: true, role: b.role } })
@@ -387,13 +421,21 @@ function openBooks(row) {
 }
 
 async function saveBooks() {
+  if (busy.value) return
+  const targetId = target.value?.id
+  if (!targetId) return
+  const payload = Object.entries(grant.books)
+    .filter(([, v]) => v.on)
+    .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role }))
   busy.value = true
   try {
-    const saved = await sysApi.setUserBooks(target.value.id, Object.entries(grant.books)
-      .filter(([, v]) => v.on)
-      .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role })))
+    let saved
+    try {
+      saved = await sysApi.setUserBooks(targetId, payload)
+    } catch {
+      return
+    }
     dlgBooks.value = false
-    await load()
     // 收回某人**最后一份**授权时，后台会把那本零成员的账套连带全部凭证一并
     // 删掉（产品口径：没人有权的账谁也打不开、也删不了）。这句话必须说出来
     // —— 否则操作者以为自己只是改了个权限。
@@ -406,12 +448,18 @@ async function saveBooks() {
     } else {
       ElMessage.success('授权已保存')
     }
+    try {
+      await load()
+    } catch {
+      ElMessage.warning('授权已保存，但列表刷新失败；请刷新后查看')
+    }
   } finally {
     busy.value = false
   }
 }
 
 function openReset(row) {
+  if (busy.value || regBusy.value) return
   target.value = row
   newPassword.value = ''
   dlgReset.value = true
@@ -424,63 +472,84 @@ const resetHint = computed(() =>
 )
 
 async function savePassword() {
+  if (busy.value) return
   // **与建号同一个下限**（后端两条路径共用一套判据，审计 P2-1）。
   const pwdProblem = passwordProblem(newPassword.value)
   if (pwdProblem) {
     ElMessage.warning(pwdProblem)
     return
   }
-  const isSelf = target.value?.id === store.user?.id
+  const userId = target.value?.id
+  if (userId === undefined || userId === null) return
+  const isSelf = userId === store.user?.id
+  const password = newPassword.value
+  busy.value = true
   try {
-    await sysApi.updateUser(target.value.id, { password: newPassword.value })
-  } catch (e) {
-    ElMessage.error(errorText(e, '重置失败'))
-    return
-  }
-  ElMessage.success(
-    isSelf
-      ? '密码已重置。你的登录状态已失效，正在跳转到登录页…'
-      : '密码已重置，该账号已登录的会话已全部失效'
-  )
-  dlgReset.value = false
-  if (isSelf) {
-    // 自己重置自己的密码 = 自己的令牌也被撤销了。与其等下一次请求撞 401
-    // 再被全局拦截器踢出去，不如当场说清楚。
-    store.logout()
-    router.push({ name: 'login' })
+    try {
+      await sysApi.updateUser(userId, { password })
+    } catch (e) {
+      ElMessage.error(errorText(e, '重置失败'))
+      return
+    }
+    ElMessage.success(
+      isSelf
+        ? '密码已重置。你的登录状态已失效，正在跳转到登录页…'
+        : '密码已重置，该账号已登录的会话已全部失效'
+    )
+    dlgReset.value = false
+    if (isSelf) {
+      // 自己重置自己的密码 = 自己的令牌也被撤销了。与其等下一次请求撞 401
+      // 再被全局拦截器踢出去，不如当场说清楚。
+      store.logout()
+      router.push({ name: 'login' })
+    }
+  } finally {
+    busy.value = false
   }
 }
 
 async function remove(row) {
+  if (busy.value || extBusy.has(row.id)) return
+  const userId = row.id
+  const username = row.username
+  busy.value = true
   try {
-    await ElMessageBox.confirm(
-      `确定删除用户「${row.username}」吗？其授权会一并删除。` +
-      '其中只有他一人有权限的账套会连同全部凭证与科目一起永久删除，没有回收站。',
-      '删除用户', { type: 'warning' })
-  } catch {
-    return
+    try {
+      await ElMessageBox.confirm(
+        `确定删除用户「${username}」吗？其授权会一并删除。` +
+        '其中只有他一人有权限的账套会连同全部凭证与科目一起永久删除，没有回收站。',
+        '删除用户', { type: 'warning' })
+    } catch {
+      return
+    }
+    let result
+    try {
+      result = await sysApi.deleteUser(userId)
+    } catch (e) {
+      // **把后端的话原样透出来**：删不掉时最常见的原因是「这是最后一个系统
+      // 管理员」—— 那句话自带处置动作（先建一个管理员），比一句「删除失败」
+      // 有用得多。
+      ElMessage.error(errorText(e, '删除失败'))
+      return
+    }
+    // 同上：顺带被删掉的账套要显式说出来。
+    const gone = result?.deleted_books || []
+    if (gone.length) {
+      ElMessage.warning({
+        message: `已删除该账号；${gone.map((b) => `「${b.name}」(${b.vouchers} 张凭证)`).join('、')} 随之失去最后一个授权人，已一并删除。`,
+        duration: 8000,
+      })
+    } else {
+      ElMessage.success('已删除')
+    }
+    try {
+      await load()
+    } catch {
+      ElMessage.warning('用户已删除，但列表刷新失败；请刷新后查看')
+    }
+  } finally {
+    busy.value = false
   }
-  let result
-  try {
-    result = await sysApi.deleteUser(row.id)
-  } catch (e) {
-    // **把后端的话原样透出来**：删不掉时最常见的原因是「这是最后一个系统
-    // 管理员」—— 那句话自带处置动作（先建一个管理员），比一句「删除失败」
-    // 有用得多。
-    ElMessage.error(errorText(e, '删除失败'))
-    return
-  }
-  // 同上：顺带被删掉的账套要显式说出来。
-  const gone = result?.deleted_books || []
-  if (gone.length) {
-    ElMessage.warning({
-      message: `已删除该账号；${gone.map((b) => `「${b.name}」(${b.vouchers} 张凭证)`).join('、')} 随之失去最后一个授权人，已一并删除。`,
-      duration: 8000,
-    })
-  } else {
-    ElMessage.success('已删除')
-  }
-  await load()
 }
 
 // 锁定剩余时间的显示。
@@ -501,9 +570,25 @@ function leftText(row) {
 }
 
 async function unlock(row) {
-  await sysApi.unlockUser(row.id)
-  ElMessage.success(`已解除「${row.username}」的锁定`)
-  await load()
+  if (busy.value) return
+  const userId = row.id
+  const username = row.username
+  busy.value = true
+  try {
+    try {
+      await sysApi.unlockUser(userId)
+    } catch {
+      return
+    }
+    ElMessage.success(`已解除「${username}」的锁定`)
+    try {
+      await load()
+    } catch {
+      ElMessage.warning('锁定已解除，但列表刷新失败；请刷新后查看')
+    }
+  } finally {
+    busy.value = false
+  }
 }
 
 /** 改一项拓展功能的可见性。
@@ -512,18 +597,22 @@ async function unlock(row) {
  *  换成后端返回的那两个布尔值 —— 界面显示的永远是库里那一份。
  */
 async function saveExtension(row, key, value) {
-  if (extBusy.has(row.id)) return
-  extBusy.add(row.id)
+  if (busy.value || regBusy.value || extBusy.has(row.id)) return
+  const userId = row.id
+  extBusy.add(userId)
   try {
-    row.extensions = await sysApi.setUserExtensions(row.id, { ...row.extensions, [key]: !!value })
+    const saved = await sysApi.setUserExtensions(userId, { ...row.extensions, [key]: !!value })
+    const current = users.value.find((user) => String(user.id) === String(userId))
+    if (current) current.extensions = saved
+    else row.extensions = saved
     // 改的是自己：侧栏得立刻跟上（否则看起来像没保存）。
-    if (String(row.id) === String(store.user?.id)) notifyGrantsChanged()
+    if (String(userId) === String(store.user?.id)) notifyGrantsChanged()
   } catch (e) {
     // 失败时勾选框仍停在原来的位置（model-value 没有本地翻转），
     // 只把后端那句话（可能是「需要近期二次验证」）原样说出来。
     ElMessage.error(errorText(e, '拓展功能授权没有保存'))
   } finally {
-    extBusy.delete(row.id)
+    extBusy.delete(userId)
   }
 }
 
