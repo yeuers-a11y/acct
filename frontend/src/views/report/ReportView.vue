@@ -958,6 +958,34 @@ function sameReportCopyContext(context) {
   return sameReportSelection(context)
 }
 
+const savedLabelValues = new WeakMap()
+const labelWriteChains = new Map()
+const labelWriteSequence = new Map()
+
+function rememberSavedLabels(reportData) {
+  for (const col of reportData.cols || []) {
+    savedLabelValues.set(col, { ...savedLabelValues.get(col), label: col.label })
+  }
+  for (const row of reportData.rows || []) {
+    savedLabelValues.set(row, {
+      ...savedLabelValues.get(row),
+      label: row.label,
+      rightLabel: row.style?.label_right ?? '',
+    })
+  }
+}
+
+function enqueueLabelWrite(key, task) {
+  const seq = (labelWriteSequence.get(key) || 0) + 1
+  labelWriteSequence.set(key, seq)
+  const previous = labelWriteChains.get(key) || Promise.resolve()
+  const current = previous.catch(() => {}).then(() => task(seq))
+  labelWriteChains.set(key, current)
+  return current.finally(() => {
+    if (labelWriteChains.get(key) === current) labelWriteChains.delete(key)
+  })
+}
+
 async function saveAll() {
   if (reportWriteBusy.value) return
   const context = currentReportSelection()
@@ -1095,8 +1123,30 @@ function draftSideLabel(row, side, value) {
 /** 失焦：落库。右栏整份 style 一起提交（draftSideLabel 已经在它上面改好了
  *  label_right），行次、缩进、加粗这些同行样式原样带回，不会被抹掉。 */
 async function saveSideLabel(row, side, label) {
-  if (side === 0) await api.updateRow(templateId.value, row.row_no, { label }, store.bookId)
-  else await api.updateRow(templateId.value, row.row_no, { style: row.style }, store.bookId)
+  const context = currentReportSelection()
+  const rowNo = row.row_no
+  const key = `row:${context.templateId}:${context.bookId}:${rowNo}:${side}`
+  const style = side ? { ...(row.style || {}), label_right: label } : null
+  await enqueueLabelWrite(key, async (seq) => {
+    try {
+      if (side === 0) {
+        await api.updateRow(context.templateId, rowNo, { label }, context.bookId)
+      } else {
+        await api.updateRow(context.templateId, rowNo, { style }, context.bookId)
+      }
+      const saved = savedLabelValues.get(row) || {}
+      savedLabelValues.set(row, side === 0
+        ? { ...saved, label }
+        : { ...saved, rightLabel: label })
+    } catch {
+      if (!sameReportSelection(context)
+          || !(data.value.rows || []).includes(row)
+          || seq !== labelWriteSequence.get(key)) return
+      const saved = savedLabelValues.get(row) || {}
+      if (side === 0) row.label = saved.label ?? ''
+      else row.style = { ...(row.style || {}), label_right: saved.rightLabel ?? '' }
+    }
+  })
 }
 
 async function toggleRow(row, field, delta = null) {
@@ -1150,7 +1200,22 @@ async function removeCol(col) {
 // 相等就永远成立，所以直接存。列名是 STATIC 列唯一可改的东西，这一路堵住
 // 的话，用户在表头输入框里怎么打都存不下来。
 async function renameCol(col, label) {
-  await api.updateCol(templateId.value, col.col_no, { label }, store.bookId)
+  const context = currentReportSelection()
+  const colNo = col.col_no
+  const key = `col:${context.templateId}:${context.bookId}:${colNo}`
+  await enqueueLabelWrite(key, async (seq) => {
+    try {
+      await api.updateCol(context.templateId, colNo, { label }, context.bookId)
+      const saved = savedLabelValues.get(col) || {}
+      savedLabelValues.set(col, { ...saved, label })
+    } catch {
+      if (!sameReportSelection(context)
+          || !(data.value.cols || []).includes(col)
+          || seq !== labelWriteSequence.get(key)) return
+      const saved = savedLabelValues.get(col) || {}
+      col.label = saved.label ?? ''
+    }
+  })
 }
 
 async function changeColKind(col, kind) {
@@ -1309,6 +1374,7 @@ async function load(keepDirty = false) {
   // 列字母挂在列上，行编辑按钮要用
   res.cols = res.cols.map((c) => ({ ...c, letter: letterOf(c.col_no) }))
   data.value = res
+  rememberSavedLabels(res)
   if (designMode.value && keepDirty) {
     for (const row of res.rows) {
       // 键必须用 cell.col_no（1 基），跟 onCellClick 存进去的一致。

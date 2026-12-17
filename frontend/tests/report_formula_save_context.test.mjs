@@ -124,7 +124,7 @@ function buildLoad(deps) {
   return new Function('deps', `
     const {
       templateId, store, allTemplates, template, run, api,
-      isStale, letterOf, data, designMode, dirty,
+      isStale, letterOf, data, designMode, dirty, rememberSavedLabels,
     } = deps
     ${LOAD_SRC}
     return load
@@ -157,6 +157,7 @@ function makeLoadHarness() {
     data,
     designMode: { value: true },
     dirty: {},
+    rememberSavedLabels() {},
   })
   return {
     calls, templateId, store, template, data, load,

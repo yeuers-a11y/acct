@@ -114,8 +114,10 @@ await t('表体行名左右栏写回各自的存储位置，且分「写本地 /
   assert.ok(/@change="saveSideLabel\(row, it\.side, \$event\)"/.test(SRC), '行名输入框失焦时没有落库')
   assert.ok(/function draftSideLabel\(row, side, value\)[\s\S]{0,240}label_right: value/.test(SRC),
     '右栏没有写进 row.style.label_right')
-  assert.ok(/async function saveSideLabel\(row, side, label\)[\s\S]{0,200}\{ style: row\.style \}/.test(SRC),
-    '右栏落库没有整份提交 style —— 行次/缩进/加粗会被抹掉')
+  assert.ok(/const style = side \? \{ \.\.\.\(row\.style \|\| \{\}\), label_right: label \} : null/.test(SRC),
+    '右栏落库没有先固定整份 style 快照 —— 行次/缩进/加粗会被抹掉')
+  assert.ok(/api\.updateRow\(context\.templateId, rowNo, \{ style \}, context\.bookId\)/.test(SRC),
+    '右栏落库没有提交整份 style')
 })
 
 await t('项目名列的口径下拉要说清「改不了的是口径，不是列名」', () => {
