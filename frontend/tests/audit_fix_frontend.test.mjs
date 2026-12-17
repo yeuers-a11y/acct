@@ -313,7 +313,7 @@ t('复制前先验「行还挂在文档上」', () => {
 t('切路由 / 拆装时把选区清掉', () => {
   assert.match(SEL, /window\.addEventListener\('hashchange', onRouteChange\)/)
   assert.match(SEL, /const onRouteChange = \(\) => clear\(\)/)
-  assert.match(SEL, /return \(\) => \{\s*clear\(\)/)
+  assert.match(SEL, /const cleanup = \(\) => \{\s*if \(activeCleanup !== cleanup\) return[\s\S]*?clear\(\)/)
 })
 
 // 装一遍真模块，用假 DOM 驱动它。

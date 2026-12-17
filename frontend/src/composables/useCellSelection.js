@@ -26,6 +26,7 @@ let current = null
 /** 按下的那一格 { r, c, table, rows }，同时兼任「正在拖」的标记。 */
 let anchor = null
 let frame = 0
+let activeCleanup = null
 
 /** el-table 的表体是 table 本身，裸 table 落在 tbody 上；两者都能取到行。 */
 const rowsOf = table => Array.from(table.tBodies[0]?.rows || [])
@@ -200,7 +201,10 @@ function onKeyDown(event) {
  *  否则一次拖动会被处理两遍（画两遍、弹两次提示）。
  */
 export function installCellSelection() {
+  activeCleanup?.()
   document.removeEventListener('mousedown', onMouseDown, true)
+  document.removeEventListener('mouseup', onMouseUp, true)
+  document.removeEventListener('mousemove', onMouseMove, true)
   document.removeEventListener('copy', onCopy)
   document.removeEventListener('keydown', onKeyDown)
   document.addEventListener('mousedown', onMouseDown, true)
@@ -213,10 +217,10 @@ export function installCellSelection() {
   // 监听挂在 window 上（hashchange 是 window 的事件，不经过 document）。
   const onRouteChange = () => clear()
   if (typeof window !== 'undefined') {
-    window.removeEventListener('hashchange', onRouteChange)
     window.addEventListener('hashchange', onRouteChange)
   }
-  return () => {
+  const cleanup = () => {
+    if (activeCleanup !== cleanup) return
     clear()
     document.removeEventListener('mousedown', onMouseDown, true)
     document.removeEventListener('mouseup', onMouseUp, true)
@@ -224,5 +228,8 @@ export function installCellSelection() {
     document.removeEventListener('copy', onCopy)
     document.removeEventListener('keydown', onKeyDown)
     if (typeof window !== 'undefined') window.removeEventListener('hashchange', onRouteChange)
+    activeCleanup = null
   }
+  activeCleanup = cleanup
+  return cleanup
 }
