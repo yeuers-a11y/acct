@@ -11,6 +11,7 @@ import { isWritableRole } from '@/utils/roles'
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
 const periodLoadSeq = new WeakMap()
+const booksLoadSeq = new WeakMap()
 const bookGroupLoadSeq = new WeakMap()
 const initLoadSeq = new WeakMap()
 const initLoadEpoch = new WeakMap()
@@ -18,6 +19,12 @@ const initLoadEpoch = new WeakMap()
 function nextPeriodLoadSeq(store) {
   const seq = (periodLoadSeq.get(store) || 0) + 1
   periodLoadSeq.set(store, seq)
+  return seq
+}
+
+function nextBooksLoadSeq(store) {
+  const seq = (booksLoadSeq.get(store) || 0) + 1
+  booksLoadSeq.set(store, seq)
   return seq
 }
 
@@ -801,6 +808,7 @@ const useSessionStoreBase = defineStore('session', {
     applyBootstrap(data = {}) {
       ensureBookSwitchWatch(this)
       nextPeriodLoadSeq(this)
+      nextBooksLoadSeq(this)
       nextBookGroupLoadSeq(this)
       invalidateInitLoads(this)
       if (data.user) {
@@ -908,6 +916,7 @@ const useSessionStoreBase = defineStore('session', {
       this.user = null
       this.books = []
       nextPeriodLoadSeq(this)
+      nextBooksLoadSeq(this)
       nextBookGroupLoadSeq(this)
       invalidateInitLoads(this)
       // 分组也是**这个人的账**：下一个登录的人不该接着看他的分组。
@@ -963,7 +972,10 @@ const useSessionStoreBase = defineStore('session', {
       // 守卫装上：顶栏的账套下拉里的选项就是这一份列表装的，
       // 所以「用户第一次能切账套」一定晚于这一刻（见 ensureBookSwitchWatch）。
       ensureBookSwitchWatch(this)
-      this.books = await bookApi.listBooks({ cache: false })
+      const seq = nextBooksLoadSeq(this)
+      const books = await bookApi.listBooks({ cache: false })
+      if (booksLoadSeq.get(this) !== seq) return
+      this.books = books
       // 问过了 —— 这一句必须紧跟在列表接口后面，不能挪到 loadPeriods 之后：
       // 期间接口失败不该把「账套列表问过了」这个事实也一起抹掉。
       this.booksLoaded = true
@@ -1008,6 +1020,7 @@ const useSessionStoreBase = defineStore('session', {
       if (!this.bookId) this.bookId = this.books[0]?.id || 0
       if (this.bookId) localStorage.setItem('cwq_book', String(this.bookId))
       await this.loadPeriods()
+      if (booksLoadSeq.get(this) !== seq) return
       writeContextSnapshot(this)
     },
 
@@ -1219,8 +1232,10 @@ const useSessionStoreBase = defineStore('session', {
      * 界面上那一段会变成空的，而账套从列表里消失了。
      */
     async deleteBookGroup(id) {
+      nextBooksLoadSeq(this)
       nextBookGroupLoadSeq(this)
       await bookApi.deleteBookGroup(id)
+      nextBooksLoadSeq(this)
       nextBookGroupLoadSeq(this)
       this.bookGroups = this.bookGroups.filter((g) => g.id !== id)
       const drop = (b) => (Number(b.group_id) === Number(id) ? { ...b, group_id: null } : b)
@@ -1229,7 +1244,9 @@ const useSessionStoreBase = defineStore('session', {
 
     /** 把一本账放进某个组（或放回「未分组」）。 */
     async setBookGroup(bookId, groupId) {
+      nextBooksLoadSeq(this)
       const res = await bookApi.setBookGroup(bookId, groupId ?? null)
+      nextBooksLoadSeq(this)
       const gid = res?.group_id ?? null
       const apply = (b) => (b.id === bookId ? { ...b, group_id: gid } : b)
       this.books = this.books.map(apply)
@@ -1244,8 +1261,10 @@ const useSessionStoreBase = defineStore('session', {
      * 不必整份列表重拉。
      */
     async setInternalGroup(bookId, member) {
+      nextBooksLoadSeq(this)
       if (member) await bookApi.setInternalGroup(bookId, true)
       else await bookApi.clearInternalGroup(bookId)
+      nextBooksLoadSeq(this)
       const apply = (b) => (b.id === bookId ? { ...b, internal_group: !!member } : b)
       this.books = this.books.map(apply)
       return !!member
