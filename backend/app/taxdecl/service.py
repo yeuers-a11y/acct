@@ -289,12 +289,10 @@ def export_xlsx(rows: list[DiffRow], book_name: str,
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
 
-    from app.core.text_clean import scrub_xml_chars
+    from app.printing.excel import _text as excel_text
 
     def text(value) -> str:
-        # 比对项里有上传来的文件名；控制字符会让 openpyxl 直接抛
-        # IllegalCharacterError，整张导出表都出不来。
-        return scrub_xml_chars("" if value is None else str(value))
+        return excel_text("" if value is None else value)
 
     wb = Workbook()
     ws = wb.active

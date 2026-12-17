@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import base64
 import io
 import re
 import zipfile
@@ -610,3 +611,21 @@ def test_合并区里的框线写进了文件(导出):
         sides = _border_sides(data, 0, coord)
         assert sides.get("bottom") == "thin", \
             f"{导出}：{coord} 缺下边（合并区底行）→ {sides}"
+
+
+def test_通用导出不把用户文本写成公式():
+    from app.accounting import capabilities
+
+    values = ["=HYPERLINK(\"https://example.invalid\")", "+1+1", "-1-1", "@SUM(A1:A2)"]
+    result = capabilities.export_xlsx(
+        "文本.csv",
+        columns=[{"key": "value", "title": "=2+2"}],
+        rows=[{"value": value} for value in values],
+    )
+    blob = base64.b64decode(result["content_base64"])
+    ws = load_workbook(io.BytesIO(blob))["Sheet1"]
+    assert ws["A1"].data_type == "s", f"表头被当成公式写入：{ws['A1'].value!r}"
+    for row, original in enumerate(values, start=2):
+        cell = ws.cell(row=row, column=1)
+        assert cell.data_type == "s", f"{original!r} 被当成公式写入：{cell.value!r}"
+        assert cell.value in (original, "'" + original), f"原文被改写：{cell.value!r}"

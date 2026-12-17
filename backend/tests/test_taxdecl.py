@@ -679,6 +679,31 @@ def test_导出的底稿写明账面口径(db, book, admin_user):
     assert any("不含结转损益凭证" in str(v) for v in tail)
 
 
+def test_导出文本不会变成公式():
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    row = DiffRow(
+        group="=1+1",
+        year=2026,
+        quarter=1,
+        item="+SUM(A1:A2)",
+        left_label="@HYPERLINK(\"https://example.invalid\")",
+        right_label="-1-1",
+        note="来自 =cmd|' /C calc'!A0",
+    )
+    data = service.export_xlsx([row], "=BOOK")
+    sheet = load_workbook(BytesIO(data)).active
+    formulas = [
+        (cell.coordinate, cell.value)
+        for line in sheet.iter_rows()
+        for cell in line
+        if cell.data_type == "f"
+    ]
+    assert not formulas, f"用户文本被写成公式：{formulas}"
+
+
 # --------------------------------------------------------------------- 接口
 
 def test_接口_列出存档与比对(client, auth, book, admin_user, db):

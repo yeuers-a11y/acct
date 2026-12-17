@@ -915,7 +915,9 @@ def export_xlsx(filename: str, columns: list[dict] | None = None,
     wb = Workbook()
     ws = wb.active
     ws.title = sheet_name if isinstance(sheet_name, str) and sheet_name.strip() else "Sheet1"
-    ws.append(titles)
+    from app.printing.excel import _text as _excel_text
+
+    ws.append([_excel_text(title) for title in titles])
     fill = PatternFill("solid", fgColor="DCE6F1")
     for cell in ws[1]:
         cell.font = Font(bold=True)
@@ -939,6 +941,8 @@ def export_xlsx(filename: str, columns: list[dict] | None = None,
                 except (_InvalidOperation, ValueError, TypeError):
                     # 格式异常的值保持原文，不能在导出阶段被猜成一个数字。
                     pass
+            if isinstance(value, str):
+                value = _excel_text(value)
             values.append(value)
         ws.append(values)
         row_index = ws.max_row
