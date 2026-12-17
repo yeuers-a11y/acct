@@ -240,6 +240,7 @@ t('**行为**：过期的那一趟不写进树上', async () => {
   const tree = { value: [{ id: 1, code: '1001' }] }
   const seen = []
   const factory = new Function('deps', `
+    let loadedContext = deps.loadedContext || null
     const store = deps.store
     const year = deps.year
     const api = deps.api
@@ -261,6 +262,7 @@ t('**行为**：过期的那一趟不写进树上', async () => {
     run: async (task) => { await task(); return deps.n++ === 0 ? STALE : [{ id: 2, code: '2001' }] },
     isStale: (v) => v === STALE,
     n: 0,
+    loadedContext: { bookId: 7, year: 2026 },
   }
   const load = factory(deps)
   await load()
@@ -272,6 +274,7 @@ t('**行为**：过期的那一趟不写进树上', async () => {
 
 t('没有账套或年度时不发请求', async () => {
   const factory = new Function('deps', `
+    let loadedContext = null
     const store = deps.store
     const year = deps.year
     const api = deps.api

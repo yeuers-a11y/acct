@@ -98,6 +98,7 @@ import { SEARCH_AUTO_DEPTH, rowOpen, searchNamed } from '@/utils/subjectSearch'
 
 const store = useSessionStore()
 const tree = ref([])
+let loadedContext = null
 const keyword = ref('')
 const appliedKeyword = ref('')
 
@@ -366,19 +367,27 @@ const hitCount = computed(() => {
 async function load() {
   const bookId = store.bookId
   const targetYear = year.value
-  if (!bookId || !targetYear) return
+  if (!bookId || !targetYear) {
+    tree.value = []
+    loadedContext = null
+    return
+  }
+  if (!loadedContext || loadedContext.bookId !== bookId || loadedContext.year !== targetYear) {
+    tree.value = []
+  }
   let d
   try {
     d = await run(() => api.subjectTree(bookId, { year: targetYear }))
   } catch (e) {
     // 加载失败**不是**「没有科目」：这两件事在页面上长得一模一样。
     // 拦截器已经弹过提示了，这里只要别让它变成一个没人接的 rejection ——
-    // 树上留着上一次的内容，顶部由 loadError 挂一条「加载失败」。
+    // 同范围刷新可留上一份；切范围时前面已经清空，不能把旧年度树留在新标题下。
     return
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「树上还是旧账套的科目」。
   if (isStale(d) || store.bookId !== bookId || year.value !== targetYear) return
   tree.value = d
+  loadedContext = { bookId, year: targetYear }
 }
 
 /**

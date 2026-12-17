@@ -220,6 +220,7 @@ function makeTreeHarness() {
   let seq = 0
   const STALE = Symbol('stale')
   const functions = new Function('deps', `
+    let loadedContext = null
     const {
       store, year, tree, busy, removingId, ElMessage, ElMessageBox,
       api, run, isStale, ledgerCache, notifyBookChanged,
@@ -378,7 +379,7 @@ await test('旧账套的科目树响应不覆盖新账套的树', async () => {
   harness.store.bookId = 8
   harness.loadGates[0].resolve([{ id: 1 }])
   await running
-  assert.equal(harness.tree.value[0].id, 99)
+  assert.deepEqual(harness.tree.value, [])
 })
 
 await test('删除确认期间切换账套时不删原科目', async () => {
