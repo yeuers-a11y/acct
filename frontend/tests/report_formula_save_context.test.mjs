@@ -38,15 +38,18 @@ const SAVE_ALL_SRC = grabFn('saveAll', SRC)
 const LOAD_SRC = grabFn('load', SRC)
 const DIRTY_RESET_SRC = grabFn('dirtyKeysReset', SRC)
 const CONTEXT_SRC = grabFn('currentReportSelection', SRC)
+const SAME_CONTEXT_SRC = grabFn('sameReportSelection', SRC)
 
 function buildSaveAll(deps) {
   return new Function('deps', `
+    let viewAlive = true
     const {
       savingCells, reportWriteBusy, store, templateId, dirty, api,
       ElMessage, ElMessageBox, load,
     } = deps
     ${DIRTY_RESET_SRC}
     ${CONTEXT_SRC}
+    ${SAME_CONTEXT_SRC}
     ${SAVE_ALL_SRC}
     return saveAll
   `)(deps)

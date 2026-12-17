@@ -41,6 +41,7 @@ const HELPERS = [
 
 function buildFunctions(names, deps) {
   return new Function('deps', `
+    let viewAlive = true
     const {
       structureBusy, savingCells, templateMetaBusy,
       reportWriteBusy, templateId, template, allTemplates, store,

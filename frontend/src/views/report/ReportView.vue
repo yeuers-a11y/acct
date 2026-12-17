@@ -932,25 +932,30 @@ function loadBuilderFromFormula(formula) {
   builderType.value = 'advanced'; builder.advancedFormula = src
 }
 
+let viewAlive = true
+
 function currentReportSelection() {
   return {
     templateId: templateId.value,
     bookId: store.bookId,
+    alive: viewAlive,
   }
 }
 
 function sameReportSelection(context) {
-  return templateId.value === context.templateId && store.bookId === context.bookId
+  return !!context
+    && context.alive
+    && viewAlive
+    && templateId.value === context.templateId
+    && store.bookId === context.bookId
 }
 
-let viewAlive = true
-
 function reportCopyContext() {
-  return { ...currentReportSelection(), alive: viewAlive }
+  return currentReportSelection()
 }
 
 function sameReportCopyContext(context) {
-  return !!context && context.alive && viewAlive && sameReportSelection(context)
+  return sameReportSelection(context)
 }
 
 async function saveAll() {
@@ -972,7 +977,7 @@ async function saveAll() {
     try {
       await api.saveCells(savedTemplateId, cells, bookId)
     } catch (e) {
-      if (store.bookId !== bookId || templateId.value !== savedTemplateId) return
+      if (!sameReportSelection(context)) return
       // **公式语法错现在后端当场 400**（以前是 200 存进去、等渲染时某一格蹦红字）。
       // 这里必须把 detail 摆到人眼前：整批被拒了，一格都没存，
       // 而「没存」只有一句话说不清 —— 到底是哪个格子、哪一处写法不对。
@@ -986,9 +991,12 @@ async function saveAll() {
       ).catch(() => {})
       return
     }
-    const samePage = store.bookId === bookId && templateId.value === savedTemplateId
-    ElMessage.success(samePage ? '公式已保存' : '已保存原报表的公式')
-    if (!samePage) return
+    const samePage = sameReportSelection(context)
+    if (!samePage) {
+      if (viewAlive) ElMessage.success('已保存原报表的公式')
+      return
+    }
+    ElMessage.success('公式已保存')
     for (const item of sent) {
       // 请求在途时同一个格子又改了，不能拿保存前的旧值覆盖新的未保存内容。
       if (dirty[item.key] === item.formula) delete dirty[item.key]
@@ -1187,6 +1195,7 @@ async function renameTemplate() {
       return
     }
     await api.updateTemplate(context.templateId, { name }, context.bookId)
+    if (!viewAlive) return
     target.name = name
     const item = allTemplates.value.find((t) => t.id === context.templateId)
     if (item) item.name = name
@@ -1216,6 +1225,7 @@ async function deleteCurrentTemplate() {
       return
     }
     await api.deleteTemplate(context.templateId, context.bookId)
+    if (!viewAlive) return
     if (store.bookId === context.bookId) {
       allTemplates.value = allTemplates.value.filter((t) => t.id !== context.templateId)
     }
@@ -1230,10 +1240,12 @@ async function deleteCurrentTemplate() {
     try {
       visible = visibleTemplates(await api.templates(context.bookId))
     } catch {
+      if (!viewAlive) return
       if (templateId.value === context.templateId) router.replace('/reports')
       ElMessage.success('报表已删除，列表刷新失败，请重新进入')
       return
     }
+    if (!viewAlive) return
     if (store.bookId !== context.bookId) {
       ElMessage.success('已删除原报表')
       return
