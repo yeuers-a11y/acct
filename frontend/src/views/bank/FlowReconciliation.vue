@@ -97,7 +97,7 @@
                 <el-form-item label="资产科目">
                   <el-select
                     v-model="uploadForm.account_subject_id"
-                    :disabled="!store.canWrite"
+                    :disabled="!store.canWrite || uploading"
                     filterable clearable :persistent="false"
                     placeholder="这份流水记到哪个账户"
                   >
@@ -116,16 +116,16 @@
                     :auto-upload="false"
                     :show-file-list="false"
                     accept=".xls,.xlsx,.csv,.html,.htm,.pdf"
-                    :disabled="!store.canWrite"
+                    :disabled="!store.canWrite || uploading"
                     :on-change="onFile"
                   >
-                    <el-button :disabled="!store.canWrite">
+                    <el-button :disabled="!store.canWrite || uploading">
                       <el-icon><Upload /></el-icon>选择文件
                     </el-button>
                   </el-upload>
                   <el-button
                     type="primary"
-                    :disabled="!store.canWrite || !canUpload"
+                    :disabled="!store.canWrite || !canUpload || uploading"
                     :loading="uploading"
                     @click="doUpload"
                   >
@@ -1297,7 +1297,11 @@ const otherPeriods = computed(() => statementsOtherPeriods(
 const suspicious = ref(null)
 
 /** 存疑凭证是懒加载的 —— 加载完之前不许说「没有存疑凭证」（那是句假话）。 */
-const loadingSuspicious = ref(false)
+const {
+  loading: loadingSuspicious,
+  run: runSuspiciousLoad,
+  isStale: isSuspiciousStale,
+} = useLatestLoad('bank/suspicious')
 
 const {
   loading,
@@ -1837,13 +1841,15 @@ const suspiciousOtherPeriods = computed(() => suspiciousOtherPeriodsOf(
 ))
 
 async function loadSuspicious() {
-  loadingSuspicious.value = true
+  const bookId = store.bookId
   try {
-    suspicious.value = await api.getSuspiciousVouchers(store.bookId)
+    const data = await runSuspiciousLoad(
+      () => api.getSuspiciousVouchers(bookId))
+    if (isSuspiciousStale(data) || store.bookId !== bookId) return
+    suspicious.value = data
   } catch (e) {
+    if (store.bookId !== bookId) return
     ElMessage.error(e?.response?.data?.detail || '加载存疑凭证失败')
-  } finally {
-    loadingSuspicious.value = false
   }
 }
 
@@ -1901,6 +1907,7 @@ function openVoucher(id) {
  */
 
 function onFile(file) {
+  if (uploading.value || !store.canWrite) return
   pickedFile.value = file.raw
 }
 
@@ -1951,14 +1958,31 @@ function jumpToPeriod(p) {
 }
 
 async function doUpload() {
-  if (!canUpload.value) return
+  if (uploading.value || !store.canWrite || !canUpload.value) return
+  const bookId = store.bookId
+  const periodId = store.periodId
+  const file = pickedFile.value
+  const accountSubjectId = uploadForm.account_subject_id
+  if (!bookId || !file || !accountSubjectId) return
   uploading.value = true
   try {
     const created = await api.uploadStatement(
-      store.bookId, pickedFile.value, uploadForm.account_subject_id)
-    pickedFile.value = null
-    uploadForm.account_subject_id = null
+      bookId, file, accountSubjectId)
+    if (store.bookId !== bookId || store.periodId !== periodId) {
+      const scope = store.bookId === bookId ? '原对账单' : '原账套的对账单'
+      if (created.duplicates_ignored) {
+        ElMessage.info(`${scope}已传过，重复流水已忽略`)
+      } else {
+        ElMessage.success(`${scope}已解析 ${created.row_count || 0} 行`)
+      }
+      return
+    }
+    if (pickedFile.value === file) pickedFile.value = null
+    if (uploadForm.account_subject_id === accountSubjectId) {
+      uploadForm.account_subject_id = null
+    }
     await loadAll()
+    if (store.bookId !== bookId || store.periodId !== periodId) return
     current.value = statements.value.find((s) => s.id === created.id) || null
     resetManualMapping()
     // **这份对账单不在顶栏选中的期间里** → 把顶栏切到它所属的期间。
@@ -1967,6 +1991,7 @@ async function doUpload() {
     // 用户会以为没上传成功 —— 东西明明在库里，却看不见。
     if (current.value && !visibleStatements.value.some((s) => s.id === current.value.id)) {
       await switchToStatementPeriod(current.value)
+      if (store.bookId !== bookId) return
     }
     // **重复上传不再报错**：同一份对账单再传一次，账上已有的行直接忽略。
     if (created.duplicates_ignored) {
@@ -1987,7 +2012,8 @@ async function doUpload() {
     }
     tab.value = 'statements'
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '上传失败')
+    const detail = e?.response?.data?.detail || '上传失败'
+    ElMessage.error(store.bookId === bookId ? detail : `原账套上传失败：${detail}`)
   } finally {
     uploading.value = false
   }
