@@ -40,13 +40,13 @@
       <aside class="template-file-sidebar" aria-label="待导入文件">
         <div class="sidebar-caption">已解析 {{ parsedFiles.length }} 个文件</div>
         <button v-for="file in parsedFiles" :key="file.uid" class="template-file-tab" :class="{ active: activeUid === file.uid }"
-                type="button" @click="activeUid = file.uid">
+                type="button" :disabled="busy" @click="activeUid = file.uid">
           <div class="file-tab-top"><el-icon><Document /></el-icon><strong>{{ file.preview.document.name }}</strong></div>
           <div class="file-tab-meta">{{ typeName(file.preview.document.type) }} · {{ file.preview.stats.rows }} 行</div>
           <div class="file-tab-bottom">
             <span v-if="file.duplicate" class="muted">重复文件，跳过</span>
             <span v-else-if="file.preview.existing" class="muted">已经导入</span>
-            <template v-else><span class="pending-count" v-if="pendingFor(file)">{{ pendingFor(file) }} 项待检查</span><span v-else class="ready-count">校验通过</span><el-checkbox v-model="file.selected" @click.stop @change="acceptedWarnings = false" aria-label="选择导入此模板" /></template>
+            <template v-else><span class="pending-count" v-if="pendingFor(file)">{{ pendingFor(file) }} 项待检查</span><span v-else class="ready-count">校验通过</span><el-checkbox v-model="file.selected" :disabled="busy" @click.stop @change="acceptedWarnings = false" aria-label="选择导入此模板" /></template>
           </div>
         </button>
         <div v-for="file in failedFiles" :key="file.uid" class="failed-file"><strong>{{ file.raw.name }}</strong><span>{{ file.error }}</span></div>
@@ -87,7 +87,7 @@
             <p class="preview-caption">预览显示模板结构与公式，悬停金额格可查看完整公式；导入后再按当前账套计算金额。</p>
           </el-tab-pane>
           <el-tab-pane :label="`科目匹配${missingFor(activeFile) ? ` (${missingFor(activeFile)})` : ''}`" name="subjects">
-            <div class="mapping-toolbar"><span>按编码匹配当前账套，可手动选择替代科目。</span><el-checkbox v-model="onlyMissing">仅看未匹配</el-checkbox></div>
+            <div class="mapping-toolbar"><span>按编码匹配当前账套，可手动选择替代科目。</span><el-checkbox v-model="onlyMissing" :disabled="busy">仅看未匹配</el-checkbox></div>
             <el-table :data="shownSubjects" max-height="360" size="small" class="mapping-table">
               <el-table-column prop="code" label="原科目编码" width="108" />
               <el-table-column label="关联项目" min-width="140"><template #default="{ row }"><span>{{ subjectLabel(row.code) }}</span></template></el-table-column>
@@ -161,6 +161,8 @@ const onlyMissing = ref(false)
 const acceptedWarnings = ref(false)
 const parseProgress = ref(0)
 const created = ref([])
+// 一趟解析/确认属于同一份导入会话：关闭、重选、切换入口或账套后旧晚回作废。
+let importSeq = 0
 /**
  * 宽度跟着步骤走：选文件 / 导入完成这两步的内容本身就被限在 770 / 690，
  * 撑到 1120 只会在两侧各空出一大片，看着不是「大气」而是不精致；预览那一步
@@ -209,6 +211,7 @@ function subjectLabel(code) {
   return cell && row ? (cell.col_no >= 5 ? row.style.label_right : row.label) : '—'
 }
 function addFile(uploadFile) {
+  if (busy.value) return
   if (files.value.some(file => file.uid === uploadFile.uid)) return
   if (!/\.(rep|rbk)$/i.test(uploadFile.raw.name)) {
     uploadRef.value?.handleRemove(uploadFile)
@@ -218,62 +221,108 @@ function addFile(uploadFile) {
     uploadRef.value?.handleRemove(uploadFile)
     return ElMessage.warning('单个模板最大 5 MB')
   }
+  ++importSeq
   files.value.push({ uid: uploadFile.uid, raw: uploadFile.raw, preview: null, error: '', selected: true, parsing: false, duplicate: '', subjectMapping: {} })
 }
 function onExceed() { ElMessage.warning('一次最多选择 10 个模板文件') }
 function removeFile(uid) {
+  if (busy.value) return
+  ++importSeq
   const uploadFile = uploadRef.value?.uploadFiles?.find(file => file.uid === uid)
   if (uploadFile) uploadRef.value.handleRemove(uploadFile)
   files.value = files.value.filter(file => file.uid !== uid)
 }
 async function parseFiles() {
-  if (busy.value || !files.value.length) return
+  if (busy.value || !files.value.length) return false
+  const seq = ++importSeq
+  const bookId = store.bookId
+  if (!bookId) return false
+  const batch = files.value.slice()
   busy.value = true
   parseProgress.value = 0
   const fingerprints = new Map()
   try {
-    for (const file of files.value) {
+    for (const file of batch) {
+      if (seq !== importSeq || store.bookId !== bookId) return false
       file.parsing = true
       file.error = ''
       file.preview = null
       file.duplicate = ''
       try {
-        file.preview = await api.previewTemplateImport(file.raw, store.bookId)
+        const preview = await api.previewTemplateImport(file.raw, bookId)
+        if (seq !== importSeq || store.bookId !== bookId) return false
+        file.preview = preview
         const fingerprint = file.preview.document.source.fingerprint
         file.duplicate = fingerprints.get(fingerprint) || ''
         if (!file.duplicate) fingerprints.set(fingerprint, file.raw.name)
         file.selected = !file.duplicate && !file.preview.existing
         file.subjectMapping = Object.fromEntries(file.preview.subjects.filter(subject => subject.matched).map(subject => [subject.code, subject.code]))
       } catch (error) {
+        if (seq !== importSeq || store.bookId !== bookId) return false
         file.error = typeof error.response?.data?.detail === 'string' ? error.response.data.detail : '解析失败，请检查文件或重试'
       } finally {
-        file.parsing = false
-        parseProgress.value++
+        if (seq === importSeq) {
+          file.parsing = false
+          parseProgress.value++
+        }
       }
     }
+    if (seq !== importSeq || store.bookId !== bookId) return false
     if (parsedFiles.value.length) {
       activeUid.value = (selectedFiles.value[0] || parsedFiles.value[0]).uid
       step.value = 1
     }
-  } finally { busy.value = false }
+    return true
+  } finally {
+    if (seq === importSeq) busy.value = false
+  }
 }
 async function commit() {
-  if (busy.value || !canImport.value) return
+  if (busy.value || !canImport.value) return false
+  const seq = ++importSeq
+  const bookId = store.bookId
+  if (!bookId) return false
+  const acceptWarnings = acceptedWarnings.value
+  // documents 在入口由当前勾选/映射/名称当场定格；返回后若账套已切换，
+  // 只汇报原账套导入结果，不把新账套的列表或页面推进到完成步。
+  const documents = selectedFiles.value.map(file => ({ ...file.preview.document, subject_mapping: Object.fromEntries(Object.entries(file.subjectMapping).filter(([code, target]) => target && code !== target)) }))
   busy.value = true
   try {
-    const documents = selectedFiles.value.map(file => ({ ...file.preview.document, subject_mapping: Object.fromEntries(Object.entries(file.subjectMapping).filter(([code, target]) => target && code !== target)) }))
-    const result = await api.importTemplates(documents, store.bookId, acceptedWarnings.value)
+    const result = await api.importTemplates(documents, bookId, acceptWarnings)
+    if (seq !== importSeq || store.bookId !== bookId) {
+      ElMessage.success(`已导入原账套的 ${result.created.length} 张报表模板`)
+      return false
+    }
     created.value = result.created
     step.value = 2
     emit('imported', result.created)
+    return true
   } catch { /* API 拦截器展示原因，保留预览和映射以便重试。 */ }
-  finally { busy.value = false }
+  finally {
+    if (seq === importSeq) busy.value = false
+  }
 }
-function backToFiles() { step.value = 0; acceptedWarnings.value = false; previewTab.value = 'structure'; uploadRef.value?.clearFiles() }
-function close() { emit('update:modelValue', false) }
-function openReport(id) { close(); router.push(`/reports/${id}`) }
+function backToFiles() {
+  if (busy.value) return false
+  ++importSeq
+  step.value = 0; acceptedWarnings.value = false; previewTab.value = 'structure'; uploadRef.value?.clearFiles()
+  return true
+}
+function close() {
+  if (busy.value) return false
+  ++importSeq
+  emit('update:modelValue', false)
+  return true
+}
+function openReport(id) {
+  if (busy.value) return false
+  if (!close()) return false
+  router.push(`/reports/${id}`)
+  return true
+}
 function reset() {
   if (busy.value) return
+  ++importSeq
   step.value = 0; files.value = []; activeUid.value = null; created.value = []
   previewTab.value = 'structure'; acceptedWarnings.value = false; onlyMissing.value = false
   uploadRef.value?.clearFiles()
