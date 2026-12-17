@@ -57,7 +57,7 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useExternalChange } from '@/composables/useExternalChange'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -69,12 +69,18 @@ import { visibleTemplates } from '@/utils/reportTemplates'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 
 const templates = ref([])
-const { loading, run, isStale } = useLatestLoad('report/list')
+const { loading, run, isStale, invalidate } = useLatestLoad('report/list')
 const showImport = ref(false)
 const renamingId = ref(null)
 const removingId = ref(null)
 const store = useSessionStore()
 const router = useRouter()
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+  invalidate()
+})
 
 const typeName = type => ({
   BALANCE_SHEET: '资产负债表',
@@ -83,12 +89,13 @@ const typeName = type => ({
 }[type] || '报表')
 
 async function load() {
+  if (!alive) return
   const bookId = store.bookId
   if (!bookId) return
   try {
     // 导入了自家的模板后，同类的内置模板不再列出来（口径以导入的为准）
     const items = await run(() => api.templates(bookId))
-    if (isStale(items) || store.bookId !== bookId) return
+    if (!alive || isStale(items) || store.bookId !== bookId) return
     templates.value = visibleTemplates(items)
   } catch {
     // 真错由请求拦截器提示；页面上保留上一份可读列表，不换成空表。
@@ -100,7 +107,7 @@ function openReport(row) {
 }
 
 async function renameTemplate(row) {
-  if (!store.canWrite || renamingId.value !== null || removingId.value !== null) return
+  if (!alive || !store.canWrite || renamingId.value !== null || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId) return
   const templateId = row.id
@@ -115,11 +122,13 @@ async function renameTemplate(row) {
     }).catch(() => null)
     const name = result?.value?.trim()
     if (!name || name === oldName) return
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，原报表未改名')
       return
     }
     await api.updateTemplate(templateId, { name }, bookId)
+    if (!alive) return
     if (store.bookId === bookId) {
       templates.value = templates.value.map((item) =>
         (item.id === templateId ? { ...item, name } : item))
@@ -133,7 +142,7 @@ async function renameTemplate(row) {
 }
 
 async function removeTemplate(row) {
-  if (!store.canWrite || row.is_builtin
+  if (!alive || !store.canWrite || row.is_builtin
     || renamingId.value !== null || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId) return
@@ -144,11 +153,13 @@ async function removeTemplate(row) {
       '删除报表', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     ).then(() => true).catch(() => false)
     if (!confirmed) return
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，原报表未删除')
       return
     }
     await api.deleteTemplate(row.id, bookId)
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已删除原账套的报表')
       return

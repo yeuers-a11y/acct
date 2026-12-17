@@ -109,8 +109,12 @@ function makeHarness() {
       store, templates, renamingId, removingId, visibleTemplates,
       api, ElMessage, ElMessageBox, run, isStale,
     } = deps
+    let alive = true
     ${['load', 'renameTemplate', 'removeTemplate'].map((name) => grabFn(name, SRC)).join('\n')}
-    return { load, renameTemplate, removeTemplate }
+    return {
+      load, renameTemplate, removeTemplate,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     run,
@@ -186,6 +190,38 @@ await test('改名请求在途切账套时仍写原账套，但不动当前列�
   assert.equal(harness.renamingId.value, null)
 })
 
+await test('改名确认等待期间离页，不再提交改名请求', async () => {
+  const harness = makeHarness()
+  const running = harness.renameTemplate({ id: 101, name: '旧名字' })
+  await waitUntil(() => harness.calls.prompts === 1, '没有打开改名框')
+  harness.unmount()
+  harness.requests.prompts[0].resolve({ value: '新名字' })
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.updates.length > 0) {
+    harness.requests.writes[harness.calls.updates.length - 1].resolve({})
+  }
+  await running
+
+  assert.equal(harness.calls.updates.length, 0)
+  assert.equal(harness.renamingId.value, null)
+})
+
+await test('改名请求离页后不再更新列表或提示', async () => {
+  const harness = makeHarness()
+  const row = { id: 101, name: '旧名字' }
+  const running = harness.renameTemplate(row)
+  await waitUntil(() => harness.calls.prompts === 1, '没有打开改名框')
+  harness.requests.prompts[0].resolve({ value: '新名字' })
+  await waitUntil(() => harness.calls.updates.length === 1, '没有发出改名请求')
+  harness.unmount()
+  harness.requests.writes[0].resolve({})
+  await running
+
+  assert.equal(harness.templates.value[0].name, '当前报表')
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.renamingId.value, null)
+})
+
 await test('改名期间列表被刷新后，成功结果仍要更新当前行', async () => {
   const harness = makeHarness()
   const row = harness.templates.value[0]
@@ -245,6 +281,45 @@ await test('删除请求在途切账套时只完成原账套删除，不刷新�
   assert.match(harness.calls.successes.join('\n'), /原账套/)
 })
 
+await test('删除确认等待期间离页，不再删除原报表', async () => {
+  const harness = makeHarness()
+  const running = harness.removeTemplate({ id: 101, name: '待删报表' })
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开删除确认框')
+  harness.unmount()
+  harness.requests.prompts[0].resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.deletes.length > 0) {
+    harness.requests.writes[harness.calls.deletes.length - 1].resolve()
+  }
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.lists.length > 0) {
+    harness.requests.lists[harness.calls.lists.length - 1].resolve([])
+  }
+  await running
+
+  assert.equal(harness.calls.deletes.length, 0)
+  assert.equal(harness.removingId.value, null)
+})
+
+await test('删除请求离页后不再刷新旧列表或提示', async () => {
+  const harness = makeHarness()
+  const running = harness.removeTemplate({ id: 101, name: '待删报表' })
+  await waitUntil(() => harness.calls.confirms === 1, '没有打开删除确认框')
+  harness.requests.prompts[0].resolve()
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有发出删除请求')
+  harness.unmount()
+  harness.requests.writes[0].resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  if (harness.calls.lists.length > 0) {
+    harness.requests.lists[harness.calls.lists.length - 1].resolve([])
+  }
+  await running
+
+  assert.equal(harness.calls.lists.length, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.removingId.value, null)
+})
+
 await test('删除确认框还在时重复点删除只开一次', async () => {
   const harness = makeHarness()
   const row = { id: 101, name: '待删报表' }
@@ -258,6 +333,20 @@ await test('删除确认框还在时重复点删除只开一次', async () => {
   await waitUntil(() => harness.calls.lists.length === 1, '删除后没有刷新列表')
   harness.requests.lists[0].resolve([])
   await first
+})
+
+await test('列表回包在离页后不再写回旧页面', async () => {
+  const harness = makeHarness()
+  const running = harness.load()
+  harness.unmount()
+  harness.requests.lists[0].resolve([{ id: 102, name: '晚回列表' }])
+  await running
+
+  assert.deepEqual(harness.templates.value, [{ id: 101, name: '当前报表' }])
+})
+
+await test('报表列表卸载钩子会停止迟到回包副作用', () => {
+  assert.match(SRC, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*invalidate\(\)\s*\}\)/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
