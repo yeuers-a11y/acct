@@ -924,7 +924,7 @@ def add_col(ctx: ReportCtx, tpl: ReportTemplate, *, col_no: Optional[int] = None
             status=400)
 
     col_label = label or "新列"
-    col_width = width or 140
+    col_width = max(60, min(600, width or 140))
     with _shift_cols(ctx.db, tpl.id, at, direction=+1):
         ctx.db.add(ReportCol(template_id=tpl.id, col_no=at,
                               label=col_label,

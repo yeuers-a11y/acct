@@ -104,6 +104,21 @@ def test_加行加列的合法请求仍然照常工作(client, auth, db, book, t
     assert col.width == 160
 
 
+def test_加列时超大列宽被夹取而不是500(client, auth, db, book, tpl):
+    r = client.post(
+        f"/api/reports/templates/{tpl}/cols?book_id={book.id}",
+        headers=auth,
+        json={"col_no": 9, "kind": "BALANCE_CLOSING", "width": 2147483648},
+    )
+    assert r.status_code == 201, f"返回 {r.status_code}：{r.text}"
+
+    db.expire_all()
+    col = db.scalar(select(ReportCol).where(ReportCol.template_id == tpl,
+                                              ReportCol.col_no == 9))
+    assert col is not None
+    assert col.width == 600
+
+
 def test_加行加列的字段名与语义没有变(client, auth, db, book, tpl):
     """前端 ``ReportView.vue`` 只发 ``{row_no, label}`` / ``{col_no, label}``。
 
