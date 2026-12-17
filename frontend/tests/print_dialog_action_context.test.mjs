@@ -54,6 +54,8 @@ function makeHarness(handlers = {}) {
       printing, loading, error, html, visible,
       openPrintWindow, printWindow,
     } = deps
+    let printSeq = 0
+    let printController = null
     ${grabFn('doPrint')}
     return doPrint
   `)({

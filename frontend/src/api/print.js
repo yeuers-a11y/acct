@@ -105,11 +105,12 @@ const DECODE_BATCH = 6
  * 但**不能无限等** —— 挂住时既不报错也不出纸，用户只看到「点了没反应」。 */
 const PRINT_READY_TIMEOUT_MS = 120000
 
-async function decodeImages(doc) {
+async function decodeImages(doc, signal) {
   const images = Array.from(doc.images || [])
   let next = 0
   const worker = async () => {
     while (next < images.length) {
+      if (signal?.aborted) return
       const img = images[next++]
       await img.decode()
     }
@@ -118,13 +119,41 @@ async function decodeImages(doc) {
     Array.from({ length: Math.min(DECODE_BATCH, images.length) }, worker))
 }
 
+function printAbortError() {
+  const error = new Error('print-aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function waitForPrintWindow(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(printAbortError())
+      return
+    }
+    let onAbort
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (!signal) return
+    onAbort = () => {
+      clearTimeout(timer)
+      reject(printAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** 对已打开的打印窗口唤起打印。等字体与布局稳定再打，否则 Chrome 偶尔会打出空白页。
  *
  * 返回 **true 才真的唤起了打印**：超时或发票图解码失败时返回 false 并说明原因 ——
  * 调用方据此决定收不收弹窗。一律 resolve 的话，弹窗一关用户就以为打完了。
  */
-export function printWindow(w) {
+export async function printWindow(w, options) {
   if (!w) return Promise.resolve(false)
+  const signal = options?.signal
+  if (signal?.aborted) return false
   // **先等字体加载完，再唤起打印。**
   //
   // 打印页可以内嵌一份随应用发布的字体（模板里的「锁定字体」）。字体没到位时
@@ -132,24 +161,45 @@ export function printWindow(w) {
   // 与用户看到的预览不是同一份版式，正是「所见即所得」要消灭的东西。
   //
   // 字体加载失败时不能卡住打印：fontsReady 内部有上限，超时就放行。
-  const ready = Promise.all([fontsReady(w.document), decodeImages(w.document)])
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('print-ready-timeout')), PRINT_READY_TIMEOUT_MS))
+  let timeout
+  let onAbort
+  const stopped = signal
+    ? new Promise((_, reject) => {
+        onAbort = () => reject(printAbortError())
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    : null
   // **返回这条 Promise**：调用方要等真正唤起打印再收起弹窗 /
   // 复位「打印中」—— 否则用户看到按钮不转了，纸上却半天没动静。
-  return Promise.race([ready, timeout])
-    .then(() => new Promise((resolve) => {
-      // 等字体与布局稳定再唤起打印，否则 Chrome 偶尔会打出空白页
-      setTimeout(() => {
-        w.focus()
-        w.print()
-        resolve()
-      }, 600)
-    }).then(() => true))
-    .catch(() => {
-      ElMessage.error('发票原件还没加载完，请稍后再打印；若一直这样，请关闭「发票打印」后重试')
-      return false
+  try {
+    const ready = Promise.all([
+      fontsReady(w.document),
+      decodeImages(w.document, signal),
+    ])
+    const timeoutReady = new Promise((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error('print-ready-timeout')), PRINT_READY_TIMEOUT_MS)
     })
+    const waits = [ready, timeoutReady]
+    if (stopped) waits.push(stopped)
+    await Promise.race(waits)
+    clearTimeout(timeout)
+    timeout = null
+    // 等字体与布局稳定再唤起打印，否则 Chrome 偶尔会打出空白页
+    await waitForPrintWindow(600, signal)
+    if (signal?.aborted) return false
+    w.focus()
+    w.print()
+    return true
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) return false
+    ElMessage.error(
+      '发票原件还没加载完，请稍后再打印；若一直这样，请关闭「发票打印」后重试')
+    return false
+  } finally {
+    clearTimeout(timeout)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+  }
 }
 
 /**

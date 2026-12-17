@@ -414,6 +414,15 @@ function stopPreview() {
   loading.value = false
 }
 
+let printSeq = 0
+let printController
+function stopPrint() {
+  ++printSeq
+  printController?.abort()
+  printController = null
+  printing.value = false
+}
+
 /**
  * 这次范围会带出的发票页数是否已经超限。
  *
@@ -460,6 +469,10 @@ async function refreshPreview() {
 
 async function doPrint() {
   if (printing.value || loading.value || error.value || !html.value) return
+  const mine = ++printSeq
+  const controller = new AbortController()
+  printController?.abort()
+  printController = controller
   printing.value = true
   try {
     // 直接打印已确认的预览，避免同一批原票再次下载、解码。
@@ -468,14 +481,23 @@ async function doPrint() {
     // **等图片真正解码、打印窗口唤起之后再收起弹窗**：发票页是逐张取的，
     // 一点就关会让用户以为打完了，其实纸还没出来。失败（超时/裂图）时
     // 弹窗留着 —— 预览还在，用户能重试，而不是对着空桌面找那张纸。
-    if (await printWindow(w)) visible.value = false
+    const printed = await printWindow(w, { signal: controller.signal })
+    if (mine !== printSeq || !visible.value) return
+    if (printed) visible.value = false
   } finally {
-    printing.value = false
+    if (printController === controller) printController = null
+    if (mine === printSeq) printing.value = false
   }
 }
 
-watch(() => props.modelValue, (v) => { if (v) init(); else stopPreview() })
-onBeforeUnmount(stopPreview)
+watch(() => props.modelValue, (v) => {
+  if (v) init()
+  else { stopPreview(); stopPrint() }
+})
+onBeforeUnmount(() => {
+  stopPreview()
+  stopPrint()
+})
 
 // 父页面改了参数（打印范围、不打印无发生额科目）就重出预览 ——
 // 预览与打印必须是同一份内容：用户看到的范围就是印出来的范围。
