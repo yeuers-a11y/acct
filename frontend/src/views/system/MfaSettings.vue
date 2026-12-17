@@ -33,8 +33,8 @@
         <el-form-item label="开启二次验证">
           <el-switch
             v-model="enabled"
-            :loading="busy"
-            :disabled="!isAdmin"
+            :loading="saving"
+            :disabled="!isAdmin || actionBusy"
             @change="toggle"
           />
           <span class="muted form-hint">
@@ -55,10 +55,10 @@
         </el-form-item>
 
         <el-form-item>
-          <el-button type="primary" :loading="busy" :disabled="!isAdmin" @click="save">
+          <el-button type="primary" :loading="saving" :disabled="!isAdmin || actionBusy" @click="save">
             保存
           </el-button>
-          <el-button :disabled="!isAdmin" @click="load">刷新</el-button>
+          <el-button :loading="loading" :disabled="!isAdmin || actionBusy" @click="load">刷新</el-button>
         </el-form-item>
       </el-form>
     </div>
@@ -106,7 +106,9 @@ import { errorText } from '@/utils/errorText'
 const store = useSessionStore()
 const isAdmin = computed(() => store.isAdmin)
 
-const busy = ref(false)
+const actionBusy = ref(false)
+const loading = ref(false)
+const saving = ref(false)
 // 开关拨动即保存（与「用户与授权」页上的自助注册开关同一套交互）。
 // 失败时回滚到后端确认过的那个状态，而不是停在「没保存上的假象」。
 const enabled = ref(false)
@@ -118,39 +120,53 @@ const config = ref({
 })
 
 async function load() {
-  const data = await api.getMfaConfig()
-  config.value = { ...config.value, ...data }
-  enabled.value = !!data.enabled
+  if (actionBusy.value) return false
+  actionBusy.value = true
+  loading.value = true
+  try {
+    const data = await api.getMfaConfig()
+    config.value = { ...config.value, ...data }
+    enabled.value = !!data.enabled
+    return true
+  } catch (e) {
+    ElMessage.error(errorText(e, '加载二次验证配置失败'))
+    return false
+  } finally {
+    loading.value = false
+    actionBusy.value = false
+  }
+}
+
+async function persistEnabled(nextEnabled, successText) {
+  if (actionBusy.value) return false
+  actionBusy.value = true
+  saving.value = true
+  try {
+    const data = await api.setMfaConfig({ enabled: !!nextEnabled })
+    config.value = { ...config.value, ...data }
+    enabled.value = !!data.enabled
+    ElMessage.success(successText)
+    return true
+  } catch (e) {
+    enabled.value = !!config.value.enabled
+    ElMessage.error(errorText(e, '保存失败'))
+    return false
+  } finally {
+    saving.value = false
+    actionBusy.value = false
+  }
 }
 
 async function toggle(value) {
-  busy.value = true
-  try {
-    const data = await api.setMfaConfig({ enabled: value })
-    config.value = { ...config.value, ...data }
-    enabled.value = !!data.enabled
-    ElMessage.success(value ? '二次验证已开启' : '二次验证已关闭')
-  } catch (e) {
-    // 拨回去：让界面回到后端确认过的那个状态。
-    enabled.value = !value
-    ElMessage.error(errorText(e, '保存失败'))
-  } finally {
-    busy.value = false
+  if (actionBusy.value) {
+    enabled.value = !!config.value.enabled
+    return false
   }
+  return persistEnabled(value, value ? '二次验证已开启' : '二次验证已关闭')
 }
 
 async function save() {
-  busy.value = true
-  try {
-    const data = await api.setMfaConfig({ enabled: enabled.value })
-    config.value = { ...config.value, ...data }
-    enabled.value = !!data.enabled
-    ElMessage.success('已保存')
-  } catch (e) {
-    ElMessage.error(errorText(e, '保存失败'))
-  } finally {
-    busy.value = false
-  }
+  return persistEnabled(enabled.value, '已保存')
 }
 
 onMounted(load)
