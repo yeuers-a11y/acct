@@ -325,6 +325,15 @@ def test_令牌版本不是整数也是401(client, admin_user):
     assert r.status_code == 401, r.text
 
 
+def test_令牌用户编号越界是401不是500(client):
+    token = jwt.encode(
+        {"iss": settings.jwt_issuer, "sub": "2147483648", "jti": "x" * 32,
+         "exp": int(time.time()) + 600},
+        settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    r = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401, r.text
+
+
 # ============================================================================
 # P1-2：PG 原文不回给客户端
 # ============================================================================

@@ -81,8 +81,12 @@ def get_current_user(
     if sub is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
     try:
+        if isinstance(sub, bool):
+            raise ValueError
         user_id = int(sub)
     except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
+    if not 1 <= user_id <= 2_147_483_647:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
     jti = payload.get("jti")
     if jti:
