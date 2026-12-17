@@ -245,7 +245,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Edit, Plus, Right } from '@element-plus/icons-vue'
@@ -271,6 +271,8 @@ const visible = ref(false)
 /** 正在初始化向导里操作的账套 */
 const initVisible = ref(false)
 const initBookId = ref(0)
+let initOpenSeq = 0
+let viewAlive = true
 
 /** 这一屏显示哪一批账套。 */
 const tiles = computed(() => store.books)
@@ -550,13 +552,17 @@ function openCreate() {
 
 /** 从卡片上打开向导 */
 async function openInit(row) {
-  initBookId.value = row.id
+  const bookId = row.id
+  const year = store.yearOfBook(bookId)
+  const seq = ++initOpenSeq
+  initBookId.value = bookId
   // 打开前先核一遍这份账套的状态，不要拿卡片上那份就开。
   // 卡片上的 init 是**列表接口**带下来的，可能停在用户上一次进这个页面的那一刻
   // —— 最典型的就是第 2 步：向导把人送去期初页导入，回来后卡片还是旧的，
   // 于是「继续初始化」点开，里面也还是「第 2 步没做」。
   // loadInit 内部会 markInit，所以卡片上的「待初始化」标签也一起变。
-  await store.loadInit(row.id, store.yearOfBook(row.id))
+  await store.loadInit(bookId, year)
+  if (!viewAlive || seq !== initOpenSeq) return
   initVisible.value = true
 }
 
@@ -723,6 +729,10 @@ onMounted(() => {
     .then(() => syncBookView())
     .catch(() => {})
     .finally(() => { loading.value = false })
+})
+onBeforeUnmount(() => {
+  viewAlive = false
+  initOpenSeq += 1
 })
 </script>
 

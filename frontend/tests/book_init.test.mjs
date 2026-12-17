@@ -271,7 +271,11 @@ t('第 2 步在**别的页面**做完，状态得跟着回到账套管理', () =
 })
 t('打开向导前先核一遍这份账的状态，不拿卡片上那份就开', () => {
   // 卡片上的 init 来自列表接口，可能停在用户上次进这个页面的那一刻
-  assert.match(BOOKS, /openInit[\s\S]{0,300}?loadInit\(/,
+  const openInit = BOOKS.slice(
+    BOOKS.indexOf('async function openInit'),
+    BOOKS.indexOf('/** 向导里做完一步')
+  )
+  assert.match(openInit, /loadInit\(/,
     'openInit 没有先刷新就弹向导')
 })
 t('科目表对不上时要说出「多半是第 1 步选错了」', () => {
