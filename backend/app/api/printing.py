@@ -1782,12 +1782,12 @@ class PreviewIn(BaseModel):
     """
     scope: str
     content: dict = Field(default_factory=dict)
-    period_id: Optional[int] = None
-    from_period_id: Optional[int] = None
-    subject_id: Optional[int] = None
-    from_subject_id: Optional[int] = None
-    to_subject_id: Optional[int] = None
-    report_template_id: Optional[int] = None
+    period_id: Optional[DbId] = None
+    from_period_id: Optional[DbId] = None
+    subject_id: Optional[DbId] = None
+    from_subject_id: Optional[DbId] = None
+    to_subject_id: Optional[DbId] = None
+    report_template_id: Optional[DbId] = None
 
 
 @router.post("/preview")

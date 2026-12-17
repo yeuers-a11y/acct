@@ -341,6 +341,15 @@ def test_预览用草稿模板渲染(client, auth, book, periods, make_voucher):
     assert "草稿专用抬头" in r.text
 
 
+def test_预览草稿时越界期间编号返回422(client, auth, book):
+    r = client.post(
+        f"/api/books/{book.id}/print/preview",
+        json={"scope": "VOUCHER", "content": {}, "period_id": 2147483648},
+        headers=auth,
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_预览不写库(client, auth, book, periods, make_voucher):
     """预览只渲染不落库 —— 否则调一次版式就凭空多出一个模板。"""
     make_voucher("2026-01-05", dr=[("1001", 300, "x")], cr=[("5001", 300, "x")], posted=True)
