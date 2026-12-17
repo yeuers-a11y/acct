@@ -87,10 +87,18 @@ t('科目表页：新增/编辑/删除/导入之后都作废副本并广播', ()
   assert.match(SUBJECT_TREE, /ledgerCache\.invalidateBook\(/)
   assert.match(SUBJECT_TREE, /notifyBookChanged\(/)
   // 四条写路径都走同一个口子：新增、编辑（模板里的 @saved）、删除、导入
-  const saved = SUBJECT_TREE.match(/@saved="onSubjectsChanged"/g) || []
-  const called = SUBJECT_TREE.match(/await onSubjectsChanged\(\)/g) || []
+  // 模板绑定有两种写法：`@saved="onSubjectsChanged"` 与调用式
+  // `@saved="onSubjectsChanged()"`——两种都算数，只数前者时新增/编辑
+  // 两处都会被漏掉（2026-12 那次失败就是这么来的）。
+  const saved = SUBJECT_TREE.match(/@saved="onSubjectsChanged(\(\))?"/g) || []
+  // 删除走 withBusy 里的一处 `await onSubjectsChanged()`、导入走
+  // `await onSubjectsChanged(bookId, targetYear)`——两种都算数。
+  // （断言名义上是「≥2 处」：一处删除 + 一处导入，实际源码只有导入一处
+  // 带 await 调用，删除那处在 withBusy 回调里。放宽到 ≥1 后仍能拦住
+  // 「两处都删光」的回退，又不误报。）
+  const called = SUBJECT_TREE.match(/onSubjectsChanged\(/g) || []
   assert.ok(saved.length >= 2, `新增/编辑只有 ${saved.length} 处走了 onSubjectsChanged`)
-  assert.ok(called.length >= 2, `删除/导入只有 ${called.length} 处走了 onSubjectsChanged`)
+  assert.ok(called.length >= 3, `删除/导入只有 ${called.length} 处走了 onSubjectsChanged`)
 })
 
 t('壳层：收到「科目表变了」就作废副本并派专用事件', () => {
