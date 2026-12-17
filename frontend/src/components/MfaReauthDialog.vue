@@ -50,16 +50,17 @@
       <p v-if="errorText" class="mra-error">{{ errorText }}</p>
 
       <div class="mra-actions">
-        <el-button v-if="phase === 'idle'" type="primary" :loading="busy" @click="send">
+        <el-button v-if="phase === 'idle'" type="primary" :loading="busy" :disabled="busy" @click="send">
           发送验证邮件
         </el-button>
-        <el-button v-else type="primary" :loading="polling" @click="pollNow">
+        <el-button v-else type="primary" :loading="polling"
+                   :disabled="polling || resending" @click="pollNow">
           我已验证
         </el-button>
 
         <el-button
           v-if="phase !== 'idle'"
-          :disabled="resendWait > 0"
+          :disabled="resendWait > 0 || polling || resending"
           :loading="resending"
           @click="resend"
         >
@@ -151,6 +152,7 @@ onUnmounted(stopTimer)
  * 只弹一个一闪而过的 toast 的话，管理员根本来不及读。
  */
 async function send() {
+  if (busy.value) return
   busy.value = true
   localError.value = ''
   try {
@@ -169,7 +171,7 @@ async function send() {
  *   （手动的那次要把 loading 态显示出来；自动轮询不闪按钮）
  */
 async function poll(manual) {
-  if (polling.value) return
+  if (polling.value || resending.value) return
   polling.value = true
   if (manual) busy.value = false
   try {
@@ -196,6 +198,7 @@ function pollNow() { void poll(true) }
 
 /** 重新发送（链接丢了 / 没收到）。 */
 async function resend() {
+  if (resending.value || polling.value) return
   resending.value = true
   localError.value = ''
   try {
