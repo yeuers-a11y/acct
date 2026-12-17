@@ -84,7 +84,7 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Clock, Lock } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
 import { invoiceTotal, periodsOfYear, voucherTotal, yearsOfPeriods } from '@/utils/batchPrint'
@@ -92,6 +92,10 @@ import { templateMeta } from '@/api/print'
 
 const store = useSessionStore()
 const PrintDialog = defineAsyncComponent(() => import('@/components/PrintDialog.vue'))
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
 
 /** 有会计期间的年度，从新到旧。 */
 const years = computed(() => yearsOfPeriods(store.periods))
@@ -122,12 +126,21 @@ const overInvoiceLimit = computed(() =>
 async function refreshPeriods() {
   try { await store.loadPeriods() } catch { /* 拉不到就按手上这份算，打印时服务端还有一道闸 */ }
 }
-onMounted(async () => {
-  refreshPeriods()
+
+async function loadInvoiceLimit() {
+  if (!alive) return
+  const bookId = store.bookId
   try {
-    const meta = await templateMeta(store.bookId)
-    if (Number(meta?.invoice_page_limit) > 0) invoiceLimit.value = Number(meta.invoice_page_limit)
+    const meta = await templateMeta(bookId)
+    if (alive && store.bookId === bookId && Number(meta?.invoice_page_limit) > 0) {
+      invoiceLimit.value = Number(meta.invoice_page_limit)
+    }
   } catch { /* 拿不到就按 200 兜底 */ }
+}
+
+onMounted(() => {
+  void refreshPeriods()
+  void loadInvoiceLimit()
 })
 
 function toggle(id) {
@@ -155,7 +168,7 @@ const printInvoicePages = ref(0)
 const printParams = computed(() => ({ period_ids: printScope.value.join(',') }))
 
 async function openPrint() {
-  if (opening.value || !selected.value.length) return false
+  if (!alive || opening.value || !selected.value.length) return false
   const bookId = store.bookId
   const scope = [...selected.value]
   if (!bookId || !scope.length) return false
@@ -163,7 +176,7 @@ async function openPrint() {
   try {
     // 先拉一次最新期间：发票数与凭证数都从这里来，拿旧的数拦人或放行都不对。
     await refreshPeriods()
-    if (store.bookId !== bookId) return false
+    if (!alive || store.bookId !== bookId) return false
     printScope.value = scope
     printInvoicePages.value = invoiceTotal(store.periods, scope)
     printVisible.value = true

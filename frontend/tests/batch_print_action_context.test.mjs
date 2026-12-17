@@ -3,6 +3,7 @@
  *
  * 打印范围必须固定为用户点击那一刻的勾选；异步刷新期间继续改勾选、
  * 连点按钮或切换账套，都不能改变这一趟的范围，也不能把旧账套的窗口打开。
+ * 离页后不再打开旧打印窗口、继续读写旧页或回填旧账套的发票上限。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -75,10 +76,32 @@ function makeHarness({ loadPeriods } = {}) {
       opening, store, selected, printScope, printInvoicePages, printVisible,
       refreshPeriods, invoiceTotal,
     } = deps
+    let alive = true
     ${grabFn('openPrint')}
-    return { openPrint }
+    return {
+      openPrint,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
+}
+
+function makeLimitHarness({ templateMeta = async () => ({}) } = {}) {
+  const state = {
+    invoiceLimit: { value: 200 },
+    store: { bookId: 7 },
+    templateMeta,
+  }
+  const functions = new Function('deps', `
+    const { invoiceLimit, store, templateMeta } = deps
+    let alive = true
+    ${grabFn('loadInvoiceLimit')}
+    return {
+      loadInvoiceLimit,
+      unmount() { alive = false },
+    }
+  `)(state)
+  return { ...state, functions }
 }
 
 let pass = 0
@@ -135,6 +158,51 @@ await test('刷新失败仍按已持有的期间打开，并释放入口', async
   assert.equal(page.printInvoicePages.value, 3)
   assert.equal(page.printVisible.value, true)
   assert.equal(page.opening.value, false)
+})
+
+await test('刷新期间离页后不打开旧打印窗口', async () => {
+  const reply = deferred()
+  const page = makeHarness({ loadPeriods: () => reply.promise })
+  const running = page.functions.openPrint()
+  assert.equal(page.opening.value, true)
+
+  page.functions.unmount()
+  reply.resolve()
+  assert.equal(await running, false)
+
+  assert.equal(page.printVisible.value, false)
+  assert.deepEqual(page.printScope.value, [])
+  assert.equal(page.printInvoicePages.value, 0)
+  assert.equal(page.opening.value, false)
+})
+
+await test('发票上限请求在途离页，不回填旧页', async () => {
+  const reply = deferred()
+  const page = makeLimitHarness({ templateMeta: () => reply.promise })
+  const running = page.functions.loadInvoiceLimit()
+
+  page.functions.unmount()
+  reply.resolve({ invoice_page_limit: 500 })
+  await running
+
+  assert.equal(page.invoiceLimit.value, 200)
+})
+
+await test('发票上限请求在途切换账套，不把旧账套上限写进新账套', async () => {
+  const reply = deferred()
+  const page = makeLimitHarness({ templateMeta: () => reply.promise })
+  const running = page.functions.loadInvoiceLimit()
+  page.store.bookId = 8
+
+  reply.resolve({ invoice_page_limit: 500 })
+  await running
+
+  assert.equal(page.invoiceLimit.value, 200)
+})
+
+await test('批量打印页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('打印按钮在打开流程中显示加载态并禁止连点', () => {
