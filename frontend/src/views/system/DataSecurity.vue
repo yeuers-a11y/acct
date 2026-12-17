@@ -257,9 +257,18 @@ async function persistConfig() {
   return saved
 }
 
+let runsSeq = 0
 async function loadRuns() {
+  const mine = ++runsSeq
   loadingRuns.value = true
-  try { runs.value = await api.getBackupRuns(100) } finally { loadingRuns.value = false }
+  try {
+    const next = await api.getBackupRuns(100)
+    if (mine !== runsSeq) return false
+    runs.value = next
+    return true
+  } finally {
+    if (mine === runsSeq) loadingRuns.value = false
+  }
 }
 
 async function save() {

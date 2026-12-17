@@ -125,6 +125,28 @@ function makePageHarness({
   return { ...state, calls, functions }
 }
 
+function makeRunsHarness(handlers = {}) {
+  const calls = { runs: 0 }
+  const state = {
+    runs: { value: [] },
+    loadingRuns: { value: false },
+    api: {
+      getBackupRuns(limit) {
+        calls.runs += 1
+        assert.equal(limit, 100)
+        return (handlers.runs || (async () => []))(calls.runs)
+      },
+    },
+  }
+  const functions = new Function('deps', `
+    const { runs, loadingRuns, api } = deps
+    let runsSeq = 0
+    ${grabFn('loadRuns')}
+    return { loadRuns }
+  `)(state)
+  return { ...state, calls, functions }
+}
+
 function makePollHarness(loadRuns) {
   const intervals = new Map()
   let nextId = 1
@@ -232,6 +254,30 @@ await test('立即备份取消不触发任务，确认后连点也只触发一�
   assert.equal(page.calls.polls, 1)
   assert.equal(page.actionBusy.value, false)
   assert.equal(page.running.value, false)
+})
+
+console.log('== 备份记录刷新 ==')
+
+await test('两次刷新逆序返回，只保留后发请求且旧响应不提前关闭加载态', async () => {
+  const oldReply = deferred()
+  const newReply = deferred()
+  const page = makeRunsHarness({
+    runs: (call) => (call === 1 ? oldReply.promise : newReply.promise),
+  })
+
+  const oldLoad = page.functions.loadRuns()
+  const newLoad = page.functions.loadRuns()
+  assert.equal(page.loadingRuns.value, true)
+
+  oldReply.resolve([{ run_id: 'old' }])
+  assert.equal(await oldLoad, false)
+  assert.deepEqual(page.runs.value, [])
+  assert.equal(page.loadingRuns.value, true)
+
+  newReply.resolve([{ run_id: 'new' }])
+  assert.equal(await newLoad, true)
+  assert.deepEqual(page.runs.value, [{ run_id: 'new' }])
+  assert.equal(page.loadingRuns.value, false)
 })
 
 console.log('== 备份轮询 ==')
