@@ -320,20 +320,33 @@ function buildParams() {
 let initializing = false
 
 async function init() {
+  const seq = ++initSeq
+  const bookId = props.bookId
+  const scope = props.scope
+  const initialTemplateId = props.initialTemplateId
   initializing = true
   let loaded = false
   try {
-    loaded = await initTemplates()
+    loaded = await initTemplates(seq, bookId, scope, initialTemplateId)
   } finally {
-    initializing = false
+    if (seq === initSeq) initializing = false
   }
   // **复位之后才刷新预览**。模板这一段里 params 变过也读得到最新的
   // ``props.params``；刷新自己不能被 initializing 挡着 —— 预览在飞的
   // 时候用户再改范围，得能照常打断重来。
+  if (seq !== initSeq || !visible.value
+    || props.bookId !== bookId
+    || props.scope !== scope
+    || props.initialTemplateId !== initialTemplateId) return false
   if (loaded) await refreshPreview()
+  return loaded
 }
 
-async function initTemplates() {
+async function initTemplates(seq, bookId, scope, initialTemplateId) {
+  const current = () => seq === initSeq && visible.value
+    && props.bookId === bookId
+    && props.scope === scope
+    && props.initialTemplateId === initialTemplateId
   error.value = ''
   html.value = ''
   templateId.value = null
@@ -341,39 +354,45 @@ async function initTemplates() {
   try {
     // meta 是公开字典，缓存一份即可，不必每次开弹窗都拉。
     if (!papers.value.length) {
-      const meta = await templateMeta(props.bookId)
+      const meta = await templateMeta(bookId)
+      if (!current()) return false
       // 后端 PAPERS 仍保留老纸型（渲染层要认它们），这里只留对外提供的那一种。
       papers.value = pickPapers(meta?.papers || [])
       defaultTemplates.value = meta?.defaults || {}
       if (Number(meta?.invoice_page_limit) > 0) invoicePageLimit.value = Number(meta.invoice_page_limit)
     }
-    tplList.value = (await loadTemplates(props.bookId)) || []
+    const loaded = await loadTemplates(bookId)
+    if (!current()) return false
+    tplList.value = loaded || []
   } catch (e) {
+    if (!current()) return false
     error.value = e?.response?.data?.detail || '打印模板加载失败'
     return false
   }
-  const list = tplList.value.filter((t) => t.scope === props.scope)
+  if (!current()) return false
+  const list = tplList.value.filter((t) => t.scope === scope)
   defId.value = sharedEffectiveDefault(list)
-  const builtin = { id: 0, name: '内置默认', content: defaultTemplates.value[props.scope] || {} }
+  const builtin = { id: 0, name: '内置默认', content: defaultTemplates.value[scope] || {} }
   // 「内置默认」只在没有已保存模板时才是唯一选项，凭证范围已有基线模板（口径见
   // utils/printTemplate.js，与设计器同一份判断）。留着它，列表里就出现第三种
   // 版式说法 —— 用户打印前要先分清「基线模板」和「内置」到底是什么关系。
-  tplList.value = showBuiltinTemplate(props.scope, list) ? [builtin, ...list] : list
+  tplList.value = showBuiltinTemplate(scope, list) ? [builtin, ...list] : list
   // 设计器传入的 0 明确指内置版式；其它入口仍优先使用账套默认模板。
   // 注意「默认」按生效的那一份算，不是按 is_default 字段直接取 —— 同范围里
   // 我的私有副本、本账套模板、全局基线可能都带着默认标记，只有排最前的那份
   // 会被真正印出来（后端 _template() 的 ORDER BY）。
-  const def = tplList.value.find((t) => t.id === props.initialTemplateId) ||
+  const def = tplList.value.find((t) => t.id === initialTemplateId) ||
     list.find((t) => t.id === defId.value) || list[0] || builtin
   if (def) {
     // **必须等选项先渲染出来再赋值**。el-select 是靠 modelValue 去已注册的
     // 选项里反查 label 的；选项还没挂上就赋值，收起框里只能显示空。
     // 数据是异步回来的，这里天然会踩到，晚一拍 nextTick 就够了。
     await nextTick()
+    if (!current()) return false
     templateId.value = def.id
     orientation.value = orientationOf(def)
   }
-  return true
+  return current()
 }
 
 function onTemplateChange() {
@@ -384,9 +403,12 @@ function onTemplateChange() {
 }
 
 let token = 0
+let initSeq = 0
 let previewController
 function stopPreview() {
   ++token
+  ++initSeq
+  initializing = false
   previewController?.abort()
   loading.value = false
 }

@@ -49,7 +49,7 @@ t('挡住那次不会漏：init() 复位之后仍刷新一次', () => {
     'init() 复位后不再刷新预览：params 的 watch 被挡住后就没人生成预览了')
   // 刷新必须在复位之后，不能退回 initTemplates 里 —— 否则 initializing 一直
   // 是真，预览在飞的时候用户改范围，watch 全被挡掉，屏幕上永远是旧范围。
-  const body = DIALOG.match(/async function initTemplates\(\)\s*\{([\s\S]*?)\n\}/)
+  const body = DIALOG.match(/async function initTemplates\([^)]*\)\s*\{([\s\S]*?)\n\}/)
   assert.ok(body, '源码里没找到 initTemplates()')
   assert.doesNotMatch(body[1], /refreshPreview\(\)/,
     'initTemplates() 里又调了 refreshPreview()：那一趟跑在 initializing 为真的时候，会挡住 range 变化的重刷')
