@@ -1595,6 +1595,23 @@ def test_凭证详情编辑拆分等路径的越界编号被拒_不是500(client
     assert not failures, "越界凭证编号没有在请求层被拒：" + "；".join(failures)
 
 
+def test_凭证导入批次的越界编号返回422(client, auth, book):
+    requests = (
+        lambda: client.post(
+            f"/api/books/{book.id}/vouchers/import/2147483648/commit",
+            headers=auth),
+        lambda: client.post(
+            f"/api/books/{book.id}/vouchers/import/2147483648/discard",
+            headers=auth),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界凭证导入批次编号没有在请求层被拒：" + "；".join(failures)
+
+
 @pytest.mark.parametrize("field", ["min_amount", "max_amount"])
 @pytest.mark.parametrize("bad", ["NaN", "Infinity", "1e30"])
 def test_凭证查询的非法金额条件返回422(client, auth, book, field, bad):

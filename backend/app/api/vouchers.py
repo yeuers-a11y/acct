@@ -638,7 +638,7 @@ def list_imports(book: Book = Depends(get_my_book), db: Session = Depends(get_db
 
 
 @router.post("/import/{batch_id}/commit")
-def commit_import(batch_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def commit_import(batch_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     """确认入库。**批次行必须锁住再读状态** —— 这是并发提交的唯一闸门。
 
@@ -686,7 +686,7 @@ def commit_import(batch_id: int, book: Book = Depends(get_my_book), db: Session 
 
 
 @router.post("/import/{batch_id}/discard")
-def discard_import(batch_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+def discard_import(batch_id: DbId, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                    _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     batch = db.get(ImportBatch, batch_id)
     if batch is None or batch.book_id != book.id:
