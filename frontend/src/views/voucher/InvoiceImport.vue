@@ -1452,17 +1452,67 @@ async function reparse(row) {
   }
 }
 async function commit() {
-  await ElMessageBox.confirm(`确认根据 ${batch.value.ready_count} 张发票生成未记账凭证吗？生成后仍可在凭证页面修改。`, '确认生成凭证', { type: 'warning' })
+  const bookId = store.bookId
+  const current = batch.value
+  if (!bookId || !current) return
+  const batchId = current.id
+  try {
+    await ElMessageBox.confirm(
+      `确认根据 ${current.ready_count} 张发票生成未记账凭证吗？生成后仍可在凭证页面修改。`,
+      '确认生成凭证', { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  if (store.bookId !== bookId || batch.value?.id !== batchId) return
   committing.value = true
-  try { await invoiceApi.commitBatch(store.bookId, batch.value.id); ElMessage.success('凭证已生成'); await loadAll(); batch.value = null } finally { committing.value = false }
+  try {
+    try {
+      await invoiceApi.commitBatch(bookId, batchId)
+    } catch {
+      return
+    }
+    ElMessage.success('凭证已生成')
+    if (store.bookId === bookId && batch.value?.id === batchId) batch.value = null
+    if (store.bookId === bookId) {
+      try {
+        await loadAll()
+      } catch {
+        ElMessage.warning('凭证已生成，但批次列表刷新失败；请刷新页面后查看最新状态')
+      }
+    }
+  } finally {
+    committing.value = false
+  }
 }
 async function discard() {
-  await ElMessageBox.confirm(
-    '作废后本批次不会生成凭证，<strong>发票记录与原始 PDF 会一并删除</strong>（不保留原文件），省下磁盘空间。历史里仍能看到这批曾经传过。确认作废吗？',
-    '作废批次', { type: 'warning', dangerouslyUseHTMLString: true })
+  const bookId = store.bookId
+  const current = batch.value
+  if (!bookId || !current) return
+  const batchId = current.id
+  try {
+    await ElMessageBox.confirm(
+      '作废后本批次不会生成凭证，<strong>发票记录与原始 PDF 会一并删除</strong>（不保留原文件），省下磁盘空间。历史里仍能看到这批曾经传过。确认作废吗？',
+      '作废批次', { type: 'warning', dangerouslyUseHTMLString: true })
+  } catch {
+    return
+  }
+  if (store.bookId !== bookId || batch.value?.id !== batchId) return
   stopBatchPolling()
-  await invoiceApi.discardBatch(store.bookId, batch.value.id)
-  ElMessage.success('批次已作废'); newBatch(); await loadAll()
+  try {
+    await invoiceApi.discardBatch(bookId, batchId)
+  } catch {
+    return
+  }
+  ElMessage.success('批次已作废')
+  if (store.bookId === bookId && batch.value?.id === batchId) newBatch()
+  if (store.bookId === bookId) {
+    try {
+      await loadAll()
+    } catch {
+      ElMessage.warning('批次已作废，但列表刷新失败；请刷新页面后查看最新状态')
+    }
+  }
 }
 /**
  * 「新增规则」的唯一入口（用户 2026-11-18 要的）。

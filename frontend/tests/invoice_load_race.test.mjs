@@ -44,6 +44,8 @@ function grabFn(name) {
 }
 
 const LOAD_ALL_SRC = grabFn('loadAll')
+const COMMIT_SRC = grabFn('commit')
+const DISCARD_SRC = grabFn('discard')
 
 function deferred() {
   let resolve
@@ -126,4 +128,70 @@ test('连续切期间时，先发后回的旧期间响应不能覆盖当前批�
 
 test('标签切换前发出的旧回填不覆盖新标签的未匹配清单', () => {
   assert.match(LOAD_ALL_SRC, /if \(activeTab === tab\.value\) unmatchedRows\.value = misses \|\| \[\]/)
+})
+
+function commitHarness({ confirm, commitBatch, loadAll }) {
+  const said = { success: [], warning: [], error: [] }
+  const deps = {
+    store: { bookId: 1 },
+    batch: { value: { id: 10, ready_count: 2 } },
+    committing: { value: false },
+    invoiceApi: { commitBatch },
+    loadAll,
+    ElMessageBox: { confirm },
+    ElMessage: {
+      success: text => said.success.push(text),
+      warning: text => said.warning.push(text),
+      error: text => said.error.push(text),
+    },
+  }
+  const commit = new Function('deps', `
+    const { store, batch, committing, invoiceApi, loadAll, ElMessageBox, ElMessage } = deps
+    ${COMMIT_SRC}
+    return commit
+  `)(deps)
+  return { ...deps, said, commit }
+}
+
+test('确认生成期间换账套，点确认后不再提交旧批次', async () => {
+  const answer = deferred()
+  let calls = 0
+  const page = commitHarness({
+    confirm: () => answer.promise,
+    commitBatch: async () => { calls++ },
+    loadAll: async () => {},
+  })
+
+  const request = page.commit()
+  page.store.bookId = 2
+  answer.resolve()
+  await request
+
+  assert.equal(calls, 0)
+  assert.equal(page.committing.value, false)
+})
+
+test('凭证已生成但列表刷新失败时，清掉已完成批次并单独警告', async () => {
+  const page = commitHarness({
+    confirm: async () => {},
+    commitBatch: async () => {},
+    loadAll: async () => { throw new Error('refresh failed') },
+  })
+
+  await page.commit()
+
+  assert.equal(page.batch.value, null)
+  assert.equal(page.said.success.length, 1)
+  assert.equal(page.said.error.length, 0)
+  assert.match(page.said.warning[0], /凭证已生成，但批次列表刷新失败/)
+  assert.equal(page.committing.value, false)
+})
+
+test('作废也固定发起账套与批次，并在服务端成功后先清本地批次再刷新', () => {
+  assert.match(DISCARD_SRC, /const bookId = store\.bookId/)
+  assert.match(DISCARD_SRC, /const batchId = current\.id/)
+  assert.match(DISCARD_SRC, /store\.bookId !== bookId \|\| batch\.value\?\.id !== batchId/)
+  assert.match(DISCARD_SRC, /invoiceApi\.discardBatch\(bookId, batchId\)/)
+  assert.match(DISCARD_SRC, /newBatch\(\)[\s\S]*await loadAll\(\)/)
+  assert.match(DISCARD_SRC, /批次已作废，但列表刷新失败/)
 })
