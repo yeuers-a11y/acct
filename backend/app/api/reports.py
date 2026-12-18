@@ -536,12 +536,12 @@ class ReportTemplateIn(BaseModel):
 
 
 class ReportTemplatePatch(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=128)
     remark: Optional[str] = None
 
 
 class ReportRowPatch(BaseModel):
-    label: Optional[str] = None
+    label: Optional[str] = Field(default=None, max_length=128)
     indent: Optional[int] = None
     bold: Optional[bool] = None
     hidden: Optional[bool] = None
@@ -549,7 +549,7 @@ class ReportRowPatch(BaseModel):
 
 
 class ReportColPatch(BaseModel):
-    label: Optional[str] = None
+    label: Optional[str] = Field(default=None, max_length=64)
     kind: Optional[str] = None
     hidden: Optional[bool] = None
     width: Optional[int] = None
@@ -573,7 +573,7 @@ class ReportRowAddIn(BaseModel):
     #: 插在第几行。不给就插到最后一行之后（与原来 ``payload.get("row_no")
     #: or 默认值`` 的口径一致：0 也当没给）。
     row_no: Optional[DbInt] = None
-    label: Optional[str] = None
+    label: Optional[str] = Field(default=None, max_length=128)
     indent: int = 0
     bold: bool = False
     hidden: bool = False
@@ -588,7 +588,7 @@ class ReportColAddIn(BaseModel):
     """
 
     col_no: Optional[DbInt] = None
-    label: Optional[str] = None
+    label: Optional[str] = Field(default=None, max_length=64)
     #: 取数口径。不给就沿用左边最近的那个数值列。
     kind: Optional[str] = None
     hidden: bool = False

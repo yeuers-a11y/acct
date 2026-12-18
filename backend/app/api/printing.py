@@ -309,7 +309,7 @@ def _balance_range_columns(tpl: dict) -> dict:
 
 class TemplateIn(BaseModel):
     scope: str
-    name: str
+    name: str = Field(max_length=128)
     paper: Optional[str] = None
     content: dict = Field(default_factory=dict)
     is_default: bool = False
@@ -324,7 +324,7 @@ class TemplateIn(BaseModel):
 
 
 class TemplatePatch(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=128)
     paper: Optional[str] = None
     content: Optional[dict] = None
     is_default: Optional[bool] = None
