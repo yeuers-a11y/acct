@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
 import openpyxl
 import pytest
@@ -15,6 +16,10 @@ from sqlalchemy import select
 
 from app.bankstatement import fundline
 from app.models import BankStatement, BankStatementRow, BookYear, Subject
+
+
+def test_流水号读取容错脏extra():
+    assert fundline._serial_of(SimpleNamespace(extra=["坏"])) == ""
 
 
 def _account(db, book):

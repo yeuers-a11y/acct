@@ -868,6 +868,29 @@ def test_凭证联动批量判断覆盖关系不随流水行数逐行查分录(
     )
 
 
+def test_删除凭证释放流水容错脏拒绝编号(
+        db, book, admin_user, uploaded, make_voucher):
+    from app.accounting.vouchers import _release_bank_rows
+
+    row = db.scalar(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"]).limit(1))
+    voucher = make_voucher("2026-09-15",
+                           dr=[("560202", "1.00", "占位")],
+                           cr=[("1001", "1.00", "占位")])
+    row.matched_voucher_id = voucher.id
+    row.status = STATUS_POSTED
+    row.rejected_voucher_ids = ["坏编号", voucher.id, None]
+    db.flush()
+
+    _release_bank_rows(db, [voucher.id])
+    db.flush()
+
+    fresh = db.get(BankStatementRow, row.id)
+    assert fresh.matched_voucher_id is None
+    assert fresh.status == STATUS_OPEN
+    assert fresh.rejected_voucher_ids == []
+
+
 def test_批量解除失效流水关联只查一次并保留仍覆盖的关联(
         db, book, admin_user, uploaded, subjects):
     from sqlalchemy import event

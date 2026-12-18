@@ -22,6 +22,7 @@ from typing import Any, Optional
 from sqlalchemy import any_, or_, select
 from sqlalchemy.orm import Session, defer
 
+from app.bankstatement.fields import object_of
 from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.models import BankStatement, BankStatementRow, Subject
 from app.models.bankstatement import PARSE_FAILED, PARSE_PARTIAL
@@ -147,7 +148,7 @@ def _serial_of(row: BankStatementRow | _FundRow) -> str:
     「至少 6 位、仅字母数字连字符、且含数字」的值，宁可少合并，不拿行名
     当流水号。
     """
-    raw = str((row.extra or {}).get("extra") or "").strip()
+    raw = str(object_of(row.extra).get("extra") or "").strip()
     if not raw or not _SERIAL_RE.fullmatch(raw) or not any(ch.isdigit() for ch in raw):
         return ""
     return raw.upper()

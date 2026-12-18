@@ -200,6 +200,68 @@ def test_取流水行(client, auth, book, cash, store):
     assert rows[0]["voucher_state"] in ("READY", "PENDING", "UNKNOWN", "NOAMOUNT")
 
 
+@pytest.mark.parametrize("dirty_ids", [
+    123,
+    ["坏编号", None],
+    {"id": 1},
+])
+def test_拒绝编号脏结构不炸流水行(
+        client, auth, db, book, cash, store, dirty_ids):
+    """判否编号存在 JSONB 里；坏结构不能把整页流水列表拖成 500。"""
+    created = _upload(client, auth, book, cash).json()
+    rows_url = f"/api/books/{book.id}/bank-statements/{created['id']}/rows"
+    rows = client.get(rows_url, headers=auth).json()
+    row = db.get(BankStatementRow, rows[0]["id"])
+    row.rejected_voucher_ids = dirty_ids
+    db.commit()
+
+    response = client.get(rows_url, headers=auth)
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 5
+
+
+def test_流水展示字段脏结构按空值返回(
+        client, auth, db, book, cash, store):
+    """extra / problems / diagnosis 的脏值不能让页面拿到错误形状。"""
+    created = _upload(client, auth, book, cash).json()
+    rows_url = f"/api/books/{book.id}/bank-statements/{created['id']}/rows"
+    rows = client.get(rows_url, headers=auth).json()
+    row = db.get(BankStatementRow, rows[0]["id"])
+    statement = db.get(BankStatement, created["id"])
+    row.extra = ["坏"]
+    row.problems = {"detail": "坏"}
+    statement.diagnosis = "不是对象"
+    db.commit()
+
+    detail = client.get(
+        f"/api/books/{book.id}/bank-statements/{created['id']}", headers=auth)
+    listed = client.get(rows_url, headers=auth)
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["diagnosis"] == {}
+    assert listed.status_code == 200, listed.text
+    target = next(item for item in listed.json() if item["id"] == row.id)
+    assert target["extra"] == {}
+    assert target["problems"] == []
+
+
+def test_方向接口容错脏问题列表(client, auth, db, book, cash, store):
+    created = _upload(client, auth, book, cash).json()
+    rows_url = f"/api/books/{book.id}/bank-statements/{created['id']}/rows"
+    rows = client.get(rows_url, headers=auth).json()
+    row = db.get(BankStatementRow, rows[0]["id"])
+    row.problems = 123
+    db.commit()
+
+    response = client.post(
+        f"/api/books/{book.id}/bank-statements/rows/{row.id}/direction",
+        headers=auth, json={"direction": "IN"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["problems"] == []
+
+
 def test_改对方科目(client, auth, db, book, cash, store, subjects):
     created = _upload(client, auth, book, cash).json()
     rows = client.get(

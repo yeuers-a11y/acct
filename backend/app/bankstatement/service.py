@@ -46,6 +46,7 @@ from app.bankstatement import (
     semantics,
     storage,
 )
+from app.bankstatement.fields import int_ids_of, object_of, text_list_of
 from app.core.hooks import rollback_cleanup
 from app.models import (
     BankStatement,
@@ -797,7 +798,7 @@ def _must_keep(row: BankStatementRow) -> bool:
             or row.matched_invoice_record_id is not None
             or row.status in (STATUS_IGNORED, STATUS_REVIEW)
             or row.plan_status == PLAN_MANUAL
-            or bool(row.rejected_voucher_ids))
+            or bool(int_ids_of(row.rejected_voucher_ids)))
 
 
 def _match_old_rows(keep_rows: list[BankStatementRow],
@@ -912,7 +913,7 @@ def _build_row(statement: BankStatement, row: semantics.StatementRow,
         purpose=row.purpose,
         counterparty_name=row.counterparty_name,
         counterparty_account=row.counterparty_account,
-        extra=dict(row.extra or {}),
+        extra=object_of(row.extra),
         status=status,
         matched_voucher_id=(old.matched_voucher_id if old is not None else None),
         matched_invoice_record_id=(
@@ -922,9 +923,9 @@ def _build_row(statement: BankStatement, row: semantics.StatementRow,
         # 下次重算又冒出来（F26）。
         review_voucher_id=(old.review_voucher_id if old is not None else None),
         rejected_voucher_ids=(
-            list(old.rejected_voucher_ids or []) if old is not None else []),
+            int_ids_of(old.rejected_voucher_ids) if old is not None else []),
         plan_status=plan_status,
-        problems=list(row.problems or []),
+        problems=text_list_of(row.problems),
     )
     return new_row, children
 
@@ -2443,7 +2444,7 @@ def serialize_statement(db: Session, statement: BankStatement,
         "row_count": statement.row_count,
         "parse_status": statement.parse_status,
         "parse_message": statement.parse_message,
-        "diagnosis": statement.diagnosis or {},
+        "diagnosis": object_of(statement.diagnosis),
         "uploaded_by": statement.uploaded_by,
         "created_at": statement.created_at.isoformat() if statement.created_at else "",
         "reconcile": rec,
@@ -2669,7 +2670,7 @@ def serialize_row(db: Session, row: BankStatementRow,
         "purpose": row.purpose,
         "counterparty_name": row.counterparty_name,
         "counterparty_account": row.counterparty_account,
-        "extra": row.extra or {},
+        "extra": object_of(row.extra),
         "status": row.status,
         "matched_voucher_id": row.matched_voucher_id,
         "matched_invoice_record_id": row.matched_invoice_record_id,
@@ -2678,7 +2679,7 @@ def serialize_row(db: Session, row: BankStatementRow,
         #: 对方科目金额合计。**制证时它必须等于流水金额。**
         "plan_subject_total": str(_plan_total(items)),
         "plan_status": row.plan_status,
-        "problems": row.problems or [],
+        "problems": text_list_of(row.problems),
         "voucher_state": _voucher_state(row),
         #: **待复核时，账上那张同额的凭证**（``None`` = 不是待复核的行）。
         #:
@@ -2936,7 +2937,7 @@ def set_row_direction(db: Session, book_id: int, row_id: int,
     if row.matched_voucher_id:
         raise ValueError("这一行已经生成了凭证，不能改方向")
     row.direction = direction
-    row.problems = [p for p in (row.problems or []) if "方向未知" not in p]
+    row.problems = [p for p in text_list_of(row.problems) if "方向未知" not in p]
     if row.amount is not None and row.amount > 0 and row.plan_status == PLAN_NONE:
         row.plan_status = PLAN_PENDING
     db.flush()
@@ -3085,7 +3086,7 @@ def confirm_row_review(db: Session, book_id: int, row_id: int,
     # （否过别的凭证与这一张不矛盾），但**这一张**的否决作废
     # （用户都判「是同一笔」了）。
     row.rejected_voucher_ids = sorted(
-        {int(v) for v in (row.rejected_voucher_ids or [])} - {int(voucher_id)})
+        set(int_ids_of(row.rejected_voucher_ids)) - {int(voucher_id)})
     row.review_voucher_id = None
     db.flush()
     voucher = db.get(Voucher, voucher_id)
@@ -3127,14 +3128,14 @@ def dismiss_row_review(db: Session, book_id: int, row_id: int,
     # 在重算时又配回这一行（用户刚判过的东西又冒出来）。
     row.review_voucher_id = None
     row.rejected_voucher_ids = sorted(
-        {int(v) for v in (row.rejected_voucher_ids or [])} | {int(voucher_id)})
+        set(int_ids_of(row.rejected_voucher_ids)) | {int(voucher_id)})
     db.flush()
     return {
         "row_id": row.id,
         "status": row.status,
         "voucher_state": _voucher_state(row),
         "rejected_voucher_id": int(voucher_id),
-        "rejected_voucher_ids": list(row.rejected_voucher_ids),
+        "rejected_voucher_ids": int_ids_of(row.rejected_voucher_ids),
     }
 
 
@@ -3360,7 +3361,7 @@ def _pair_rows(db: Session, book_id: int, statement: BankStatement,
     # 拿并集是为了让「判过就算数」在这份对账单里处处算数。
     retired: set[int] = set()
     for row in rows:
-        retired.update(int(v) for v in (row.rejected_voucher_ids or []))
+        retired.update(int_ids_of(row.rejected_voucher_ids))
 
     # **这一行待复核时对着的那张凭证** —— 重算时优先兑现它，
     # **一张凭证不换人**（理由见 :func:`app.bankstatement.allocate.allocate`）。
@@ -3812,8 +3813,8 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
             row.matched_voucher_id = voucher.id
             # 上一次失败留下的原因到此作废 —— 错误还在的话，界面会对着
             # 一张已经生成好的凭证说「制证失败」。
-            row.problems = [p for p in (row.problems or [])
-                            if not str(p).startswith("制证失败：")]
+            row.problems = [p for p in text_list_of(row.problems)
+                            if not p.startswith("制证失败：")]
             savepoint.commit()
             created.append({
                 "row_id": row.id,
@@ -3834,7 +3835,7 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
             # 界面显示「对方科目待确认」，而这一行其实有科目、只是这次没
             # 生成成功；反结账后重试时它还会被 PENDING 排除掉，永远不重试
             # （F78）。失败原因只追加到 problems，状态原样不动。
-            row.problems = [*(row.problems or []), f"制证失败：{message}"]
+            row.problems = [*text_list_of(row.problems), f"制证失败：{message}"]
             failures.append({"row_id": row.id, "seq": row.seq, "reason": message})
     db.flush()
     return {

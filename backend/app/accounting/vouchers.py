@@ -17,6 +17,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.util import constraint_name, find_period, money, period_label
+from app.bankstatement.fields import int_ids_of
 from app.core.text_clean import scrub_control_chars
 from app.core.voucher_no import seq_expr
 # 删凭证时要把「由它生成的发票」放回可生成 —— 那个模块**不 import 任何
@@ -1547,9 +1548,9 @@ def _release_bank_rows(db: Session, voucher_ids: list[int]) -> None:
             row.review_voucher_id = None
             if row.status == STATUS_REVIEW:
                 row.status = STATUS_OPEN
-        rejected = [int(v) for v in (row.rejected_voucher_ids or [])
-                    if int(v) not in ids]
-        if rejected != list(row.rejected_voucher_ids or []):
+        rejected = [v for v in int_ids_of(row.rejected_voucher_ids)
+                    if v not in ids]
+        if row.rejected_voucher_ids != rejected:
             row.rejected_voucher_ids = rejected
 
 

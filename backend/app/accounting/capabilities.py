@@ -26,6 +26,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 
+from app.bankstatement.fields import object_of, text_list_of
 from app.core.deps import WRITE_ROLES, get_my_book, require_write
 from app.models.book import Book
 
@@ -496,8 +497,8 @@ def _statement_row_payload(row) -> dict:
         "purpose": row.purpose or "",
         "counterparty_name": row.counterparty_name or "",
         "counterparty_account": row.counterparty_account or "",
-        "extra": dict(row.extra or {}),
-        "problems": list(row.problems or []),
+        "extra": object_of(row.extra),
+        "problems": text_list_of(row.problems),
     }
 
 

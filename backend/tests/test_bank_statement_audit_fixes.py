@@ -90,8 +90,25 @@ def test_F26_用户动过的行都算必须保留():
     assert service._must_keep(_orm_row(plan_status=PLAN_MANUAL)) is True
     assert service._must_keep(_orm_row(status=STATUS_REVIEW)) is True
     assert service._must_keep(_orm_row(rejected_voucher_ids=[9])) is True
+    assert service._must_keep(_orm_row(rejected_voucher_ids=9)) is True
+    assert service._must_keep(_orm_row(rejected_voucher_ids="坏")) is False
     # 别的行照旧不保留（重建时按规则重算即可）
     assert service._must_keep(_orm_row()) is False
+
+
+def test_对账能力快照容错脏JSON字段():
+    from app.accounting import capabilities
+
+    row = SimpleNamespace(
+        seq=1, tx_date=None, tx_time="", direction="IN", amount=D("1"),
+        balance=D("1"), summary="", purpose="", counterparty_name="",
+        counterparty_account="", extra="坏", problems=123,
+    )
+
+    payload = capabilities._statement_row_payload(row)
+
+    assert payload["extra"] == {}
+    assert payload["problems"] == []
 
 
 # ----------------------------------------------------------------------
@@ -303,6 +320,27 @@ def test_F26_重解析保留人工科目与判否记录(db, book, admin_user, st
     assert fresh.review_voucher_id == voucher.id
     assert fresh.rejected_voucher_ids == [voucher.id], "判过「不是同一笔」的记录被抹掉了"
     assert [item.subject_id for item in fresh.plan_subjects] == [subjects["560202"].id]
+
+
+def test_F26_重解析容错标量判否编号(db, book, admin_user, store, subjects,
+                                    make_voucher):
+    cash = _add_cash(db, book)
+    uploaded = _upload(db, book, admin_user, cash)
+    row = _first_row(db, uploaded["id"])
+    voucher = make_voucher("2026-09-15",
+                           dr=[("560202", D("1"), "占位")],
+                           cr=[("1001", D("1"), "占位")])
+    row.rejected_voucher_ids = voucher.id
+    db.flush()
+    seq = row.seq
+
+    service.reparse_statement(db, book.id, uploaded["id"])
+
+    fresh = db.scalar(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"],
+        BankStatementRow.seq == seq))
+    assert fresh is not None
+    assert fresh.rejected_voucher_ids == [voucher.id]
 
 
 def test_F27_重解析刷新期初余额(db, book, admin_user, store, subjects):

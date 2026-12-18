@@ -225,6 +225,31 @@ def test_判不是同一笔_回到可制证且不再反复报(db, book, admin_us
         "判过「不是同一笔」之后，这一行该回到可制证清单里")
 
 
+def test_判不是同一笔_容错脏拒绝编号(db, book, admin_user, subjects, store):
+    """历史判否编号若是坏数组，仍要把这次否掉的凭证记进去。"""
+    cash = _cash(db, book)
+    statement = _upload(db, book, admin_user, cash,
+                        [("2026-09-28", "872100.00", None, "杨育军")])
+    rows = service.list_rows(db, book.id, statement["id"])
+    _prepare(db, book, statement, rows[0], subjects)
+    make_voucher = _voucher_factory(db, book, admin_user)
+    make_voucher(date(2026, 9, 18),
+                 dr=[(cash.id, D("872100.00"), "发票日付款")],
+                 cr=[(subjects["560301"].id, D("872100.00"), "发票日付款")])
+    plan = service.plan_vouchers(db, book.id, statement["id"])
+    candidate = plan["review"][0]["review_candidate"]
+    row = db.get(BankStatementRow, rows[0]["id"])
+    row.rejected_voucher_ids = ["坏编号", None]
+    db.flush()
+
+    result = service.dismiss_row_review(
+        db, book.id, rows[0]["id"], candidate["voucher_id"])
+
+    assert result["rejected_voucher_ids"] == [candidate["voucher_id"]]
+    db.refresh(row)
+    assert row.rejected_voucher_ids == [candidate["voucher_id"]]
+
+
 def test_判不是同一笔_钱仍然只记一次(db, book, admin_user, subjects, store):
     """放行之后正常制证 —— 账上那笔是**另一笔**钱，该记还是要记。"""
     cash = _cash(db, book)
