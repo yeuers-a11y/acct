@@ -422,6 +422,27 @@ def _plan_payload(book, **extra):
     }
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("start_label", "0000-01"), ("end_label", "3000-01")],
+)
+def test_规则起止年月遵守执行年份范围(
+        periodic, client, auth, book, field, value):
+    response = client.post(
+        periodic + "/rules",
+        headers=auth,
+        json=_rule_payload(book, **{field: value}),
+    )
+
+    assert response.status_code == 422, response.text
+    assert "年份要在 1970 到 2999 之间" in response.text
+
+
+@pytest.mark.parametrize("label", ["1970-01", "2999-12"])
+def test_规则起止年月保留合法边界(label):
+    assert plugin._label(label, "起始年月") == label
+
+
 def test_规则列表容错脏分录(periodic, client, auth, db, book):
     from app.models.periodic import PeriodicRule
 

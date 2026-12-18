@@ -67,6 +67,9 @@ RULES_VERSION = "periodic-v1"
 
 START_LABEL_RE = re.compile(r"(\d{4})-(\d{1,2})")
 
+PERIODIC_YEAR_MIN = 1970
+PERIODIC_YEAR_MAX = 2999
+
 MAX_RULES = 200
 MAX_PLANS = 100
 MAX_PERIODS = 120
@@ -202,7 +205,7 @@ def _year_month(payload):
         _fail("年月格式不正确")
     if not 1 <= month <= 12:
         _fail("月份要在 1 到 12 之间")
-    if not 1970 <= year <= 2999:
+    if not PERIODIC_YEAR_MIN <= year <= PERIODIC_YEAR_MAX:
         _fail("年份超出合理范围")
     return year, month
 
@@ -430,6 +433,9 @@ def _label(raw, title):
     year, month = int(match.group(1)), int(match.group(2))
     if not 1 <= month <= 12:
         _fail("%s的月份要在 1 到 12 之间" % title)
+    if not PERIODIC_YEAR_MIN <= year <= PERIODIC_YEAR_MAX:
+        _fail("%s的年份要在 %s 到 %s 之间"
+              % (title, PERIODIC_YEAR_MIN, PERIODIC_YEAR_MAX))
     return "%04d-%02d" % (year, month)
 
 
