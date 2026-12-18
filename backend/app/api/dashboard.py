@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.accounting import dashboard as svc
 from app.accounting.years import resolve_year
 from app.api.schemas import YearInt
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
 from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_my_book
 from app.core.money import MONEY_ROUNDING, money_str
@@ -130,6 +131,9 @@ def _parse_period(period: Optional[str]) -> Optional[tuple[int, int]]:
     给不出来的（空、格式不对、月份越界）一律 None —— 退回「最后一个有凭证的
     期间」，不报 400：工作台的这一屏只是看数，顶栏传什么它都能给一屏数，
     比一个红框更像正常工作。
+
+    年度也走同一套账务边界；否则 ``10000-01`` 会被当成一个真的年度去查，
+    工作台反而给出一张没有会计期间的空白页。
     """
     if not period:
         return None
@@ -137,6 +141,8 @@ def _parse_period(period: Optional[str]) -> Optional[tuple[int, int]]:
         y, m = period.split("-")
         year, month = int(y), int(m)
     except (ValueError, AttributeError):
+        return None
+    if not (ACCOUNTING_YEAR_MIN <= year <= ACCOUNTING_YEAR_MAX):
         return None
     return (year, month) if 1 <= month <= 12 else None
 

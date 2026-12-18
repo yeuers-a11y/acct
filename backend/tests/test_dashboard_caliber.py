@@ -117,7 +117,11 @@ def test_parse_period_bad_input_falls_back_to_none():
 
     工作台只是看数：顶栏传了个认不出的值，给一屏数比给一个红框有用。
     """
-    for bad in (None, "", "2026", "2026-3x", "2026-13", "2026-00", "-2026-03"):
+    for bad in (
+        None, "", "2026", "2026-3x", "2026-13", "2026-00", "-2026-03",
+        "0-01", "26-03", "1899-12", "10000-01",
+        "999999999999999999999-01",
+    ):
         assert _parse_period(bad) is None, bad
 
 
@@ -317,6 +321,15 @@ def test_不传月份时退回最后一个有凭证的期间(db, client, auth, b
     assert d["kpi"]["period"] == "2026-05"
     assert d["kpi"]["ytd"]["income"] == "7000.00"
     assert d["balance"]["period"] == "2026-05"
+
+
+def test_越界期间的年度也退回最后一个有凭证的期间(
+    db, client, auth, book, make_voucher,
+):
+    _seed(book, make_voucher)
+    d = _get(client, auth, book, period="10000-01")
+    assert d["year"] == 2026
+    assert d["kpi"]["period"] == "2026-05"
 
 
 def test_选中没有凭证的月份_显示这个月而不是偷偷换回上个月(
