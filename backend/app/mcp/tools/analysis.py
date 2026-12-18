@@ -71,6 +71,7 @@ from app.mcp.tools.base import (
     BookRefs,
     DbId,
     Period as PeriodParam,
+    Year,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -644,7 +645,7 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
 def income_expense_trend(
     ctx: Context,
     book: BookRef,
-    year: Annotated[Optional[int], Field(description="会计年度（默认账套当前在记年度）")] = None,
+    year: Year = None,
     granularity: Annotated[str, Field(
         description="汇总粒度：month/quarter/year（默认 month）",
         json_schema_extra={"enum": ["month", "quarter", "year"]},

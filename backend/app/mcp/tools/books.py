@@ -47,6 +47,7 @@ from app.mcp.schemas import (
 from app.mcp.tools.base import (
     BookRef,
     LooseText,
+    Year,
     _apply_statement_timeout,
     add_readonly_tool,
     add_write_tool,
@@ -57,6 +58,7 @@ from app.mcp.tools.base import (
     resolve_book,
     resolve_book_with_link,
 )
+from app.mcp.years import checked_year
 from app.models import (
     BankStatement,
     BankStatementRow,
@@ -532,6 +534,7 @@ def build_book_overview_payload(
 ) -> dict[str, Any]:
     """构造一站式账套总览载荷（供 ``get_book_overview`` 与 MCP Resources 共用）。"""
     db = tc.db
+    year = checked_year(year) if year is not None else None
     book_id = book.id
     if include is None:
         sections = list(_VALID_OVERVIEW_SECTIONS)
@@ -707,7 +710,7 @@ def list_books(
 def get_book_overview(
     ctx: Context,
     book: BookRef,
-    year: Annotated[Optional[int], Field(description="periods 板块的年度筛选（不传返回全部年度期间）")] = None,
+    year: Year = None,
     include: Annotated[Optional[list[str]], Field(
         description="按需选择板块：context / periods / fund_sources（不传返回全部三块）"
     )] = None,

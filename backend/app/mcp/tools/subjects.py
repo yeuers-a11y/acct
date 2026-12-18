@@ -43,6 +43,7 @@ from app.mcp.tools.base import (
     paging_block,
     resolve_book,
 )
+from app.mcp.years import checked_year
 from app.models import BookYear, Period as PeriodModel, Subject, UserBook, Voucher
 
 _DIRECTION_ALIASES = {
@@ -186,6 +187,7 @@ def find_subjects(
     page_size: DetailPageSize = DETAIL_PAGE_SIZE,
 ) -> FindSubjectsResult:
     tc = current_tool_context(ctx)
+    year = checked_year(year) if year is not None else None
     db = tc.db
     want_category = _normalize_category(category)
     want_direction = _normalize_direction(direction)

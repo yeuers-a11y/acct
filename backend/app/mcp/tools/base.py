@@ -53,6 +53,7 @@ from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal
 from app.mcp.errors import McpAuthError, McpError, to_mcp_error
 from app.mcp.memo import forget_session_memo
+from app.mcp.years import YEAR_MAX, YEAR_MIN
 
 log = logging.getLogger("cwq")
 
@@ -130,8 +131,10 @@ PeriodCode = Period
 DateStr = Annotated[Optional[str], Field(
     description="日期 YYYY-MM-DD")]
 Year = Annotated[Optional[int], Field(
+    ge=YEAR_MIN, le=YEAR_MAX,
     description="会计年度（默认账套当前在记年度）")]
 RequiredYear = Annotated[int, Field(
+    ge=YEAR_MIN, le=YEAR_MAX,
     description="会计年度（必填）")]
 Page = Annotated[int, Field(
     description="页码（从 1 起）")]

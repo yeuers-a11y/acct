@@ -39,6 +39,7 @@ from app.core.money import money_str as _money_str
 from app.ledger.cache import cache_for
 from app.ledger.engine import orient as _orient
 from app.mcp.memo import SESSION_MEMO_KEY, session_memo
+from app.mcp.years import checked_year
 from app.models import Book, Period, Subject, Voucher
 
 #: 科目类别的中文映射。**以 ``api/subjects.py`` 为准** —— 那是界面上显示的
@@ -116,7 +117,7 @@ def resolve_year(db: Session, book: Book, year: Optional[int]) -> int:
     2026 年建的账补录 2025 年的分录时，「本年」算的也应该是 2026。
     """
     if year is not None:
-        return int(year)
+        return checked_year(year)
     # 「最近一期有凭证的期间」的年度 —— 与 ``current_accounting_year`` 的
     # ``max(period.year) JOIN voucher`` 同一个答案（``ord`` 与年月同序），
     # 但与 :func:`current_period` 共用同一次查询（会话内只查一次）。

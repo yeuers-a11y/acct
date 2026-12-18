@@ -78,6 +78,7 @@ from app.mcp.tools.base import (
     DateStr,
     LooseText,
     OptionalBookRef,
+    Year,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -86,6 +87,7 @@ from app.mcp.tools.base import (
     resolve_book,
     resolve_books,
 )
+from app.mcp.years import checked_year
 from app.models import (
     BankStatement,
     BankStatementRow,
@@ -1543,7 +1545,7 @@ def global_search(
     book: OptionalBookRef = None,
     books: BookRefs = None,
     book_keyword: Annotated[LooseText, Field(description="按账套名/公司名/别名模糊收窄范围")] = None,
-    year: Annotated[Optional[int], Field(description="限定单个年度（不传跨全部年度）")] = None,
+    year: Year = None,
     from_date: DateStr = None,
     to_date: DateStr = None,
     scopes: Annotated[Optional[list[str]], Field(description="扫描维度：books/subjects/vouchers/bank/invoices")] = None,
@@ -1552,6 +1554,7 @@ def global_search(
     """跨账套、跨年度、跨实体的一站式模糊定位。"""
     tc = current_tool_context(ctx)
     db = tc.db
+    year = checked_year(year) if year is not None else None
 
     date_from = from_date
     date_to = to_date
