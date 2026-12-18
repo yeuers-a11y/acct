@@ -102,11 +102,13 @@ t('切回开票时间时把日期存成空串（删键删不掉的）', () => {
 t('入账时间保存期间，二次事件先被挡在本地覆盖之前', () => {
   for (const name of ['setBookDateMode', 'setBookDate']) {
     const src = fnSource(name)
-    const guard = src.indexOf('savingDateId.value !== null')
+    const guard = src.indexOf('batchMutationBusy.value')
     const mutate = src.indexOf('ensureOverride(row)')
     assert.ok(guard >= 0 && guard < mutate, `${name} 在检查保存锁之前就改了界面状态`)
     assert.match(src, /!store\.canWrite/)
   }
+  // 批级变更锁必须把「这张正在保存」算进去，否则两道判据会漏掉它
+  assert.match(VIEW, /const batchMutationBusy = computed\(\(\) => \([\s\S]{0,300}?savingDateId\.value !== null/)
 })
 
 console.log(fail === 0 ? '\n全部通过' : `\n${fail} 条没过`)

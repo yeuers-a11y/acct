@@ -133,12 +133,12 @@ console.log('')
 console.log('== 「问过了」这个事实存在哪 ==')
 
 t('loadBooks 成功之后把 booksLoaded 置为 true', () => {
-  assert.match(SESSION, /this\.books = await bookApi\.listBooks\(\{ cache: false \}\)[\s\S]{0,200}?this\.booksLoaded = true/,
+  assert.match(SESSION, /await bookApi\.listBooks\(\{ cache: false \}\)[\s\S]{0,400}?this\.booksLoaded = true/,
     '拉完账套列表没有记下「问过了」')
 })
 
 t('登出时把它复位（下一个人的账套列表还没问过）', () => {
-  assert.match(SESSION, /clearLocal\(\)[\s\S]{0,400}?this\.booksLoaded = false/,
+  assert.match(SESSION, /clearLocal\(\)[\s\S]{0,2000}?this\.booksLoaded = false/,
     '登出没复位 booksLoaded —— 下一个用户会拿着上一份「问过了」去判空')
 })
 

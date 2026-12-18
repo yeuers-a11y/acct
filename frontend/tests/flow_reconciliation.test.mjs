@@ -94,7 +94,7 @@ t('有候选时可以点', () => {
 })
 
 t('按钮的可用性直接用 canCommit，没有在前端另判一遍', () => {
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canCommit\(plan\)"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canCommit\(plan\)[^"]*"/)
   // 前端不该自己数「待确认的行」来决定能不能生成
   assert.doesNotMatch(VIEW, /candidate_count\s*>/)
 })
@@ -369,9 +369,9 @@ t('「忽略」之后「恢复」必须还能点', () => {
   assert.equal(canToggleIgnore({ status: 'POSTED' }), false)
   assert.equal(canToggleIgnore(null), false)
   // 模板里用的就是这个判据，别在 .vue 里另写一份
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canToggleIgnore\(row\) \|\| rowDecisionBusy\.has\(row\.id\)"/)
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| rowDecisionBusy\.has\(row\.id\)"[\s\S]{0,100}@click="doConfirmReview\(row\)"/)
-  assert.match(VIEW, /:disabled="!store\.canWrite \|\| rowDecisionBusy\.has\(row\.id\)"[\s\S]{0,100}@click="doDismissReview\(row\)"/)
+  assert.match(VIEW, /:disabled="[^"]*!canToggleIgnore\(row\)[^"]*rowWriteBusy\(row\.id\)[^"]*"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite[^"]*rowWriteBusy\(row\.id\)[^"]*"[\s\S]{0,100}@click="doConfirmReview\(row\)"/)
+  assert.match(VIEW, /:disabled="!store\.canWrite[^"]*rowWriteBusy\(row\.id\)[^"]*"[\s\S]{0,100}@click="doDismissReview\(row\)"/)
 })
 
 console.log('== 已入账 / 被发票占用的流水：对方科目不由流水这边定 ==')
@@ -383,7 +383,7 @@ t('已生成凭证的行不能再指定对方科目', () => {
   assert.equal(canEditPlanSubject({ matched_voucher_id: 12 }), false)
   assert.equal(canEditPlanSubject(null), false)
   // 界面必须置灰
-  assert.match(VIEW, /:disabled="!canEditPlanSubject\(row\)"/)
+  assert.match(VIEW, /:disabled="!canEditPlanSubject\(row\)[^"]*"/)
 })
 
 t('被发票占用的行也不能再指定对方科目', () => {

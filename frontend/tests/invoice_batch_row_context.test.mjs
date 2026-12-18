@@ -76,10 +76,18 @@ function makeRowHarness() {
     isIgnored: (row) => !!state.overrides[row.id]?.ignored,
     mergeBatchPayload(payload) { calls.merges.push(payload) },
   }
+  state.batchMutationBusy = {
+    get value() {
+      return state.previewing.value
+        || state.ignoringId.value !== null
+        || state.reparsingId.value !== null
+        || state.savingDateId.value !== null
+    },
+  }
   const functions = new Function('deps', `
     const {
       store, batch, overrides, savingDateId, ignoringId, reparsingId, previewing,
-      ElMessage, overridePayload, ensureOverride, isIgnored, mergeBatchPayload,
+      batchMutationBusy, ElMessage, overridePayload, ensureOverride, isIgnored, mergeBatchPayload,
       invoiceApi,
     } = deps
     let previewSeq = 0

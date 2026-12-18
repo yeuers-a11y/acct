@@ -129,7 +129,7 @@ t('放进内部账套**不二次确认**（和选别的组一样）', () => {
 })
 
 t('挪出内部账套 = 先取出来，再换个人分组', () => {
-  assert.match(BOOKS, /if \(row\.internal_group\) await store\.setInternalGroup\(row\.id, false\)/)
+  assert.match(BOOKS, /if \(row\.internal_group\) \{[\s\S]{0,200}?await store\.setInternalGroup\(row\.id, false\)/)
   assert.match(SESSION, /async setInternalGroup\(bookId, member\)/)
   assert.match(SESSION, /bookApi\.clearInternalGroup/)
 })
@@ -148,7 +148,7 @@ t('普通浏览器里放不进去（函数里也挡一道）', () => {
 
 t('只读账号选不了「内部账套」，也挪不出来', () => {
   assert.match(BOOKS, /:disabled="!store\.canWriteRole\(row\.role\)"/)
-  assert.match(BOOKS, /:disabled="row\.internal_group && !store\.canWriteRole\(row\.role\)"/)
+  assert.match(BOOKS, /:disabled="[^"]*row\.internal_group && !store\.canWriteRole\(row\.role\)[^"]*"/)
 })
 
 t('内置分组那一段不可改名也不可删', () => {

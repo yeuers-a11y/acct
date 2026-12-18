@@ -188,7 +188,7 @@ const FLOAT_MONEY = /toLocaleString\s*\([^)]*?(?:minimumFractionDigits|maximumFr
  *
  * 指纹是**两样东西同时在场**：
  *   · 角分的两位补零 —— ``padStart(2, …)`` / ``padStart(MAX_DEC_DIGITS, …)``；
- *   · 分位换算       —— ``/ 100`` 或 ``% 100``。
+ *   · 分位换算       —— ``/ 100n`` 或 ``% 100``。
  *
  * **为什么必须是「同时」**：单看 ``padStart(2, '0')`` 会把日期时间的补零
  * 全拖进来 —— ``utils/datetime.js``、``SchedulerTasks.vue``、
@@ -197,7 +197,10 @@ const FLOAT_MONEY = /toLocaleString\s*\([^)]*?(?:minimumFractionDigits|maximumFr
  * 金额文字的特征不是「补零」，是「补零 **且** 在做分位换算」。
  */
 const CENT_PAD = /padStart\s*\(\s*(?:2|MAX_DEC_DIGITS)\s*[,)]/
-const CENT_DIV = /(?:\/\s*100n?\b|%+\s*100n?\b)/
+// 只认整数分的分位换算（BigInt 除法 100n 或取余 100），不认普通的
+// ``/ 100`` —— 毫秒耗时换算（如 datetime.js 的 ``ms / 100``）也会长这样，
+// 但它与金额无关。
+const CENT_DIV = /(?:\/\s*100n\b|%+\s*100n?\b)/
 
 /**
  * 形态三：千分位插入。

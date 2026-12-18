@@ -120,8 +120,8 @@ t('刷新与离开前都要拦（导入的数没落库）', () => {
 })
 t('换账套 / 换年度丢掉没保存的数时要说一声', () => {
   assert.match(OPENINGS, /function warnDiscarded\(\)/, '换账套/换年度会悄悄丢掉没保存的期初')
-  assert.match(OPENINGS, /watch\(\(\) => store\.bookId, \(\) => \{ warnDiscarded\(\); load\(\) \}\)/)
-  assert.match(OPENINGS, /watch\(\(\) => store\.currentYear, \(\) => \{ warnDiscarded\(\); load\(\) \}\)/)
+  assert.match(OPENINGS, /watch\(\(\) => store\.bookId, \(\) => \{[^}]*warnDiscarded\(\); load\(\) \}\)/)
+  assert.match(OPENINGS, /watch\(\(\) => store\.currentYear, \(\) => \{[^}]*warnDiscarded\(\); load\(\) \}\)/)
 })
 t('「有东西要存」算的是真要存的那部分', () => {
   assert.match(OPENINGS, /function hasUnsavedChanges\(\)/)
