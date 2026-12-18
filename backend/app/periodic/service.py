@@ -133,7 +133,7 @@ def _db_id(value, label: str = "编号") -> int:
         _fail("%s无效。" % label)
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fail("%s无效。" % label)
     if not 1 <= number <= DB_INT_MAX:
         _fail("%s超出有效范围。" % label)
@@ -201,7 +201,7 @@ def _year_month(payload):
     try:
         year = int(raw_year) if raw_year not in (None, "") else today.year
         month = int(raw_month) if raw_month not in (None, "") else today.month
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fail("年月格式不正确")
     if not 1 <= month <= 12:
         _fail("月份要在 1 到 12 之间")
@@ -382,7 +382,7 @@ def _clean_rule(payload, existing=None):
     day = payload.get("day_of_month")
     try:
         day = int(day)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fail("请填写凭证日期（每月 1 到 31 号）")
     if not 1 <= day <= 31:
         _fail("凭证日期要在每月 1 到 31 号之间")
@@ -935,7 +935,7 @@ def _amort_periods(row):
     """计划分几期摊完。"""
     try:
         return max(0, int(row.get("period_count") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -985,7 +985,7 @@ def _clean_plan(payload):
     total = _decimal(payload.get("total_amount"))
     try:
         periods = int(payload.get("period_count"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fail("请填写摊销期数")
     if not 1 <= periods <= MAX_PERIODS:
         _fail("摊销期数要在 1 到 %d 之间" % MAX_PERIODS)
@@ -997,7 +997,7 @@ def _clean_plan(payload):
         _fail("请填写起始年月（第一期摊在哪个月）")
     try:
         day = int(payload.get("day_of_month"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fail("请填写凭证日期（每月 1 到 31 号）")
     if not 1 <= day <= 31:
         _fail("凭证日期要在每月 1 到 31 号之间")
@@ -1535,7 +1535,7 @@ def register(registrar):
         if raw_day not in (None, ""):
             try:
                 day = int(raw_day)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 _fail("凭证日期格式不正确")
             if not 1 <= day <= 31:
                 _fail("凭证日期要在每月 1 到 31 号之间")

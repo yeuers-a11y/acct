@@ -443,6 +443,35 @@ def test_规则起止年月保留合法边界(label):
     assert plugin._label(label, "起始年月") == label
 
 
+@pytest.mark.parametrize(
+    ("converter", "payload"),
+    [
+        (plugin._db_id, float("inf")),
+        (plugin._year_month, {"year": float("inf"), "month": 1}),
+        (plugin._clean_rule, {
+            "name": "无穷日期", "day_of_month": float("inf"), "entries": [],
+        }),
+        (plugin._clean_plan, {
+            "name": "无穷期数", "total_amount": "100",
+            "period_count": float("inf"), "start_label": "2026-01",
+            "day_of_month": 1, "debit_code": "560207",
+            "credit_code": "1002",
+        }),
+    ],
+)
+def test_周期记账拒绝无穷数值(converter, payload):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        converter(payload)
+
+    assert caught.value.status_code == 422
+
+
+def test_脏台账中的无穷摊销期数按零处理():
+    assert plugin._amort_periods({"period_count": float("inf")}) == 0
+
+
 def test_规则列表容错脏分录(periodic, client, auth, db, book):
     from app.models.periodic import PeriodicRule
 
