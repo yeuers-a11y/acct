@@ -10,6 +10,61 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-18 · 生产机 43.138.178.174（MCP 参数归一、零命中线索与提案笔误容忍）`b789c2f`
+
+**上的是什么**：宿主整包，HEAD `b789c2f50100f8745bd86ea03a3bb8b9f842662d`（线上被替换的是 `42db9a994078`）。
+自 `42db9a99` 起累计 6 个提交（含 1 条上一趟的流水记录提交）、29 个文件、+1745/−77，生产代码改动集中在后端 MCP 层：调用方实测修正（口径误读、说明字段名、回包冗余、纠错线索、跨年命中、说明一致性）；「意思唯一」的期间/日期/金额/粒度/方向写法自动归一；零命中时给出可执行线索与下一步；提案入参里意思唯一的笔误直接归一，无法归一时报错给出下一步。
+**无 schema 迁移**（`0092_sharedcard_alloc_row_index (head)` 保持不变，迁移为空操作），`requirements.lock` 与 `deploy/` 未变（`deploy.sh` 仍为 `14a1eaed335a`，与现网一致）；前端源码未改，静态产物内容哈希与上一版一致。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| GitHub Actions CI（run `50313019448`） | **6 / 6 全绿** | docs / 后端全量 / docker / 发布脚本 / 前端 / 构建可部署产物 |
+| 后端全量 pytest（CI） | **6068 passed / 21 skipped** | 不加 `-k` / `-m`，护栏与用例数下限闸门均通过 |
+| 前端 `node --test`（CI） | **515 passed / 0 failed** | 测试文件发现数闸门与静态自检通过；`vite build` 通过（2130 modules，9.71s） |
+| `deploy/tests/test_deploy.sh`（CI） | **365 passed / 0 failed** | 另有 nginx 配置校验 82 passed / 0 failed |
+| `docker build` + 镜像内断言（CI） | **通过** | 镜像可构建且迁移文件在镜像里 |
+| `tools/check-artifact-clean.py`（CI） | **通过** | 构建可部署产物后执行洁净性检查 |
+| 目标机 `sha256sum --check` | **3 个 OK** | 本地与目标机各校验一次；CI 产物五个文件 |
+| 部署脚本与产物同版 | **通过** | 产物内 `deploy.sh` sha256 `14a1eaed335a…`，与现网一致 |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-b789c2f50100.log`，退出码文件 `/root/deploy-b789c2f50100.exit` |
+
+### 投放与发布
+
+产物来自 CI `build-artifacts`（run `50313019448`），5 个文件投放
+`/root/cwq-release-b789c2f50100/artifact/`；发布脚本 `setsid` 脱离 SSH 会话执行，
+`APP_DIR=/www/wwwroot/acct.xins.live`、`BACKUP_DIR=/www/wwwroot/acct.xins.live/backups`、
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`。
+
+- 备份现网到 `.releases/20261218-224256`（数据库 dump `284148` 行）；依赖不变，venv 未改写。
+- 迁移为空操作，schema 保持 `0092_sharedcard_alloc_row_index (head)`；启动预检通过。
+- 静态资源上传 OSS：180 个已存在全部跳过（0 上传）；边缘缓存校正 180 个带 ACAO，0 个异常。
+- 前端 `dist -> releases/dist-b789c2f50100-20261218-224256`；重启后 `/api/health` 应答正常。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `cwq-api.socket` | `active` / `active`；`NRestarts=0` |
+| `/api/health`（本机与 `https://acct.xins.live`） | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 源站 `runtime-config.js` 的 `version` | `b789c2f50100` |
+| `frontend/dist` 指向 | `releases/dist-b789c2f50100-20261218-224256` |
+| Alembic 当前版本 | `0092_sharedcard_alloc_row_index (head)` |
+| 站点首页 `https://acct.xins.live/` | HTTP 200 |
+| 入口 `index-CJsgwp4D.js` | 源站与 CDN sha256 一致（`5f3c2481…fd5ae0`，与上一版相同） |
+| 入口 `index-JUbNmAXS.css` | 源站与 CDN sha256 一致（`f8ada178…bd0176`，与上一版相同） |
+| `POST /api/mcp` | `401`（源站可达、未授权请求被拒） |
+| 重启后 `api.err.log` 末 50 行 | error / traceback / exception **0 行** |
+| 重启后 `journalctl -u cwq-api -p warning` | 无条目 |
+
+### 已知问题 / 待办
+
+- 生产只做了只读探针与服务健康检查，未在生产账套执行 MCP 写操作；参数归一与提案写入路径的正确性由 CI 全量自动化用例覆盖。
+- 无新增已知问题。
+
+---
+
 ---
 
 ## 2026-12-18 · 生产机 43.138.178.174（前端测试契约对齐，恢复 CI 全绿并发布）`42db9a9`
