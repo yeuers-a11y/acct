@@ -112,6 +112,20 @@ def _error(payload) -> dict:
 
 # --------------------------------------------------------------------- 权限
 
+@pytest.mark.parametrize("period", ["0000-01", "1899-12", "2026-13"])
+def test_提案期间守卫拒绝非法年月(
+        client, book, subjects, proposal_token, period):
+    body = _payload(book, subjects)
+    body.pop("period_code")
+    body["period"] = period
+
+    status, payload = call_tool(
+        client, proposal_token, "propose_voucher_changes", body)
+
+    assert status == 200, status
+    assert _error(payload)["code"] == "bad_request", payload
+
+
 def test_能力位被置回关闭时拒绝且不落提案(client, auth, admin_user, book,
                                       subjects, proposals_on):
     """能力位仍是服务端的一道闸：被置回 ``FALSE`` 的令牌 ⇒ ``forbidden``，

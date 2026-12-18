@@ -33,6 +33,10 @@ from typing import Annotated, Any, Optional, Union
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from app.core.accounting_years import (
+    ACCOUNTING_YEAR_MAX,
+    ACCOUNTING_YEAR_MIN,
+)
 from app.core.config import settings
 from app.mcp.auth import (require_accounting_propose_capability,
                           require_propose_capability)
@@ -51,7 +55,7 @@ from app.mcp.tools.base import (
     resolve_book,
 )
 
-_PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_PERIOD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
 #: 「动作」的三种取值。**这是提案的载荷取值，不是写函数名** ——
 #: 提案领域层按它区分「新增一张」「修改一张」与「删除一张」。
@@ -239,8 +243,13 @@ def propose_voucher_changes(
     require_propose_capability(tc.db, tc.principal)
     if not operations:
         raise McpBadRequest("operations 至少包含 1 个动作")
-    if period is not None and not _PERIOD_RE.match(period.strip()):
-        raise McpBadRequest("period 必须是 YYYY-MM（如 2026-08）")
+    if period is not None:
+        matched = _PERIOD_RE.match(period.strip())
+        if (not matched
+                or not ACCOUNTING_YEAR_MIN <= int(matched.group(1)) <= ACCOUNTING_YEAR_MAX):
+            raise McpBadRequest(
+                f"period 必须是 YYYY-MM，且在 {ACCOUNTING_YEAR_MIN} 到 "
+                f"{ACCOUNTING_YEAR_MAX} 年之间（如 2026-08）")
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
     api = _proposal_api()

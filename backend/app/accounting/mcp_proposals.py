@@ -55,6 +55,10 @@ from app.accounting.vouchers import (create_voucher,
                                      update_voucher, validate_new_voucher,
                                      version_token, _validate_entries,
                                      VoucherNumberAllocator)
+from app.core.accounting_years import (
+    ACCOUNTING_YEAR_MAX,
+    ACCOUNTING_YEAR_MIN,
+)
 from app.core.config import settings
 from app.core.db import SessionLocal, begin_repeatable_read
 from app.core.deps import DB_INT_MAX, is_read_only, normalize_role
@@ -103,7 +107,19 @@ PROPOSAL_TTL_MINUTES = 30
 SIMILAR_WINDOW_DAYS = 7
 
 #: ``YYYY-MM``。
-_PERIOD_CODE = re.compile(r"^(\d{4})-(\d{2})$")
+_PERIOD_CODE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+def _parse_period_code(value: str) -> tuple[int, int]:
+    matched = _PERIOD_CODE.match(value or "")
+    if not matched:
+        raise ValueError("period_code 必须是 YYYY-MM")
+    year, month = int(matched.group(1)), int(matched.group(2))
+    if not ACCOUNTING_YEAR_MIN <= year <= ACCOUNTING_YEAR_MAX:
+        raise ValueError(
+            f"period_code 的年度必须在 {ACCOUNTING_YEAR_MIN} 到 "
+            f"{ACCOUNTING_YEAR_MAX} 之间")
+    return year, month
 
 
 # --------------------------------------------------------------------- 错误
@@ -241,7 +257,8 @@ class ProposalIn(BaseModel):
     book_id: int = Field(ge=1, le=DB_INT_MAX)
     #: 提案范围**均可省略**：都不给时按每条操作的日期（或原凭证所在期）自动落期，
     #: **支持跨年度**批量修改；显式给 ``year`` / ``period_code`` 时仍作为范围守卫。
-    year: Optional[int] = Field(default=None, ge=1900, le=9999)
+    year: Optional[int] = Field(
+        default=None, ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)
     period_code: Optional[str] = Field(default=None, max_length=16)
     idempotency_key: str = Field(min_length=1, max_length=128)
     reason: str = ""
@@ -273,10 +290,8 @@ class ProposalIn(BaseModel):
     @model_validator(mode="after")
     def _check_scope(self):
         if self.period_code:
-            matched = _PERIOD_CODE.match(self.period_code)
-            if not matched:
-                raise ValueError("period_code 必须是 YYYY-MM")
-            if self.year is not None and int(matched.group(1)) != self.year:
+            period_year, _month = _parse_period_code(self.period_code)
+            if self.year is not None and period_year != self.year:
                 raise ValueError(
                     f"period_code {self.period_code} 不在会计年度 {self.year} 里")
         return self
@@ -485,11 +500,8 @@ def _subject_map(db: Session, subject_ids, *, share_lock: bool = False) -> dict[
 
 
 def _period_of(db: Session, book_id: int, period_code: str) -> Period:
-    matched = _PERIOD_CODE.match(period_code or "")
-    if not matched:
-        raise ProposalInvalid("period_code 必须是 YYYY-MM")
-    year, month = int(matched.group(1)), int(matched.group(2))
     try:
+        year, month = _parse_period_code(period_code)
         # 找期间只有这一份实现（``accounting/util.py::find_period``）：
         # 同一句「不在本账套的会计期间范围内」不该再写一遍。
         return find_period(db, book_id, date(year, month, 1))
