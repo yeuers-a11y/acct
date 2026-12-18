@@ -74,6 +74,13 @@ def test_没有页脚标记时不当成有():
     assert pagination_marker("共2页 第5页") is None
 
 
+def test_极端或无效页脚数字不参与分页判断():
+    """超长数字不能触发整数转换异常；零页或零页码也不是分页证据。"""
+    assert pagination_marker("共" + "9" * 5000 + "页 第1页") is None
+    assert pagination_marker("共2页 第" + "9" * 5000 + "页") is None
+    assert pagination_marker("共0页 第0页") is None
+
+
 # ------------------------------------------------------------------ 合成
 
 

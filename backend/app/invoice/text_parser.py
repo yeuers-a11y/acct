@@ -1211,6 +1211,15 @@ _AMOUNT_WARNING_PREFIX = "金额校验未通过"
 #: 票面自己说这几页是同一张票。
 _PAGINATION_RE = re.compile(r"共\s*(\d+)\s*页")
 
+_PAGINATION_MAX_DIGITS = 6
+
+
+def _pagination_number(digits: str) -> int | None:
+    """页脚里的页数或页码；与发票 ``page_span`` 入库口径一样最多六位。"""
+    if len(digits) > _PAGINATION_MAX_DIGITS:
+        return None
+    return int(digits)
+
 
 def pagination_marker(text: str) -> tuple[int, int] | None:
     """页脚上的「共N页 第M页」→ ``(总页数, 本页页码)``；没有就返回 None。
@@ -1221,12 +1230,14 @@ def pagination_marker(text: str) -> tuple[int, int] | None:
     total_match = _PAGINATION_RE.search(text or "")
     if not total_match:
         return None
-    total = int(total_match.group(1))
+    total = _pagination_number(total_match.group(1))
+    if total is None or total < 1:
+        return None
     page_match = re.search(r"第\s*(\d+)\s*页", text or "")
     if not page_match:
         return None
-    page = int(page_match.group(1))
-    if page > total:
+    page = _pagination_number(page_match.group(1))
+    if page is None or page < 1 or page > total:
         return None
     return total, page
 
