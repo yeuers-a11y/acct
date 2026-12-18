@@ -46,7 +46,7 @@ from __future__ import annotations
 import json
 import hashlib
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from typing import Annotated, Any
 
 from fastapi import Depends, File, HTTPException, Path, Query, Request, UploadFile
@@ -1286,11 +1286,16 @@ def cents(value):
         return None
     try:
         number = Decimal(str(value))
-    except (InvalidOperation, ValueError):
+        if not number.is_finite():
+            return None
+        scaled = number * 100
+        if scaled != scaled.to_integral_value():
+            return None
+        if abs(scaled) > Decimal("1e30"):
+            return None
+        return int(scaled)
+    except (DecimalException, ValueError, OverflowError):
         return None
-    if not number.is_finite() or number * 100 != (number * 100).to_integral_value():
-        return None
-    return int(number * 100)
 
 
 def money(value):
