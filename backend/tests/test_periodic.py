@@ -468,6 +468,43 @@ def test_周期记账拒绝无穷数值(converter, payload):
     assert caught.value.status_code == 422
 
 
+@pytest.mark.parametrize("amount", ["1e1000", "1e999999"])
+def test_周期记账拒绝超出量级的指数金额(amount):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        plugin._clean_rule({
+            "name": "超大金额",
+            "day_of_month": 1,
+            "entries": [
+                {"code": "560207", "direction": "DEBIT", "amount": amount},
+                {"code": "1002", "direction": "CREDIT", "amount": amount},
+            ],
+            "start_label": "2026-01",
+        })
+
+    assert caught.value.status_code == 422
+    assert "金额过大" in caught.value.detail
+
+
+def test_摊销计划拒绝超出量级的指数金额():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        plugin._clean_plan({
+            "name": "超大摊销",
+            "total_amount": "1e1000",
+            "period_count": 12,
+            "start_label": "2026-01",
+            "day_of_month": 1,
+            "debit_code": "560211",
+            "credit_code": "1801",
+        })
+
+    assert caught.value.status_code == 422
+    assert "金额过大" in caught.value.detail
+
+
 def test_脏台账中的无穷摊销期数按零处理():
     assert plugin._amort_periods({"period_count": float("inf")}) == 0
 

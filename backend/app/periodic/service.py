@@ -39,7 +39,7 @@
 
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from typing import Annotated
 
 from app.accounting.subject_code_locks import lock_subject_code_configuration
@@ -97,7 +97,10 @@ def _decimal(value):
     if isinstance(value, bool):
         raise HTTPException(422, "金额格式不正确")
     if isinstance(value, (int, float, Decimal)):
-        raw = Decimal(str(value))
+        try:
+            raw = Decimal(str(value))
+        except (DecimalException, ValueError):
+            raise HTTPException(422, "金额格式不正确")
     else:
         text = _text(value).replace(",", "").replace("，", "").replace("¥", "").replace("￥", "")
         text = text.replace("元", "").strip()
@@ -105,16 +108,20 @@ def _decimal(value):
             raise HTTPException(422, "金额不能为空")
         try:
             raw = Decimal(text)
-        except InvalidOperation:
+        except (DecimalException, ValueError):
             raise HTTPException(422, "金额「%s」不是有效数字" % text[:20])
     if not raw.is_finite():
         raise HTTPException(422, "金额必须是有限数字")
     if raw <= 0:
         raise HTTPException(422, "金额必须大于 0（费用支出为正数，方向由分录借贷决定）")
-    if raw != raw.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING):
-        raise HTTPException(422, "金额最多两位小数")
     if abs(raw) >= Decimal("1000000000"):
         raise HTTPException(422, "金额过大")
+    try:
+        rounded = raw.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING)
+    except (DecimalException, OverflowError):
+        raise HTTPException(422, "金额过大")
+    if raw != rounded:
+        raise HTTPException(422, "金额最多两位小数")
     return raw
 
 
