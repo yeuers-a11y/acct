@@ -52,6 +52,7 @@ from app.ledger.catalog import get_year_catalog
 from app.ledger.engine import ZERO, LedgerEngine
 from app.models import Book, Entry, Period, ReportCell, ReportCol, ReportRow, Subject, Voucher
 from app.models.book import book_first_ord, year_start_ord
+from app.reports.fields import object_of
 from app.reports.formula import (D, Evaluator, FormulaError, formula_guard,
                                  subject_calls, subject_codes)
 
@@ -623,7 +624,7 @@ def evaluate(
                 "indent": r.indent,
                 "bold": r.bold,
                 "hidden": r.hidden,
-                "style": r.style,
+                "style": object_of(r.style),
                 "cells": row_values,
             }
         )

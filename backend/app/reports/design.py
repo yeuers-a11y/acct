@@ -50,6 +50,7 @@ from app.core.deps import normalize_role
 from app.models import (Book, ReportCell, ReportCol, ReportRow, ReportTemplate,
                         SysUser, UserBook)
 from app.reports.evaluate import COL_KINDS, KIND_MEASURES, caliber_conflicts
+from app.reports.fields import object_of
 from app.reports.formula import (NON_FORMULA_KINDS, FormulaError, Parser,
                                  no_to_col, rewrite_refs)
 
@@ -291,7 +292,7 @@ def design_of(db: Session, tpl: ReportTemplate) -> dict:
                      "type": tpl.type, "remark": tpl.remark,
                      "is_builtin": tpl.is_builtin, "book_id": tpl.book_id},
         "rows": [{"row_no": r.row_no, "label": r.label, "indent": r.indent,
-                  "bold": r.bold, "hidden": r.hidden, "style": r.style or {}}
+                  "bold": r.bold, "hidden": r.hidden, "style": object_of(r.style)}
                  for r in rows],
         "cols": [{"col_no": c.col_no, "label": c.label, "kind": c.kind,
                   "hidden": c.hidden, "width": c.width} for c in cols],
@@ -494,7 +495,8 @@ def _rewrite_formulas(db: Session, template_id: int, *, row_shift=None, col_shif
 def _clone_skeleton(db: Session, src_id: int, dst_id: int) -> None:
     for r in db.scalars(select(ReportRow).where(ReportRow.template_id == src_id)).all():
         db.add(ReportRow(template_id=dst_id, row_no=r.row_no, label=r.label,
-                         indent=r.indent, bold=r.bold, hidden=r.hidden, style=r.style))
+                         indent=r.indent, bold=r.bold, hidden=r.hidden,
+                         style=object_of(r.style)))
     for c in db.scalars(select(ReportCol).where(ReportCol.template_id == src_id)).all():
         db.add(ReportCol(template_id=dst_id, col_no=c.col_no, label=c.label,
                          kind=c.kind, hidden=c.hidden, width=c.width))
@@ -741,6 +743,7 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
     if at <= 0:
         raise ReportDesignError("row_no 必须为正整数", status=400)
     row_indent = max(0, min(6, indent))
+    row_style = object_of(style)
 
     with _shift_rows(ctx.db, tpl.id, at, direction=+1):
         ctx.db.add(ReportRow(template_id=tpl.id, row_no=at,
@@ -748,7 +751,7 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
                              indent=row_indent,
                              bold=bold,
                              hidden=hidden,
-                             style=style or {}))
+                             style=row_style))
     shifted, _dropped = _rewrite_formulas(ctx.db, tpl.id, row_shift=(at, +1))
     # P3-09：插入一行会把下面所有行的公式引用整体挪一格 —— 口径跟着变了，
     # 所以「插了什么进去」必须进审计。
@@ -757,7 +760,7 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
         detail=_detail(ctx, f"在报表 {tpl.id} 第 {at} 行插入项目「{label}」"),
         before=None,
         after={"row_no": at, "label": label, "indent": row_indent,
-               "bold": bold, "hidden": hidden, "style": style or {},
+               "bold": bold, "hidden": hidden, "style": dict(row_style),
                "formulas_shifted": shifted})
     return {"ok": True, "row_no": at, "formulas_shifted": shifted}
 
@@ -801,7 +804,7 @@ def update_row(ctx: ReportCtx, tpl: ReportTemplate, row_no: int, *,
     # 快照里留的是同一个对象的话 before 会跟着一起变，前后就没有差异了。
     before = {"row_no": row_no, "label": row.label, "indent": row.indent,
               "bold": row.bold, "hidden": row.hidden,
-              "style": dict(row.style or {})}
+              "style": object_of(row.style)}
     if label is not None:
         row.label = label[:128]
     if indent is not None:
@@ -812,18 +815,18 @@ def update_row(ctx: ReportCtx, tpl: ReportTemplate, row_no: int, *,
         row.hidden = hidden
     if style is not None:
         if style_merge:
-            merged = dict(row.style or {})
-            for key, value in style.items():
+            merged = object_of(row.style)
+            for key, value in object_of(style).items():
                 if value is None:
                     merged.pop(key, None)
                 else:
                     merged[key] = value
             row.style = merged
         else:
-            row.style = style
+            row.style = object_of(style)
     after = {"row_no": row_no, "label": row.label, "indent": row.indent,
              "bold": row.bold, "hidden": row.hidden,
-             "style": dict(row.style or {})}
+             "style": object_of(row.style)}
     if before != after:
         # detail 要说清**改的是哪一头**：双栏表的右栏项目名藏在 style 里，
         # 只写「项目「流动负债」」会让人以为改的是左栏那一行。
@@ -860,7 +863,7 @@ def delete_row(ctx: ReportCtx, tpl: ReportTemplate, row_no: int) -> dict:
     # 快照要在删除之前取：``db.delete`` 之后这行的属性就取不到了。
     before = {"row_no": row_no, "label": row.label, "indent": row.indent,
               "bold": row.bold, "hidden": row.hidden,
-              "style": dict(row.style or {})}
+              "style": object_of(row.style)}
     # 目标行和它的公式单元格必须在位移之前抓住 —— 位移之后它们已经不在 row_no 上了
     doomed = list(ctx.db.scalars(select(ReportCell).where(
         ReportCell.template_id == tpl.id, ReportCell.row_no == row_no)).all())
