@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.accounting.entry_fields import aux_ref_of
 from app.accounting.proposal_fields import (int_or_none, object_count_of,
                                              object_list_of, object_of,
                                              operation_views_of,
@@ -350,7 +351,7 @@ def _request_digest(payload: ProposalIn) -> str:
 def _entry_aux(entry) -> dict:
     raw = (entry.get("aux_ref") if isinstance(entry, dict)
            else getattr(entry, "aux_ref", None))
-    return dict(raw) if isinstance(raw, dict) and raw else {}
+    return aux_ref_of(raw)
 
 
 def _entry_payload(entry: ProposalEntryIn) -> dict:
@@ -361,7 +362,7 @@ def _entry_payload(entry: ProposalEntryIn) -> dict:
         # 冻结值必须是**落库值**：``vouchers.py`` 在写库前会洗掉 XML 非法字符，
         # 冻结时不洗，右栏就会与落库值对不上 → 执行时整批撤销。
         "summary": scrub_control_chars(entry.summary or ""),
-        "aux_ref": dict(entry.aux_ref) if isinstance(entry.aux_ref, dict) else {},
+        "aux_ref": aux_ref_of(entry.aux_ref),
     }
 
 
@@ -370,7 +371,9 @@ def _resolve_update_aux(orig_entries, new_entries: list[dict],
     """修改带辅助核算的凭证时：显式传了用传的；未传时尝试无歧义继承原 aux_ref，
     绝不静默清空。无法唯一配对时返回中文错误提示。"""
     orig_sorted = sorted(orig_entries, key=lambda e: int(getattr(e, "line_no", 0) or 0))
-    orig_with_aux = [(i, e) for i, e in enumerate(orig_sorted) if (e.aux_ref or {})]
+    orig_with_aux = [
+        (i, entry) for i, entry in enumerate(orig_sorted) if _entry_aux(entry)
+    ]
     if not orig_with_aux:
         return None
     if all(raw.aux_ref is not None for raw in raw_entries):
@@ -382,10 +385,10 @@ def _resolve_update_aux(orig_entries, new_entries: list[dict],
             continue
         if j < len(orig_sorted):
             oe = orig_sorted[j]
-            if ((oe.aux_ref or {}) and j not in used_orig
+            if (_entry_aux(oe) and j not in used_orig
                     and oe.subject_id == new_e["subject_id"]
                     and oe.direction == new_e["direction"]):
-                new_e["aux_ref"] = dict(oe.aux_ref)
+                new_e["aux_ref"] = _entry_aux(oe)
                 used_orig.add(j)
                 continue
         cands = [
@@ -402,7 +405,7 @@ def _resolve_update_aux(orig_entries, new_entries: list[dict],
         ]
         if len(cands) == 1 and len(new_same) == 1:
             idx = cands[0]
-            new_e["aux_ref"] = dict(orig_sorted[idx].aux_ref)
+            new_e["aux_ref"] = _entry_aux(orig_sorted[idx])
             used_orig.add(idx)
 
     unmatched = [
@@ -1946,7 +1949,7 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                     "direction": entry["direction"],
                     "amount": entry["amount"],
                     "summary": entry.get("summary") or "",
-                    "aux_ref": dict(entry.get("aux_ref") or {}),
+                    "aux_ref": aux_ref_of(entry.get("aux_ref")),
                 } for entry in after["entries"]]
                 when = date.fromisoformat(after["voucher_date"])
 

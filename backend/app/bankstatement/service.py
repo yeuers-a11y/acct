@@ -34,6 +34,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
 from app.accounting import vouchers as voucher_service
+from app.accounting.entry_fields import aux_ref_of
 from app.accounting.vouchers import VoucherNumberAllocator
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.util import constraint_name, find_period, money
@@ -4031,7 +4032,7 @@ def reclassify_row_subject(db: Session, book_id: int, row_id: int,
             "direction": item.direction,
             "amount": money(item.amount),
             "summary": item.summary or "",
-            "aux_ref": item.aux_ref or {},
+            "aux_ref": aux_ref_of(item.aux_ref),
         })
     # **带乐观锁令牌**：并发改同一张凭证时，后一个会拿到 409 而不是把前一个
     # 的改动覆盖回去（那张凭证的分录会被整体重建，不比对就会丢改动）。

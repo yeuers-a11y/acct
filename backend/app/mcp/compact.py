@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from mcp.types import CallToolResult, TextContent
 
+from app.accounting.entry_fields import aux_ref_of
 from app.core.money import money_str
 
 log = logging.getLogger("cwq")
@@ -1320,8 +1321,9 @@ def _render_search_vouchers(
                     e_out["ambig"] = bool(e.get("counterparty_cash_ambiguous"))
                 elif e.get("counterparty_cash_ambiguous") is not None:
                     e_out["ambig"] = bool(e["counterparty_cash_ambiguous"])
-                if e.get("aux_ref"):
-                    e_out["aux"] = e["aux_ref"]
+                aux = aux_ref_of(e.get("aux_ref"))
+                if aux:
+                    e_out["aux"] = aux
                 e_list.append(e_out)
             v_row["entries"] = e_list
             is_complete = bool(v.get("entries_complete", True))

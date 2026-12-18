@@ -16,6 +16,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.accounting.entry_fields import aux_ref_of
 from app.accounting.util import constraint_name, find_period, money, period_label
 from app.bankstatement.fields import int_ids_of
 from app.core.text_clean import scrub_control_chars
@@ -585,7 +586,7 @@ def validate_new_voucher(db: Session, *, book_id: int, voucher_date: date,
             "direction": e["direction"],
             "amount": money(e["amount"]),
             "summary": e.get("summary", "") or "",
-            "aux_ref": e.get("aux_ref") or {},
+            "aux_ref": aux_ref_of(e.get("aux_ref")),
         }
         for e in entries
     ]
@@ -600,7 +601,7 @@ def validate_new_voucher(db: Session, *, book_id: int, voucher_date: date,
 
 
 def _clean_entry_payload(entries: list[dict]) -> list[dict]:
-    """把分录入参里的文本字段（摘要）洗掉 XML 非法字符。
+    """清洗分录入参文本，并把辅助核算收口成独立对象。
 
     **不改动原对象**：入参可能正被调用方拿着（发票那边还要拿它算金额），
     这里返回一份新的。
@@ -614,12 +615,12 @@ def _clean_entry_payload(entries: list[dict]) -> list[dict]:
         if not isinstance(e, dict):
             out.append(e)
             continue
-        summary = e.get("summary")
+        cleaned = dict(e)
+        summary = cleaned.get("summary")
         if isinstance(summary, str):
-            cleaned = scrub_control_chars(summary)
-            if cleaned != summary:
-                e = dict(e, summary=cleaned)
-        out.append(e)
+            cleaned["summary"] = scrub_control_chars(summary)
+        cleaned["aux_ref"] = aux_ref_of(cleaned.get("aux_ref"))
+        out.append(cleaned)
     return out
 
 
@@ -640,7 +641,7 @@ def _insert_entry_rows(db: Session, voucher_id: int,
             "direction": row["direction"],
             "amount": money(row["amount"]),
             "summary": scrub_control_chars(row.get("summary") or ""),
-            "aux_ref": row.get("aux_ref") or {},
+            "aux_ref": aux_ref_of(row.get("aux_ref")),
         }
         for line_no, row in enumerate(rows, start=1)
     ]
@@ -1311,7 +1312,7 @@ def update_voucher(
                 "direction": e["direction"],
                 "amount": money(e["amount"]),
                 "summary": e.get("summary", "") or "",
-                "aux_ref": e.get("aux_ref") or {},
+                "aux_ref": aux_ref_of(e.get("aux_ref")),
             }
             for e in payload["entries"]
         ]
@@ -1828,7 +1829,7 @@ def _entry_payload(e: Entry) -> dict:
         "direction": e.direction,
         "amount": money(e.amount),
         "summary": e.summary or "",
-        "aux_ref": e.aux_ref or {},
+        "aux_ref": aux_ref_of(e.aux_ref),
     }
 
 

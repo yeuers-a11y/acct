@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 from app.accounting.organize import (
     is_carry_forward,
 )
+from app.accounting.entry_fields import aux_ref_of
 from app.accounting.vouchers import (
     keyword_entry_exists,
     side_totals,
@@ -1366,8 +1367,9 @@ def search_vouchers(
                 }
                 if ambiguous:
                     entry_row["counterparty_cash_ambiguous"] = True
-                if entry.aux_ref:
-                    entry_row["aux_ref"] = dict(entry.aux_ref)
+                aux = aux_ref_of(entry.aux_ref)
+                if aux:
+                    entry_row["aux_ref"] = aux
                 entry_items.append(entry_row)
         summary_preview = ""
         if not include_entries:
