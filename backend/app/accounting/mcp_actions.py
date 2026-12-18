@@ -1089,7 +1089,8 @@ def _audit_direct_failure(principal, failure: dict, exc: Exception) -> None:
                 },
             )
     except Exception:  # pragma: no cover - 审计失败不改变原结论
-        log_.warning("直接执行失败审计写入失败 proposal=%s", row.id, exc_info=True)
+        log_.warning("直接执行失败审计写入失败 proposal=%s",
+                     failure["id"], exc_info=True)
 
 
 # --------------------------------------------------------------------- 锁与重验
