@@ -497,6 +497,77 @@ def test_同一期有多份时用最近入库的那份(db, book, admin_user):
     assert filings[0].value("vat.sales.3pct") == Decimal("999.00")
 
 
+@pytest.mark.parametrize(("warnings", "expected"), [
+    ("单条警告", ["单条警告"]),
+    (["可读", 3, None, {"坏": True}], ["可读"]),
+    (123, []),
+    ({"detail": "坏"}, []),
+])
+def test_存档列表容错脏警告(client, auth, book, admin_user, db,
+                         warnings, expected):
+    _store_fake(db, book, admin_user, warnings=warnings)
+
+    response = client.get(
+        "/api/taxdecl/declarations", params={"book_id": book.id}, headers=auth)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["items"][0]["warnings"] == expected
+
+
+@pytest.mark.parametrize("payload", [123, "坏", ["坏"]])
+def test_比对接口容错非对象载荷(client, auth, book, admin_user, db, payload):
+    _store_fake(db, book, admin_user, payload=payload)
+
+    response = client.get(
+        "/api/taxdecl/compare", params={"book_id": book.id}, headers=auth)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["book_id"] == book.id
+
+
+def test_导出接口容错非对象载荷(client, auth, book, admin_user, db):
+    _store_fake(db, book, admin_user, payload=["坏"])
+
+    response = client.get(
+        "/api/taxdecl/export", params={"book_id": book.id}, headers=auth)
+
+    assert response.status_code == 200, response.text
+    assert response.content.startswith(b"PK")
+
+
+def test_比对容错脏载荷条目(db, book, admin_user):
+    _store_fake(db, book, admin_user, payload={
+        "vat.sales.3pct": {"name": "3%", "current": "100000.00"},
+        "vat.tax.due": "不是对象",
+        "vat.tax.total": ["坏"],
+        "vat.surcharge.city": {"name": 123, "current": "720.00"},
+    })
+
+    filings = service.build_filings(db, book.id)
+
+    assert len(filings) == 1
+    values = filings[0].values
+    assert set(values) == {"vat.sales.3pct", "vat.surcharge.city"}
+    assert values["vat.surcharge.city"].name == "vat.surcharge.city"
+    assert filings[0].value("vat.surcharge.city") == Decimal("720.00")
+
+
+@pytest.mark.parametrize(("warnings", "expected"), [
+    ("单条警告", ("单条警告",)),
+    (123, ()),
+    (["可读", 3, None, {"坏": True}], ("可读",)),
+])
+def test_比对容错脏警告(db, book, admin_user, warnings, expected):
+    _store_fake(db, book, admin_user, warnings=warnings)
+
+    filing = service.build_filings(db, book.id)[0]
+    result = service.diff_rows(db, book)
+
+    assert filing.warnings == expected
+    notices = [n for n in result.notices if n.startswith("x.pdf：")]
+    assert notices == [f"x.pdf：{warning}" for warning in expected]
+
+
 def test_属期不明的存档不进比对(db, book, admin_user):
     _store_fake(db, book, admin_user, year=0, quarter=None)
     assert service.build_filings(db, book.id) == []

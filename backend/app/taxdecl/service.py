@@ -21,6 +21,7 @@ from app.taxdecl import forms as F
 from app.taxdecl import settings as S
 from app.taxdecl import storage
 from app.taxdecl.compare import DiffRow, Filing, compare
+from app.taxdecl.fields import object_of, text_list_of
 from app.taxdecl.parser import FiledValue, parse_declaration
 
 __all__ = ["serialize", "list_declarations", "ingest", "remove", "build_filings",
@@ -63,7 +64,7 @@ def serialize(row: TaxDeclaration) -> dict:
         "filename": row.filename,
         "taxpayer": row.taxpayer,
         "tax_no": row.tax_no,
-        "warnings": list(row.warnings or []),
+        "warnings": text_list_of(row.warnings),
         "uploaded_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -207,16 +208,21 @@ def build_filings(db: Session, book_id: int) -> list[Filing]:
         latest[(row.form, row.year, row.quarter)] = row  # id 升序，后写覆盖
     out: list[Filing] = []
     for row in latest.values():
-        values = {
-            code: FiledValue(code=code, name=item.get("name", code),
-                             current=_decimal(item.get("current")),
-                             ytd=_decimal(item.get("ytd")),
-                             annual=_decimal(item.get("annual")))
-            for code, item in (row.payload or {}).items()
-        }
+        values: dict[str, FiledValue] = {}
+        for code, item in object_of(row.payload).items():
+            if not isinstance(code, str) or not code or not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            values[code] = FiledValue(
+                code=code,
+                name=name if isinstance(name, str) and name else code,
+                current=_decimal(item.get("current")),
+                ytd=_decimal(item.get("ytd")),
+                annual=_decimal(item.get("annual")),
+            )
         out.append(Filing(form=row.form, filename=row.filename, year=row.year,
                           quarter=row.quarter, values=values,
-                          warnings=tuple(row.warnings or ())))
+                          warnings=tuple(text_list_of(row.warnings))))
     return out
 
 
