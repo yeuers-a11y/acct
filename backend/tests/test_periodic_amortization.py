@@ -166,6 +166,32 @@ def test_停用的计划也是合法的():
     assert plugin._clean_plan(_payload(enabled=False))["enabled"] is False
 
 
+@pytest.mark.parametrize("amount", ["1e1000", "Infinity", "坏金额"])
+def test_历史计划与台账金额坏值按零展示(amount):
+    plan = {
+        "id": 1,
+        "name": "历史脏计划",
+        "total_amount": amount,
+        "period_count": 1,
+        "start_label": "2026-01",
+        "day_of_month": 1,
+        "debit_code": "560211",
+        "credit_code": "1801",
+        "enabled": True,
+    }
+    rows = [{
+        "period_year": 2026,
+        "period_month": 1,
+        "amount": amount,
+    }]
+
+    presented = plugin._present_amort(plan, rows)
+
+    assert presented["total_amount"] == "0.00"
+    assert presented["amortized"] == "0.00"
+    assert presented["remaining"] == "0.00"
+
+
 # ---------------------------------------------------------------------------
 # 状态：已摊、剩余、下一期
 # ---------------------------------------------------------------------------

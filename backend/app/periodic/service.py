@@ -39,7 +39,7 @@
 
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal, DecimalException, InvalidOperation
+from decimal import Decimal, DecimalException
 from typing import Annotated
 
 from app.accounting.subject_code_locks import lock_subject_code_configuration
@@ -76,6 +76,7 @@ MAX_PERIODS = 120
 MAX_ENTRIES = 20
 ENTRY_SUMMARY_MAX = 256
 REMARK_MAX = 120
+MAX_AMOUNT = Decimal("1000000000")
 
 
 # --------------------------------------------------------------------------
@@ -114,7 +115,7 @@ def _decimal(value):
         raise HTTPException(422, "金额必须是有限数字")
     if raw <= 0:
         raise HTTPException(422, "金额必须大于 0（费用支出为正数，方向由分录借贷决定）")
-    if abs(raw) >= Decimal("1000000000"):
+    if abs(raw) >= MAX_AMOUNT:
         raise HTTPException(422, "金额过大")
     try:
         rounded = raw.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING)
@@ -122,6 +123,17 @@ def _decimal(value):
         raise HTTPException(422, "金额过大")
     if raw != rounded:
         raise HTTPException(422, "金额最多两位小数")
+    return raw
+
+
+def _stored_amount(value):
+    """读取历史台账里的金额文本；坏值按零处理，不把整页带成 500。"""
+    try:
+        raw = Decimal(_text(value) or "0")
+    except (DecimalException, ValueError):
+        return Decimal("0")
+    if not raw.is_finite() or abs(raw) >= MAX_AMOUNT:
+        return Decimal("0")
     return raw
 
 
@@ -931,11 +943,7 @@ def _detail(exc):
 
 def _amort_total(row):
     """计划的总额。金额存字符串，这里读成 Decimal。"""
-    text = _text(row.get("total_amount")) or "0"
-    try:
-        return Decimal(text)
-    except InvalidOperation:
-        return Decimal("0")
+    return _stored_amount(row.get("total_amount"))
 
 
 def _amort_periods(row):
@@ -1664,7 +1672,7 @@ def _present_amort(plan, rows, locked=()):
     start = _amort_start(plan)
     done = {(int(row.get("period_year") or 0), int(row.get("period_month") or 0))
             for row in rows}
-    amortized = sum((Decimal(_text(row.get("amount")) or "0") for row in rows), Decimal("0"))
+    amortized = sum((_stored_amount(row.get("amount")) for row in rows), Decimal("0"))
     missing = []
     if start is not None and periods >= 1:
         for index in range(1, periods + 1):
