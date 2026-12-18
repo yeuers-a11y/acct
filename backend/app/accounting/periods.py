@@ -35,6 +35,7 @@ from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.util import ZERO, constraint_name, money, period_label
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX
 from app.ledger.engine import LedgerEngine
 from app.models import (
     Book,
@@ -2132,6 +2133,10 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
         current_year = from_year
     else:
         current_year = _last_active_year(db, book.id, periods)
+
+    if current_year >= ACCOUNTING_YEAR_MAX:
+        raise ValueError(
+            f"{current_year} 年已经是系统支持的最后一个会计年度，不能再年度结转")
 
     if new_year is not None and new_year != current_year + 1:
         raise ValueError(

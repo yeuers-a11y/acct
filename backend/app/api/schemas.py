@@ -562,9 +562,9 @@ class UncloseIn(BaseModel):
 
 class YearEndIn(BaseModel):
     # 年度结转不再新建账套，只能指定「紧接的下一个年度」
-    new_year: Optional[int] = None
+    new_year: Optional[YearInt] = None
     # 页面上正在看的那一年：结转就从这一年起算，不然后端只能靠猜
-    from_year: Optional[int] = None
+    from_year: Optional[YearInt] = None
     # **用户确认过的科目编码**（不是「一律放行」）。
     #
     # 同一编码在新年度改了名字、而余额非零时，年度结转要把钱搬到那个
