@@ -534,7 +534,7 @@ _DESC_MANAGE_LINKS = (
     "管理共享卡流水↔凭证人工核对组（当场写入无需审批，只动核对记录、不动凭证与账面数字）："
     "action='link' 新建/补流水（传 group_id）/原子合并容缺组（传 merge_group_ids），"
     "支持一对多/多对多/收支净额互抵/纯账面互抵（tx_ids=[]），两侧不等额时 note 必填容缺原因；"
-    "action='unlink' 按 group_id 撤销整组核对关联（释放回待核对）。受 MCP_SHAREDCARD_WRITES_ENABLED 控制。"
+    "action='unlink' 按 group_id 撤销整组核对关联（释放回待核对）。"
 )
 
 

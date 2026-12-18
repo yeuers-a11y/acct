@@ -474,17 +474,53 @@ def ledger_balance(
             window_periods = [p for p in book_periods
                               if p.year == period.year and p.ord <= period.ord]
         if len(window_periods) > MAX_PERIOD_EXPAND:
+            fit_from = window_periods[-MAX_PERIOD_EXPAND].code
             raise McpBadRequest(
                 f"group_by_period=true 要展开 {len(window_periods)} 期，"
                 f"超过单次上限 {MAX_PERIOD_EXPAND} 期；"
-                "请用 from_period 缩小区间后重试。")
+                f"请用 from_period 缩小区间后重试（如 from_period='{fit_from}'）。",
+                detail={"retry_with": [{
+                    "arguments": {"from_period": fit_from, "period": period.code},
+                    "why": f"只展开最近 {MAX_PERIOD_EXPAND} 期（{fit_from} ~ {period.code}）",
+                }]})
         expected = total * len(window_periods)
         if expected > max_rows:
+            # 给出两条**直接能跑通**的改法，而不是只说「缩小范围」让 agent 去猜：
+            # 收窄起始期间到放得下的期数；或只看一级科目合计。
+            retry: list[dict[str, Any]] = []
+            fit_periods = max_rows // max(1, total)
+            if 1 <= fit_periods < len(window_periods):
+                fit_from = window_periods[-fit_periods].code
+                retry.append({
+                    "arguments": {"from_period": fit_from, "period": period.code},
+                    "why": f"{total} 个科目 × 最近 {fit_periods} 期（{fit_from} ~ {period.code}）在上限内",
+                })
+            top_count = sum(
+                1 for r in filtered_rows
+                if (natural.get(r["subject_id"]) is not None
+                    and natural[r["subject_id"]].level == 1))
+            if subject_scope != "top" and 1 <= top_count < total:
+                # 只看一级科目也可能放不下（一级科目本身就很多）：
+                # 放不下全区间时连同起始期间一起收窄，保证建议本身能跑通。
+                fit_top = max_rows // top_count
+                if fit_top >= len(window_periods):
+                    retry.append({
+                        "arguments": {"subject_scope": "top"},
+                        "why": f"只展开 {top_count} 个一级科目的逐期合计",
+                    })
+                elif fit_top >= 1:
+                    top_from = window_periods[-fit_top].code
+                    retry.append({
+                        "arguments": {"subject_scope": "top", "from_period": top_from,
+                                      "period": period.code},
+                        "why": f"{top_count} 个一级科目 × 最近 {fit_top} 期的逐期合计",
+                    })
             raise McpBadRequest(
                 f"group_by_period=true 会展开 {expected} 行"
                 f"（{len(window_periods)} 期 × {total} 个科目），"
                 f"超过单次上限 {max_rows} 行；"
-                "请用 subject_ids 或 keyword 缩小到具体科目。")
+                "请用 subject_ids 或 keyword 缩小到具体科目，或收窄 from_period。",
+                detail={"retry_with": retry} if retry else None)
         # **逐期行的 subject_id 必须是那一期所属年度的科目 id。**
         # 跨年区间里同一编码在两个年度是**两行、两套 id**；引擎按编码归并后
         # 给的是其中一张（通常止期那年的），拿它去查止期以前的分录会被

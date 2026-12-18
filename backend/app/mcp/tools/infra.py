@@ -25,7 +25,7 @@ MAX_BATCH_CALLS = 8
 
 _DESC_READ_ARTIFACT = (
     "直接分页、按关键词过滤并按列裁剪读取已落盘的大结果文件（artifact），无需让用户手动下载 JSON，零数据库开销。"
-    "传 artifact.artifact_id（或 artifact.url 末段 32 位串）；省略 field 自动选主列表（items/rows/vouchers 等）；"
+    "传回包里的 artifact.id（JSON 格式下为 artifact.artifact_id，或 artifact.url 末段 32 位串）；省略 field 自动选主列表（items/rows/vouchers 等）；"
     "支持 keyword 空格多词 AND 筛选、fields 列投影与 offset/limit 翻页（每次最多 200 行）。"
     "严格校验归属权：仅允许读取当前令牌账号自己生成的产物。"
 )

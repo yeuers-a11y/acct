@@ -211,6 +211,9 @@ def _invoice_abs_amount_expr(column_expr):
 
 
 #: 单次凭证定位走内存轻投影合并 SQL 1/2/3 的上限（绝大多数精准查询远低于此值）。
+#: touched_subjects 先按年度专属科目 id 取 limit×此倍数行，再按（账套, 编码）跨年合并后截回 limit。
+_TOUCHED_FETCH_FACTOR = 5
+
 #: 未超过此上限时 touched_subjects 按全量命中凭证精确统计；超过时按最近 _VOUCHER_IN_MEMORY_CAP 张采样并显式标注。
 _VOUCHER_IN_MEMORY_CAP = 5000
 
@@ -762,7 +765,7 @@ def _search_vouchers_global(
                 func.count(func.distinct(scored_e.c.voucher_id)).desc(),
                 scored_e.c.subject_id.asc(),
             )
-            .limit(limit)
+            .limit(limit * _TOUCHED_FETCH_FACTOR)
         ).all()
     else:
         touched_stmt = select(
@@ -782,7 +785,7 @@ def _search_vouchers_global(
                 func.count(func.distinct(Entry.voucher_id)).desc(),
                 Entry.subject_id.asc(),
             )
-            .limit(limit)
+            .limit(limit * _TOUCHED_FETCH_FACTOR)
         ).all()
 
     period_ids = {v.period_id for v in v_rows}
@@ -796,23 +799,41 @@ def _search_vouchers_global(
     } if subj_ids else {}
     path_by_id = build_subject_paths(db, subj_map.values()) if subj_map else {}
 
+    # **按（账套, 科目编码）跨年合并。** 科目 id 是年度专属的：同一个铺位科目
+    # 每年都是一个新 id。按 id 计数会把「这个人五年都挂在 216-21 号铺」拆成
+    # 每年一小份，反而输给某一年集中命中的旧铺位 —— 下一步建议于是指向错的科目。
+    # 一张凭证只属一个年度，跨年相加的分录数与凭证数都是精确的。代表行取最新年度。
+    merged: dict[tuple[int, str], dict[str, Any]] = {}
     for bid, sid, hit_e, hit_v in touched_rows:
         s = subj_map.get(int(sid))
         if s is None:
             continue
-        b = book_map.get(int(bid))
+        key = (int(bid), str(s.code))
+        slot = merged.get(key)
+        if slot is None:
+            merged[key] = slot = {"subject": s, "hit_entries": 0, "hit_vouchers": 0, "years": set()}
+        elif int(s.year) > int(slot["subject"].year):
+            slot["subject"] = s
+        slot["hit_entries"] += int(hit_e or 0)
+        slot["hit_vouchers"] += int(hit_v or 0)
+        slot["years"].add(int(s.year))
+    for (bid, _code), slot in merged.items():
+        s = slot["subject"]
+        b = book_map.get(bid)
+        years = sorted(slot["years"])
         touched_subjects.append({
-            "book_id": int(bid),
+            "book_id": bid,
             "book_name": b.name if b else "",
             "year": int(s.year),
+            "years": years,
             "subject_id": s.id,
             "code": s.code,
             "name": s.name,
             "path": path_by_id.get(int(s.id), s.name or ""),
             "category": s.category or "",
             "category_name": CATEGORY_CN.get(s.category or "", s.category or ""),
-            "hit_entries": int(hit_e or 0),
-            "hit_vouchers": int(hit_v or 0),
+            "hit_entries": slot["hit_entries"],
+            "hit_vouchers": slot["hit_vouchers"],
             # 采样口径要能程序化看见，别只写在 notes 里。
             "sampled": touched_sample_count is not None,
             "sample_vouchers": touched_sample_count,
@@ -820,6 +841,7 @@ def _search_vouchers_global(
     touched_subjects.sort(
         key=lambda t: (-t["hit_entries"], -t["hit_vouchers"], -t["year"], t["subject_id"])
     )
+    del touched_subjects[limit:]
 
     previews: list[dict[str, Any]] = []
     for v in v_rows:
@@ -1507,6 +1529,7 @@ def _search_invoices_global(
             "invoice_id": record_id,
             "book_id": record_book_id,
             "book_name": b.name if b else "",
+            "company_name": (b.company_name or "") if b else "",
             "invoice_no": record_invoice_no or str(meta.get("invoice_no") or "").strip(),
             "issue_date": iso(record_issue_date) or str(meta.get("issue_date") or "").strip(),
             "invoice_type": record_invoice_type or "UNKNOWN",

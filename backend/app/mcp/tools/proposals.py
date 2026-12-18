@@ -131,7 +131,7 @@ _DESC_PROPOSE = (
 _DESC_GET = (
     "查单张提案状态与回执（传 proposal_id）或列本人近期提案摘要（省略 proposal_id，可按 book/status 筛）。"
     "PENDING/REJECTED/EXPIRED/STALE 时业务数据**未变**；APPLIED 区分 executed_directly=true（免验证已直接落库）"
-    "与 false（人工复核后落库）。同请求重试用同一 idempotency_key。"
+    "与 false（人工复核后落库）。本工具只读、不受幂等键约束；提交提案时网络不明才用原 idempotency_key 重提，提案已失效须换新键。"
 )
 
 

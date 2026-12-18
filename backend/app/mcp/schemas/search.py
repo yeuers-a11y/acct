@@ -38,8 +38,9 @@ class GlobalTouchedSubject(_Row):
 
     book_id: int = Field(description="账套 id")
     book_name: str = Field(default="", description="账套名")
-    year: int = Field(description="所属会计年度")
-    subject_id: int = Field(description="科目 id（年度专属）")
+    year: int = Field(description="所属会计年度（同编码跨年合并时取最新年度）")
+    years: list[int] = Field(default_factory=list, description="同一编码命中覆盖的全部年度（计数已跨年合并）")
+    subject_id: int = Field(description="科目 id（年度专属，取最新年度）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")

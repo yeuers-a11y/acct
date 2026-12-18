@@ -1822,6 +1822,9 @@ def _render_global_search(
             _strip_empty({
                 "book": _book_ref(t.get("book_id"), t.get("book_name")),
                 "year": t.get("year"),
+                # 同编码跨年合并时给出覆盖年度（sid/year 取最新年度那一份）
+                "years": (f"{t['years'][0]}~{t['years'][-1]}"
+                          if isinstance(t.get("years"), list) and len(t["years"]) > 1 else None),
                 "sid": t.get("subject_id"),
                 "sc": t.get("code"),
                 "sn": t.get("name"),
@@ -1953,6 +1956,19 @@ def _render_global_search(
                 recorded = vid is not None
             raw_items = i.get("items") or []
             items_extra = raw_items if (isinstance(raw_items, list) and len(raw_items) > 1) else None
+            item_preview = i.get("item_preview")
+            if items_extra and item_preview == items_extra[0]:
+                item_preview = None  # items[0] 就是它
+            # cp 必是购销方之一（进项=销方、销项=购方）；另一方常就是本账套自己。
+            # 与 cp 或账套名相同的那一方不再重复给，只留真正多出来的信息。
+            cp_name = i.get("counterparty")
+            own_names = {n for n in (i.get("book_name"), i.get("company_name")) if n}
+            seller = i.get("seller_name")
+            buyer = i.get("buyer_name")
+            if seller and (seller == cp_name or seller in own_names):
+                seller = None
+            if buyer and (buyer == cp_name or buyer in own_names):
+                buyer = None
             inv_rows.append(_strip_empty({
                 "id": i.get("invoice_id"),
                 "book": _book_ref(i.get("book_id"), i.get("book_name")),
@@ -1963,8 +1979,8 @@ def _render_global_search(
                 "st": i.get("status"),
                 "rec_st": i.get("recording_status"),
                 "cp": i.get("counterparty"),
-                "seller": i.get("seller_name"),
-                "buyer": i.get("buyer_name"),
+                "seller": seller,
+                "buyer": buyer,
                 "excl_tax": _money_num(i.get("total_excl_tax")),
                 "tax": _money_num(i.get("total_tax")),
                 "amt": _money_num(i.get("total_incl_tax")),
@@ -1972,7 +1988,7 @@ def _render_global_search(
                 "vn": i.get("voucher_no"),
                 "vdt": i.get("voucher_date"),
                 "pc": i.get("period_code"),
-                "item": i.get("item_preview"),
+                "item": item_preview,
                 "items": items_extra,
                 "rmk": i.get("remark"),
                 "image_urls": i.get("image_urls") or None,
@@ -2652,7 +2668,8 @@ def _enrich_error(
                 continue
             clean_detail[k] = _generic_clean(v, key=k)
         if clean_detail:
-            for k in ("allowed", "valid", "valid_values", "example", "candidates", "available_books", "quality", "checks"):
+            for k in ("allowed", "valid", "valid_values", "example", "candidates", "available_books",
+                      "templates", "quality", "checks"):
                 if k in clean_detail:
                     err_obj[k] = clean_detail.pop(k)
             if clean_detail:
@@ -2718,6 +2735,43 @@ def _enrich_error(
                     "tool": tool,
                     "arguments": c_args,
                     "why": f"改用明确账套「{c.get('name', c['id'])}」(id={c['id']})",
+                })
+
+    # 工具自己给出的「改这几个参数就能跑通」→ 合并进原入参，生成可直接调用的 next
+    retry_with = detail.get("retry_with") if isinstance(detail, dict) else None
+    shown_detail = err_obj.get("detail")
+    if isinstance(shown_detail, dict):
+        shown_detail.pop("retry_with", None)  # 已经转成 next，不再原样重复
+        if not shown_detail:
+            err_obj.pop("detail")
+    if isinstance(retry_with, list) and tool and tool != "error":
+        for patch in retry_with[:3]:
+            if not isinstance(patch, dict) or not isinstance(patch.get("arguments"), dict):
+                continue
+            next_calls.append({
+                "tool": tool,
+                "arguments": {**(call_args or {}), **patch["arguments"]},
+                "why": str(patch.get("why") or "按建议改参数重试"),
+            })
+
+    # 报表模板没给或给错 → 列出可用模板（自定义优先），并给出改用 template_id 的 next
+    tpls = err_obj.get("templates")
+    if isinstance(tpls, list) and tpls:
+        err_obj["templates"] = [
+            _strip_empty({"id": t.get("id"), "code": t.get("code"), "name": t.get("name"),
+                          "type": t.get("type"), "builtin": bool(t.get("builtin"))})
+            for t in tpls if isinstance(t, dict)
+        ]
+        if tool and tool != "error" and not next_calls:
+            for t in err_obj["templates"][:3]:
+                if t.get("id") is None:
+                    continue
+                t_args = {k: v for k, v in (call_args or {}).items() if k != "template_code"}
+                t_args["template_id"] = t["id"]
+                next_calls.append({
+                    "tool": tool,
+                    "arguments": t_args,
+                    "why": f"改用模板「{t.get('name') or t.get('code')}」",
                 })
 
     return err_obj, next_calls

@@ -189,6 +189,7 @@ def resolve_book_ref(
 
     exact: list[Any] = []
     partial: list[Any] = []
+    names_of: dict[int, list[str]] = {}
     for b, _role in rows:
         raw_aliases = getattr(b, "aliases", None)
         if isinstance(raw_aliases, str):
@@ -199,6 +200,7 @@ def resolve_book_ref(
             aliases = []
         names = [b.name or "", getattr(b, "company_name", "") or "", *aliases]
         lowered = [n.casefold() for n in names if n]
+        names_of[int(b.id)] = lowered
         if needle in lowered:
             exact.append(b)
         elif any(needle in n for n in lowered):
@@ -218,9 +220,21 @@ def resolve_book_ref(
             detail={"query": raw, "candidates": cands},
         )
 
-    avail = [_book_label_row(b) for b, _role in rows][:12]
+    # 零命中：按「最可能是哪本」排候选 —— 报错里的 next 直接取前 3 本，
+    # 乱序列出等于让 agent 盲选。名称被查询词包含（「物业公司」⊃「物业」）
+    # 排最前，其余按字面相似度。
+    def _closeness(b: Any) -> tuple[int, float]:
+        lowered = names_of.get(int(b.id), [])
+        contained = any(len(n) >= 2 and n in needle for n in lowered)
+        ratio = max((difflib.SequenceMatcher(None, needle, n).ratio() for n in lowered), default=0.0)
+        return (1 if contained else 0, ratio)
+
+    ranked = sorted((b for b, _role in rows), key=_closeness, reverse=True)
+    avail = [_book_label_row(b) for b in ranked][:12]
+    best = [b for b in ranked[:3] if _closeness(b) > (0, 0.34)]
+    hint = ("最接近的是：" + "、".join(f"{int(b.id)}:{b.name}" for b in best) + "。") if best else ""
     raise McpNotFoundError(
-        f"未找到名称匹配 {raw!r} 的已授权账套；请传正确的 book id（可先调 list_books 查看）。",
+        f"未找到名称匹配 {raw!r} 的已授权账套；{hint}请传正确的 book id（可先调 list_books 查看）。",
         detail={"query": raw, "available_books": avail},
     )
 

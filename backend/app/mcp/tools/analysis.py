@@ -1124,7 +1124,10 @@ def _find_template(db, book_id: int, template_code: Optional[str],
 
     code = (template_code or "").strip()
     if not code:
-        raise McpBadRequest("必须指定 template_code（如 INCOME_SHEET）或 template_id")
+        raise McpBadRequest(
+            "必须指定 template_code（如 INCOME_SHEET）或 template_id；本账套可用模板见 templates",
+            detail={"templates": _template_choices(db, book_id)},
+        )
     if builtin_only:
         tpl = db.scalar(
             select(ReportTemplate)
@@ -1145,8 +1148,26 @@ def _find_template(db, book_id: int, template_code: Optional[str],
         .limit(1)
     )
     if tpl is None:
-        raise McpNotFoundError(f"报表模板不存在：{code}")
+        # agent 常把模板**名称**（「物业利润表」）或小写编码当 code 传：
+        # 在本账套可见模板里按名称 / 忽略大小写的编码唯一命中就直接用。
+        choices = _template_choices(db, book_id)
+        folded = code.casefold()
+        hits = [t for t in choices
+                if t["code"].casefold() == folded or (t.get("name") or "").casefold() == folded]
+        if len(hits) == 1:
+            found = db.get(ReportTemplate, hits[0]["id"])
+            if found is not None:
+                return found
+        raise McpNotFoundError(f"报表模板不存在：{code}；本账套可用模板见 templates",
+                               detail={"templates": choices})
     return tpl
+
+
+def _template_choices(db, book_id: int) -> list[dict[str, Any]]:
+    """本账套能用的报表模板（自定义副本优先），给报错带上候选。"""
+    from app.mcp.tools.books import _available_templates  # 延迟导入：books 不依赖本模块，避免成环
+
+    return _available_templates(db, book_id)
 
 
 def _period_by_code(db, book_id: int, code: str) -> Period:

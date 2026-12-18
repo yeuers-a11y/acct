@@ -677,7 +677,7 @@ def read_artifact_raw(artifact_id: str, *, owner_user_id: Optional[int] = None) 
     if "/" in raw_id:
         raw_id = raw_id.rstrip("/").rsplit("/", 1)[-1]
     if not ID_RE.match(raw_id):
-        raise McpBadRequest("artifact_id 格式无效：请传 artifact.artifact_id 或 artifact.url 末段 32 位随机串")
+        raise McpBadRequest("artifact_id 格式无效：请传回包里的 artifact.id 或 artifact.url 末段 32 位随机串")
     path = resolve(raw_id)
     if path is None:
         raise McpNotFoundError("大结果文件不存在或已过期（默认 15 分钟自动清理），请重新执行原查询")

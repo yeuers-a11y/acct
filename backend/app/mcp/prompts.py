@@ -15,11 +15,11 @@ def locate_anything(query: str) -> str:
         f"请帮我全库查找与「{query}」有关的全部财务线索。\n"
         "执行步骤：\n"
         f"1. 第一步直接调用 `global_search(query={query!r})`，不要先盲目猜测账套；\n"
-        "2. 结合 `book_hits[]`（逐账套×年度凭证分布）、`touched_subjects[]`（摘要/凭证命中的科目及完整路径 path 与 subject_id）、"
+        "2. 结合 `book_hits[]`（逐账套×年度凭证分布）、`touched_subjects[]`（摘要/凭证命中最多的科目：编码 sc、全路径 sp、科目 id sid，同编码已跨年合并）、"
         "`subjects[]`、`vouchers[]`、`fund_sources[]`、`bank_hits[]` 和 `invoices[]` 判断核心落点；\n"
-        "4. 定位到具体账套与科目/年度后，按需下钻 `query_ledger_detail(book=..., subject_code=..., from_period='earliest', keyword=..., include_counterparty=true)`、"
+        "3. 定位到具体账套与科目/年度后，按需下钻 `query_ledger_detail(book=..., subject_code=..., from_period='earliest', keyword=..., include_counterparty=true)`、"
         "`search_vouchers(book=..., include_entries=true, entries_filter='match_only')` / `ledger_balance` / `get_fund_line` 核实细节；\n"
-        "5. 用大白话先给业务结论，再列清楚涉及的账套、日期、凭证号与金额，"
+        "4. 用大白话先给业务结论，再列清楚涉及的账套、日期、凭证号与金额，"
         "严禁把跨账套金额直接相加以集团总额名义报出。"
     )
 
@@ -55,7 +55,7 @@ def check_payment(target: str, book_hint: str = "") -> str:
         "2. 对命中的账套与年度，调用 `search_vouchers(book=..., any_keyword=..., include_entries=true, "
         "entries_filter='match_only', exclude_carry_forward=true)` 拿到完整分录；\n"
         "3. 严格按以下口径判断：\n"
-        "   - 费用借方 + 对方为现金类（`counterparty_cash=true`，1001/1002/1012）⇒ 已付款（按整张凭证合计该科目）；\n"
+        "   - 费用借方 + 对方为现金类（分录 `entries[].cash=true`，即 counterparty_cash，1001/1002/1012）⇒ 已付款（按整张凭证合计该科目）；\n"
         "   - 对方为负债类（如应付账款 2202）⇒ 仅计提未付；\n"
         "   - 对方为损益类（内部抵消）或权益类（结转本年利润）⇒ 只动账面不动钱，不是付款依据；\n"
         "   - 账上 0 凭证但 `bank_hits[]` 有对应支出流水 ⇒ 银行已划款但账上尚未入凭证；\n"
@@ -73,7 +73,7 @@ def counterparty_balance(name: str = "") -> str:
             f"与 `global_search(query={name!r}, scopes=['vouchers','bank','invoices'])`，同时拿到科目路径/余额与摘要 `touched_subjects[]` 线索；\n"
             "2. **防共户误判**：若命中科目是按铺位/房号/公共户建树的（同一末级科目可能混有新老租户或多名主体），**禁止直接把末级科目余额当单户余额**，"
             f"必须调用 `query_ledger_detail(book=..., subject_code=..., from_period='earliest', keyword={name!r}, include_counterparty=true)` "
-            "核对全科目余额（`summary`）与该对象摘要小计（`filtered_summary` / `filtered_balance`）；\n"
+            "核对全科目余额（`summary`）与该对象摘要小计（`filtered_summary` / 逐笔 `rows[].fbal`）；\n"
             "3. 逐账套说明对方欠我们（资产类借方/负债类借方）还是我们欠对方（负债类贷方/资产类贷方），"
             "并注明余额对应的期间。"
         )
@@ -117,8 +117,8 @@ def reconcile_bank(book_hint: str = "", period: str = "") -> str:
     return (
         f"请帮我核对 {target} 在{period_str}的银行流水与账面记录。\n"
         "执行步骤：\n"
-        "1. 先调用 `get_book_overview(book=..., include=['fund_sources','periods'])` 查看该账套全部 1002 银行账户与所属共享卡（拿到 `source_id` 与对账单覆盖截止日）；\n"
-        "2. 对目标资金源调用 `get_fund_line(source=source_id, period='YYYY-MM', side='both')` 一次拿齐银行侧流水、账面侧分录与双侧原始汇总 `comparison`；\n"
+        "1. 先调用 `get_book_overview(book=..., include=['fund_sources','periods'])` 查看该账套全部 1002 银行账户与所属共享卡（`fund_sources[].id` 即资金源 id，另有对账单覆盖截止日）；\n"
+        "2. 对目标资金源调用 `get_fund_line(source=fund_sources[].id, period='YYYY-MM', side='both')` 一次拿齐银行侧流水、账面侧分录与双侧原始汇总 `comparison`；\n"
         "3. 若为跨账套共享卡，再调 `get_shared_card_links(card_id=..., period='YYYY-MM')` 查看已确认的人工核对组；\n"
         "4. 严格遵守口径红线：银行与账面期末差额（`closing_diff_book_minus_bank`）仅作待查线索，不直接断定为错账；逐笔列出「银行有、账上未见关联」「账上有、银行未见流水」与异常线索，用大白话给出排查建议。"
     )

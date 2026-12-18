@@ -82,7 +82,7 @@ CALIBER_GUIDE_MD = """\
 ## 5. `coverage` 与大结果 `artifact`
 
 * 凡取凭证金额的工具均返回 `coverage`：`vouchers`（区间总张数）、`periods_with_data / periods_total`、`completeness`（`FULL` 或 `NONE`）。`completeness=NONE` 时的 0 表示该区间无业务，不是算错。
-* 返回体过大时服务端自动落盘完整结果并内联预览，同时在 `artifact` 与末尾 `[truncated]` 给出 `artifact_id` 与下载链接。**优先调用 `read_artifact(artifact_id=..., offset=..., limit=..., keyword=..., fields=...)` 分页或筛选剩余行**，无需让用户手工下载；向用户转述时切勿将预览当全量下结论。
+* 返回体过大时服务端自动落盘完整结果，按部署配置内联前若干行或不内联明细（`returned` 可能为 0），并在顶层 `artifact`（`id` / `url` / `cuts[]` 截断明细）给出结果编号与下载链接。**优先调用 `read_artifact(artifact_id=..., offset=..., limit=..., keyword=..., fields=...)` 分页或筛选剩余行**，无需让用户手工下载；向用户转述时切勿将预览当全量下结论。
 
 ## 6. 紧凑 JSON 响应格式与取值域对照
 
@@ -102,9 +102,10 @@ CALIBER_GUIDE_MD = """\
 | `sid` / `sc` / `sn` | 科目 id / 编码 / 名称 | 顶层 `subject` 与明细行一律统一短键 |
 | `sp` / `subject_paths` | 科目全路径 | 多级全路径按科目去重：凭证明细/对侧科目统一提升到顶层 `subject_paths[sc]`，余额/科目表仅首次出现输出 `sp` |
 | `sm` | 摘要 | 原文 |
+| `cnt` | 笔数 | 全站只表示分录/凭证条数；按一级科目统计的末级科目个数另叫 `leaf_subjects` |
 | `dr` | 方向 | `D`（借）/ `C`（贷）；银行侧为 `IN` / `OUT` |
 | `amt` | 金额 | 两位小数字符串（无 `¥`、无千分位），红字冲销为负 |
-| `bal` / `fbal` | 余额 / 拆户余额 | **全站统一借正贷负**（裸 JSON 数字）；`summary` 同时给 `closing`、`closing_abs` 与 `side` |
+| `bal` / `fbal` | 余额 / 拆户余额 | **全站统一借正贷负**（两位小数字符串）；`summary` 同时给 `closing`、`closing_abs` 与 `side` |
 | `cp` / `cash` / `ambig` | 对侧科目 / 触及资金 / 复合凭证歧义 | `cp` 为结构化数组 `[{sc, sn?}]`（首现带 `sn`，后续同码仅给 `sc`，全路径见 `subject_paths`） |
 
 ### 余额类字段符号约定
