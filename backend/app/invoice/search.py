@@ -22,6 +22,7 @@ from sqlalchemy import Numeric, case, cast, column, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
+from app.invoice.payload import page_span_of
 from app.invoice.service import counterparty, subjects_by_id
 from app.models import InvoiceBatch, InvoiceRecord, Voucher
 
@@ -142,7 +143,7 @@ def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
         "batch_id": record.batch_id,
         "batch_filename": batch_filename,
         "page_index": record.page_index,
-        "page_span": int(payload.get("page_span") or 1),
+        "page_span": page_span_of(payload),
         "invoice_no": record.invoice_no or _text(meta.get("invoice_no")),
         "issue_date": (record.issue_date.isoformat() if record.issue_date
                        else _text(meta.get("issue_date"))),

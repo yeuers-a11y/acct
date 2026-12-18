@@ -39,6 +39,7 @@ from openpyxl.utils import get_column_letter
 from app.core.business_time import business_now
 from app.core.text_clean import filename_part
 from app.invoice import duplicates, service
+from app.invoice.payload import page_span_of
 from app.printing.excel import (MAX_EXPORT_ROWS, ExportTooLarge, _num, _text,
                                 _to_bytes)
 
@@ -148,7 +149,7 @@ def _items(row: dict[str, Any]) -> str:
 
 def _page_label(row: dict[str, Any]) -> str:
     """页码：跨页的发票显示成「起-止」，单页的显示一个页码。"""
-    span = int(row.get("page_span") or 1)
+    span = page_span_of(row)
     first = int(row.get("page_index") or 0) + 1
     return f"{first}-{first + span - 1}" if span > 1 else str(first)
 

@@ -16,6 +16,8 @@ import pathlib
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from app.invoice import search
 from app.models import Book, InvoiceBatch, InvoiceRecord, UserBook
 
@@ -144,6 +146,27 @@ def test_对方单位脏数据不炸整页(db, book):
     db.flush()
 
     assert search.search_records(db, book.id, counterparty="某供应商")["total"] == 0
+
+
+@pytest.mark.parametrize("dirty_span", ["abc", [2]])
+def test_页数脏数据在检索和批次详情按一页展示(
+        client, auth, db, book, dirty_span):
+    """页数是历史快照里的辅助字段，脏值不能让整批发票打不开。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = {**record.payload, "page_span": dirty_span}
+    db.commit()
+
+    searched = client.get(f"/api/books/{book.id}/invoices/search", headers=auth)
+    assert searched.status_code == 200, searched.text
+    item = next(row for row in searched.json()["items"] if row["id"] == record.id)
+    assert item["page_span"] == 1, item
+
+    detail = client.get(
+        f"/api/books/{book.id}/invoices/batches/{batch.id}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    invoice = next(row for row in detail.json()["invoices"] if row["id"] == record.id)
+    assert invoice["page_span"] == 1, invoice
 
 
 # ---------------------------------------------------------------- 凭证号
@@ -449,6 +472,21 @@ def test_分页票的几页都给(db, book, tmp_path, monkeypatch):
     from app.invoice import print_pages
     pages = print_pages.original_pages(db, book.id, record.id)
     assert len(pages) == 2, pages
+
+
+@pytest.mark.parametrize("dirty_span", ["abc", {"页数": 2}])
+def test_原件预览遇到脏页数仍按一页展示(
+        client, db, book, auth, tmp_path, monkeypatch, dirty_span):
+    batch = _原件批次(db, book, tmp_path, monkeypatch)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = {**record.payload, "page_span": dirty_span}
+    db.commit()
+
+    r = client.get(
+        f"/api/books/{book.id}/invoices/records/{record.id}/original",
+        headers=auth)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["pages"]) == 1, r.json()
 
 
 def test_别家账套的发票看不到原件(client, db, book, auth, tmp_path, monkeypatch):

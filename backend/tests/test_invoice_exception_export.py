@@ -127,6 +127,16 @@ def test_导出的是还没入账的那些(db, book, subjects, make_voucher, cli
     assert len(rows) == 4, rows
 
 
+def test_脏页数在导出里仍按一页显示(db, book, client, auth):
+    batch = _batch(db, book)
+    record = _record(db, book, batch, page_index=0, invoice_no=LONG_NO)
+    record.payload = {**record.payload, "page_span": "abc"}
+    db.commit()
+
+    rows = _rows(_export(client, book, batch, auth))
+    assert rows[0]["页码"] == "1", rows
+
+
 def test_分类按口径给(db, book, subjects, make_voucher, client, auth):
     batch, records = _five_records(db, book, subjects, make_voucher)
 

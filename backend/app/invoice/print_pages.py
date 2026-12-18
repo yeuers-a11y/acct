@@ -47,6 +47,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.invoice import storage
+from app.invoice.payload import page_span_of
 from app.models import InvoiceBatch, InvoiceRecord
 
 log = logging.getLogger("cwq.invoice.print")
@@ -410,7 +411,7 @@ def original_pages(db: Session, book_id: int, record_id: int) -> list[dict]:
         return []
     payload = record.payload or {}
     start = max(0, int(record.page_index or 0))
-    span = max(1, int(payload.get("page_span") or 1))
+    span = page_span_of(payload)
     path = storage.path_for(batch.file_path)
     out: list[dict] = []
     for index in range(start, start + span):
@@ -439,18 +440,12 @@ def pages_by_voucher(db: Session, book_id: int,
     out: dict[int, list[InvoicePage]] = {}
     for record, batch in rows:
         payload = record.payload or {}
-        # 与 ``/periods`` 里那条聚合同一个口径：不是数字、0、负数都按 1 页算。
-        # 这里不这么写，一行脏数据就能让整个打印接口 500。
-        try:
-            span = int(payload.get("page_span") or 1)
-        except (TypeError, ValueError):
-            span = 1
         out.setdefault(record.voucher_id, []).append(InvoicePage(
             voucher_id=record.voucher_id,
             batch_id=batch.id,
             file_path=batch.file_path,
             page_index=max(0, int(record.page_index or 0)),
-            page_span=max(1, span),
+            page_span=page_span_of(payload),
         ))
     return out
 

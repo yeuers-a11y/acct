@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 from app.backup import oss_client
 from app.backup.config import oss_config
 from app.invoice import storage
+from app.invoice.payload import page_span_of
 from app.invoice.print_pages import (
     INVOICE_IMAGE_URL_PREFIX,
     file_digest,
@@ -149,10 +150,7 @@ def image_assets(db: Session, batch_id: int | None = None) -> list[PrintAsset]:
     for row_batch, page_index, payload, file_path in rows:
         if not file_path:
             continue
-        try:
-            span = int((payload or {}).get("page_span") or 1)
-        except (TypeError, ValueError):
-            span = 1
+        span = page_span_of(payload)
         try:
             path = storage.path_for(file_path)
         except ValueError:

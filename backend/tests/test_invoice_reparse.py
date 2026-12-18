@@ -139,6 +139,20 @@ def test_重新解析把失败的发票救回来(db, store, configured, admin_us
     assert lines, "重新解析后仍然没有明细"
 
 
+def test_重新解析遇到脏页数仍按一页处理(db, store, configured, admin_user):
+    batch = service.create_batch(
+        db, configured.id, admin_user,
+        [("十月发票.pdf", (FIXTURES / "inv_a.pdf").read_bytes())])
+    record = db.scalar(
+        select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id))
+    assert record is not None
+    record.payload = {**record.payload, "page_span": "abc"}
+    db.flush()
+
+    result = service.reparse_record(db, batch, record, {})
+    assert result["ready_count"] == 1, result
+
+
 def test_重新解析不会动别的发票(db, store, configured, admin_user, monkeypatch):
     """只重跑那一页 —— 别的记录一根汗毛都不动。"""
     import app.invoice.parser as parser_mod

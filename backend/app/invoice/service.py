@@ -24,6 +24,7 @@ from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
+from app.invoice.payload import page_span_of
 from app.invoice.parser import invoice_dict, parse_pdf_with_fallback
 from app.invoice.text_parser import (
     extract_pages_text, merge_invoice_pages, page_count, parse_page,
@@ -1797,7 +1798,7 @@ def serialize_record(record: InvoiceRecord, subjects: dict[int, Subject] | None 
         "page_index": record.page_index,
         # 这张发票跨了几页（分页票合成后 >1）。界面上的「页码」列据此显示
         # 成「1-3」—— 只给起始页的话，用户会以为第 2、3 页没被读进来。
-        "page_span": int(payload.get("page_span") or 1),
+        "page_span": page_span_of(payload),
         "source_file": _text(payload.get("source_file")),
         "invoice_no": record.invoice_no or _text(meta.get("invoice_no")),
         "issue_date": record.issue_date.isoformat() if record.issue_date else _text(meta.get("issue_date")),
@@ -2595,7 +2596,7 @@ def reparse_record(
 
     texts = extract_pages_text(str(pdf_path))
     start = max(0, int(record.page_index))
-    span = max(1, int((record.payload or {}).get("page_span") or 1))
+    span = page_span_of(record.payload)
     pages = texts[start:start + span]
     if not pages:
         raise ValueError("原文件里找不到这一页")
