@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
 from app.accounting import archive
+from app.accounting.audit_fields import snapshot_of
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.book_deletion import (DELETION_NAME, TRIGGER_RENAME, delete_book,
                                           discard_deleted_book_originals,
@@ -1740,7 +1741,7 @@ def audit_logs(book_id: int, limit: int = Query(100, ge=1, le=1000),
             "id": r.id, "action": r.action, "entity": r.entity, "entity_id": r.entity_id,
             "username": r.username, "detail": r.detail,
             "created_at": r.created_at.isoformat() if r.created_at else None,
-            "before": r.before, "after": r.after,
+            "before": snapshot_of(r.before), "after": snapshot_of(r.after),
         }
         for r in rows
     ]

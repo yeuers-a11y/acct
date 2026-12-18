@@ -23,6 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.accounting.audit_fields import snapshot_of
 from app.accounting.book_deletion import (
     TRIGGER_REVOKE, discard_deleted_book_originals, purge_unowned_books,
 )
@@ -834,7 +835,8 @@ def audit_logs(limit: int = 100, user: SysUser = Depends(get_current_user),
     return [{"id": r.id, "username": r.username, "action": r.action, "entity": r.entity,
              "entity_id": r.entity_id, "detail": r.detail,
              "created_at": r.created_at.isoformat() if r.created_at else None,
-             "before": r.before, "after": r.after} for r in rows]
+             "before": snapshot_of(r.before), "after": snapshot_of(r.after)}
+            for r in rows]
 
 
 # ------------------------------------------------------------ 管理员二次验证
