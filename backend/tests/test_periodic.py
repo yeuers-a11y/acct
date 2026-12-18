@@ -121,6 +121,58 @@ def _draft(row, year, month):
     return draft, warnings
 
 
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("坏", []),
+    (123, []),
+    ({"code": "1001"}, []),
+    (["坏", None, {"code": "1001", "direction": "DEBIT",
+                   "amount": "100.00", "summary": ""}],
+     [{"code": "1001", "direction": "DEBIT",
+       "amount": "100.00", "summary": ""}]),
+])
+def test_规则展示只保留对象分录(raw, expected):
+    assert plugin._present({"id": 1, "entries": raw})["entries"] == expected
+
+
+class _SubjectCtx:
+    def subject_read(self, book_id, year=None):
+        return [
+            {"code": "1001", "id": 11, "name": "库存现金",
+             "active": True, "is_leaf": True},
+            {"code": "1002", "id": 12, "name": "银行存款",
+             "active": True, "is_leaf": True},
+        ]
+
+
+@pytest.mark.parametrize(("dirty_entries", "has_draft"), [
+    ("坏", False),
+    (123, False),
+    ({"code": "1001"}, False),
+    (["坏", None,
+      {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": ""},
+      {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""}],
+     True),
+])
+def test_科目解析与草稿构造容错脏分录(dirty_entries, has_draft):
+    resolved, problems = plugin._resolve_subjects(
+        _SubjectCtx(), 7, [{"id": 1, "entries": dirty_entries}], 2026)
+    draft, problem, warnings = plugin._build_draft(
+        None, _rule(entries=dirty_entries), resolved, 2026, 3)
+
+    assert problems == []
+    assert isinstance(warnings, list)
+    if has_draft:
+        assert draft is not None
+        assert [entry["subject_id"] for entry in draft["entries"]] == [11, 12]
+        assert [(entry["direction"], entry["amount"])
+                for entry in draft["entries"]] == [("DEBIT", "100.00"),
+                                                   ("CREDIT", "100.00")]
+    else:
+        assert resolved == {}
+        assert draft is None
+        assert "分录" in problem
+
+
 def test_build_draft_expands_variables_into_entry_summary():
     row = _rule(entries=[
         {"code": "1001", "direction": "DEBIT", "amount": "100.00",
@@ -368,6 +420,69 @@ def _plan_payload(book, **extra):
         "remark": "", "attachments": 1, "enabled": True,
         **extra,
     }
+
+
+def test_规则列表容错脏分录(periodic, client, auth, db, book):
+    from app.models.periodic import PeriodicRule
+
+    created = client.post(periodic + "/rules", headers=auth,
+                          json=_rule_payload(book))
+    assert created.status_code == 200, created.text
+    row = db.get(PeriodicRule, created.json()["id"])
+    valid = {"code": "1001", "direction": "DEBIT",
+             "amount": "100.00", "summary": ""}
+    row.entries = ["坏", None, valid]
+    db.commit()
+
+    response = client.get(periodic + "/rules", headers=auth,
+                          params={"book_id": book.id})
+
+    assert response.status_code == 200, response.text
+    target = next(item for item in response.json()["rules"]
+                  if item["id"] == row.id)
+    assert target["entries"] == [valid]
+
+
+def test_预览容错脏分录并保持摘要对齐(periodic, client, auth, db, book):
+    from app.models.periodic import PeriodicRule
+
+    created = client.post(periodic + "/rules", headers=auth,
+                          json=_rule_payload(book))
+    assert created.status_code == 200, created.text
+    row = db.get(PeriodicRule, created.json()["id"])
+    original = list(row.entries)
+    row.entries = ["坏", None, *original]
+    db.commit()
+
+    response = client.post(
+        periodic + "/preview", headers=auth,
+        json={"book_id": book.id, "year": 2026, "month": 1})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["plans"]) == 1
+    assert [entry["code"] for entry in body["plans"][0]["entries"]] == [
+        "560207", "1002"]
+
+
+def test_预览容错标量分录(periodic, client, auth, db, book):
+    from app.models.periodic import PeriodicRule
+
+    created = client.post(periodic + "/rules", headers=auth,
+                          json=_rule_payload(book))
+    assert created.status_code == 200, created.text
+    row = db.get(PeriodicRule, created.json()["id"])
+    row.entries = 123
+    db.commit()
+
+    response = client.post(
+        periodic + "/preview", headers=auth,
+        json={"book_id": book.id, "year": 2026, "month": 1})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["plans"] == []
+    assert body["skipped"][0]["reason"] == "分录的科目都没有解析成功"
 
 
 def test_周期记账路径与查询编号越界在请求层拒绝(periodic, client, auth, book):

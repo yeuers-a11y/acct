@@ -361,6 +361,14 @@ def _clean_entries(raw):
     return entries
 
 
+def _entries_of(row):
+    """从规则行读取分录模板，容错历史 JSON 里的标量与非对象元素。"""
+    raw = row.get("entries") if isinstance(row, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
 def _clean_rule(payload, existing=None):
     """把前端提交收敛成一条完整规则。existing 用于编辑时保留 id 之外的全部字段。"""
     if not isinstance(payload, dict):
@@ -503,7 +511,7 @@ def _resolve_subjects(ctx, book_id, rules, year):
     """规则里的科目编码批量解析（走 :func:`_resolve_codes` 那把尺子）。"""
     codes = []
     for row in rules:
-        for entry in (row.get("entries") or []):
+        for entry in _entries_of(row):
             codes.append(entry.get("code"))
     return _resolve_codes(ctx, book_id, codes, year)
 
@@ -531,7 +539,7 @@ def _build_draft(ctx, row, resolved, year, month):
               for item in _variable_catalog(year, month, row, when)}
     warnings = []
     entries = []
-    for entry in row.get("entries") or []:
+    for entry in _entries_of(row):
         code = _text(entry.get("code"))
         subject_id = resolved.get(code)
         if subject_id is None:
@@ -1572,7 +1580,7 @@ def _present(row):
         "name": _text(row.get("name")),
         "day_of_month": int(row.get("day_of_month") or 1),
         "amount": _text(row.get("amount")) or "0.00",
-        "entries": row.get("entries") or [],
+        "entries": _entries_of(row),
         "remark": _text(row.get("remark")),
         "attachments": int(row.get("attachments") or 0),
         "enabled": row.get("enabled") is not False,
@@ -1605,7 +1613,7 @@ def _present_plan(item):
     # 什么」，这是变量写对没写对的唯一现场。编码从规则模板按序号取 —— 草稿
     # 里的分录与规则里的分录是同一顺序（解析不出来的科目在更早一步就整条
     # 规则报错，不会走到这里只剩一条）。
-    template_entries = rule.get("entries") or []
+    template_entries = _entries_of(rule)
     entries = []
     for index, entry in enumerate(draft["entries"]):
         source = template_entries[index] if index < len(template_entries) else {}
