@@ -55,6 +55,9 @@ class RegisterIn(BaseModel):
 # 界面本身只给得出合法年份，但这条接口是开放的 —— 越界的年份要在这里挡回去。
 START_YEAR_MIN = 1900
 START_YEAR_MAX = 2100
+ACCOUNTING_YEAR_MIN = 1900
+ACCOUNTING_YEAR_MAX = 9999
+YearInt = Annotated[int, Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)]
 
 
 class BookIn(BaseModel):
@@ -197,7 +200,7 @@ class SubjectIn(BaseModel):
     # 于是回一句「上级科目不存在」—— 父科目明明就摆在屏幕上。
     # 所以这里**把年度也收进请求体**：查询参数优先，请求体兜底（查询参数没有时）。
     # 两处都收，是为了兼容两种写法，而不是让人挑一个记着。
-    year: Optional[DbInt] = None
+    year: Optional[YearInt] = None
     # **不接受客户端控制（审计 P1-01）。**
     #
     # 「是不是末级」完全由「有没有下级」决定。凭证校验和期初写入都拿

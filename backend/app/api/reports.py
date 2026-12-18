@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.accounting import archive
 from app.accounting.audit_helper import log
 from app.accounting.subject_code_locks import lock_subject_code_configuration
-from app.api.schemas import CellIn, DbId, DbInt
+from app.api.schemas import CellIn, DbId, DbInt, YearInt
 from app.core import warnlog
 from app.core.db import get_db
 from app.core.deps import (get_current_user, get_my_book, require_book_write)
@@ -409,7 +409,7 @@ def _template_year(db: Session, book_id: int, year: int | None) -> int:
 @router.post("/templates/import/preview")
 def preview_template_import(file: UploadFile = File(...), book_id: Optional[DbId] = None,
                             user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
-                            year: Optional[DbInt] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                            year: Optional[YearInt] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                             _gate: None = Depends(require_template_write)):
     """只解析、检查当前账套科目，不创建模板。"""
     try:
@@ -447,7 +447,7 @@ def preview_template_import(file: UploadFile = File(...), book_id: Optional[DbId
 @router.post("/templates/import", status_code=201)
 def import_templates(payload: ImportTemplates, book_id: Optional[DbId] = None,
                      user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
-                     year: Optional[DbInt] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                     year: Optional[YearInt] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                      _gate: None = Depends(require_template_write)):
     """先校验整批，再在一个事务内新建模板；不覆盖内置或已有报表。"""
     try:

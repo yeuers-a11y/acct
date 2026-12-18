@@ -21,8 +21,8 @@ from app.accounting.initialization import (OPENINGS_SOURCE_IMPORT, blocked_reaso
                                            init_state, init_states, mark_openings_ready,
                                            mark_subjects_ready)
 from app.accounting.util import money
-from app.api.schemas import (BookEditIn, BookGroupAssignIn, BookGroupIn, DbId, DbInt,
-                           BookIn, BookOrderIn, CarryForwardIn, CloseIn,
+from app.api.schemas import (BookEditIn, BookGroupAssignIn, BookGroupIn, DbId,
+                           BookIn, BookOrderIn, CarryForwardIn, CloseIn, YearInt,
                            InternalGroupIn, OpeningListIn, ProfitSubjectIn,
                            RetainedSubjectIn, UncloseIn, YearEndIn)
 from app.core import warnlog
@@ -645,7 +645,7 @@ def get_data_version(book: Book = Depends(get_my_book),
 
 @router.get("/{book_id}/init")
 def get_book_init(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-                  year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
+                  year: YearInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
     """某个年度的初始化进度。向导弹窗开起来时先拿它，决定第 2 步锁不锁。
 
     只读接口：谁都能看自己账套的初始化到哪一步了，**写**那一步才要权限。
@@ -662,7 +662,7 @@ def keep_chart_subjects(
     db: Session = Depends(get_db),
     user: SysUser = Depends(get_current_user),
     _link: UserBook = Depends(require_book_write),
-    year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+    year: YearInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
 ):
     """确认「沿用系统标准科目表」，也就是把初始化第 1 步标记为完成。
 
@@ -711,7 +711,7 @@ def skip_openings(
     db: Session = Depends(get_db),
     user: SysUser = Depends(get_current_user),
     _link: UserBook = Depends(require_book_write),
-    year: DbInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+    year: YearInt | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
 ):
     """声明「本期本来就没有期初余额」，把初始化第 2 步标记为完成。
 
@@ -1014,7 +1014,7 @@ def _openings_amounts(db: Session, book: Book, period: Period,
 
 
 @router.get("/{book_id}/openings")
-def get_openings(book_id: int, year: DbInt | None = None, period_id: DbId | None = None,
+def get_openings(book_id: int, year: YearInt | None = None, period_id: DbId | None = None,
                  book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                  request: Request = None):
     """期初余额录入页用：一次拿全科目树 + **这一年度**的期初 + 是否还能改。
@@ -1090,7 +1090,7 @@ def get_openings(book_id: int, year: DbInt | None = None, period_id: DbId | None
 
 
 @router.get("/{book_id}/openings.xlsx")
-def export_openings(book_id: int, year: DbInt | None = None, period_id: DbId | None = None,
+def export_openings(book_id: int, year: YearInt | None = None, period_id: DbId | None = None,
                     book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     """导出成可再导入的 Excel —— 既是备份，也是给下一个人填的模板。"""
     from app.printing import excel as xl
@@ -1133,7 +1133,7 @@ def export_openings(book_id: int, year: DbInt | None = None, period_id: DbId | N
 def parse_openings(book_id: int, file: UploadFile = File(...),
                    basis: str = Query("opening", pattern="^(opening|closing)$"),
                    book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-                   year: DbInt | None = Query(None, description="会计年度（**必带**）：期初挂在这一年的科目表上")):
+                   year: YearInt | None = Query(None, description="会计年度（**必带**）：期初挂在这一年的科目表上")):
     """解析期初余额 Excel，**只解析不落库** —— 前端先给用户预览，确认后才写。
 
     **年度必带**（``?year=``）：期初挂在某一年的科目表上，不说清是哪一年，
@@ -1247,7 +1247,7 @@ def parse_openings(book_id: int, file: UploadFile = File(...),
 
 
 @router.post("/{book_id}/periods")
-def set_openings(book_id: int, payload: OpeningListIn, year: DbInt | None = None,
+def set_openings(book_id: int, payload: OpeningListIn, year: YearInt | None = None,
                  period_id: DbId | None = None,
                  book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                  user: SysUser = Depends(get_current_user),
@@ -1437,7 +1437,7 @@ def carry_forward(book_id: int, period_id: DbId,
 
 
 @router.get("/{book_id}/years/{year}/profit-subject")
-def get_profit_subject(book_id: int, year: DbInt, book: Book = Depends(get_my_book),
+def get_profit_subject(book_id: int, year: YearInt, book: Book = Depends(get_my_book),
                        db: Session = Depends(get_db)):
     """本年利润科目 —— 手工设定优先，其次按候选编码自动识别。
 
@@ -1451,7 +1451,7 @@ def get_profit_subject(book_id: int, year: DbInt, book: Book = Depends(get_my_bo
 
 
 @router.put("/{book_id}/years/{year}/profit-subject")
-def set_profit_subject(book_id: int, year: DbInt, payload: ProfitSubjectIn,
+def set_profit_subject(book_id: int, year: YearInt, payload: ProfitSubjectIn,
                        book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                        user: SysUser = Depends(get_current_user),
                        # 设定会改变结转冲到的科目 —— 只读账套不许改
@@ -1500,7 +1500,7 @@ def set_profit_subject(book_id: int, year: DbInt, payload: ProfitSubjectIn,
 
 
 @router.get("/{book_id}/years/{year}/retained-subject")
-def get_retained_subject(book_id: int, year: DbInt, book: Book = Depends(get_my_book),
+def get_retained_subject(book_id: int, year: YearInt, book: Book = Depends(get_my_book),
                          db: Session = Depends(get_db)):
     """未分配利润科目 —— 手工设定优先，其次按候选编码自动识别。
 
@@ -1514,7 +1514,7 @@ def get_retained_subject(book_id: int, year: DbInt, book: Book = Depends(get_my_
 
 
 @router.put("/{book_id}/years/{year}/retained-subject")
-def set_retained_subject(book_id: int, year: DbInt, payload: RetainedSubjectIn,
+def set_retained_subject(book_id: int, year: YearInt, payload: RetainedSubjectIn,
                          book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                          user: SysUser = Depends(get_current_user),
                          # 设定会改变年度结转冲到的科目 —— 只读账套不许改
