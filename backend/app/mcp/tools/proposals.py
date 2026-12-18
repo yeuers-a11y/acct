@@ -41,6 +41,8 @@ from app.core.config import settings
 from app.mcp.auth import (require_accounting_propose_capability,
                           require_propose_capability)
 from app.mcp.errors import McpBadRequest, McpForbiddenError
+from app.mcp.params import (normalize_date, normalize_direction, normalize_period,
+                             unwrap_item_list)
 from app.mcp.op_schemas import (accounting_operation_schema, items_override,
                                 voucher_operation_schema)
 from app.mcp.schemas import ProposalResult
@@ -56,6 +58,126 @@ from app.mcp.tools.base import (
 )
 
 _PERIOD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+# --------------------------------------------------------------------- 分录写法归一
+#
+# **只改写意思唯一的写法，金额一律不动。** 金额的从严（不收千分位/货币符号、
+# 不替你四舍五入）是 ``accounting.util.amount_text`` 的既定契约，有测试钉着；
+# 这里只处理「换个说法但指的是同一件事」的三类笔误：
+#
+# * 方向写成 ``借``/``贷``/``debit``/``D``/``借方`` → ``DEBIT``/``CREDIT``；
+# * 用科目编码 ``subject_code`` 代替 ``subject_id`` → 按凭证日期所在年度的
+#   科目表解析成 id（科目表每年一份、同码不同 id，所以必须按年度查）；
+# * 用借/贷两栏写法 ``{"debit": "1200"}`` / ``{"credit": "1200"}``（另一栏为空
+#   或 0）→ ``direction`` + ``amount``；两栏都有非零金额时意思不唯一，原样留给
+#   领域层报错。
+#
+# 改写发生在构造 ``ProposalIn`` 之前，所以幂等摘要与写法无关；领域模型仍是
+# ``extra="forbid"``，改写不了的写法照旧被拒。审核页展示的是解析后的科目编码
+# 与名称，人工复核看得到最终挂在哪个科目上。
+
+
+def _is_blank_amount(value: Any) -> bool:
+    if value is None:
+        return True
+    text = str(value).strip()
+    if not text:
+        return True
+    try:
+        from decimal import Decimal, InvalidOperation
+        return Decimal(text) == 0
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _normalize_entry(entry: Any, *, codes: dict[str, int], year: Optional[int],
+                     missing: list[str], where: str) -> Any:
+    if not isinstance(entry, dict):
+        return entry
+    e = dict(entry)
+    direction = e.get("direction")
+    if isinstance(direction, str):
+        e["direction"] = normalize_direction(direction)
+    if "direction" not in e and "amount" not in e and ("debit" in e or "credit" in e):
+        dr, cr = e.get("debit"), e.get("credit")
+        dr_blank, cr_blank = _is_blank_amount(dr), _is_blank_amount(cr)
+        if dr_blank != cr_blank:
+            e.pop("debit", None)
+            e.pop("credit", None)
+            e["direction"] = "CREDIT" if dr_blank else "DEBIT"
+            e["amount"] = cr if dr_blank else dr
+    code = e.get("subject_code")
+    if code is not None and year is not None:
+        text = str(code).strip()
+        sid = codes.get(text)
+        if sid is None:
+            missing.append(f"{where}：{text}")
+        elif e.get("subject_id") in (None, sid):
+            e.pop("subject_code")
+            e["subject_id"] = sid
+        else:
+            raise McpBadRequest(
+                f"{where}：subject_id={e.get('subject_id')} 与 subject_code={text!r}"
+                f"（{year} 年科目表里是 id={sid}）指的不是同一个科目，只传其中一个")
+    return e
+
+
+def _normalize_operations(db, book_id: int, operations: list[Any]) -> list[Any]:
+    """把分录里意思唯一的写法改成领域模型认的标准写法（见上方说明）。"""
+    from sqlalchemy import select
+
+    from app.models import Subject
+
+    # 先收集「哪一年要查哪些编码」，一次查回，不逐条打库。
+    wanted: dict[int, set[str]] = {}
+    years: list[Optional[int]] = []
+    for op in operations:
+        year = None
+        if isinstance(op, dict):
+            raw_date = normalize_date(op.get("voucher_date"))
+            if isinstance(raw_date, str):
+                m = re.match(r"^(\d{4})-\d{2}-\d{2}$", raw_date.strip())
+                year = int(m.group(1)) if m else None
+            entries = unwrap_item_list(op.get("entries"))
+            if year is not None and isinstance(entries, list):
+                for e in entries:
+                    if isinstance(e, dict) and e.get("subject_code") is not None:
+                        wanted.setdefault(year, set()).add(str(e["subject_code"]).strip())
+        years.append(year)
+    codes_by_year: dict[int, dict[str, int]] = {}
+    for year, codes in wanted.items():
+        rows = db.execute(
+            select(Subject.code, Subject.id).where(
+                Subject.book_id == book_id, Subject.year == year,
+                Subject.code.in_(sorted(codes)))).all()
+        codes_by_year[year] = {code: sid for code, sid in rows}
+
+    out: list[Any] = []
+    missing: list[str] = []
+    for idx, (op, year) in enumerate(zip(operations, years), start=1):
+        if not isinstance(op, dict):
+            out.append(op)
+            continue
+        op = dict(op)
+        if isinstance(op.get("voucher_date"), str):
+            op["voucher_date"] = normalize_date(op["voucher_date"])
+        entries = unwrap_item_list(op.get("entries"))
+        if isinstance(entries, list):
+            op["entries"] = [
+                _normalize_entry(e, codes=codes_by_year.get(year or 0, {}), year=year,
+                                 missing=missing, where=f"第 {idx} 个动作第 {n} 条分录")
+                for n, e in enumerate(entries, start=1)]
+        out.append(op)
+    if missing:
+        sample = missing[0].split("：")[-1]
+        raise McpBadRequest(
+            "这些科目编码在凭证日期所在年度的科目表里找不到：" + "；".join(missing[:10])
+            + "。先用 find_subjects 查到末级科目再提交（传 subject_id 或正确的 subject_code）",
+            detail={"next": [{"tool": "find_subjects",
+                                    "arguments": {"book": book_id, "keyword": sample},
+                                    "why": f"查 {sample} 对应的科目"}]})
+    return out
 
 #: 「动作」的三种取值。**这是提案的载荷取值，不是写函数名** ——
 #: 提案领域层按它区分「新增一张」「修改一张」与「删除一张」。
@@ -218,6 +340,101 @@ def _notes(proposal: dict) -> list[str]:
     return notes
 
 
+# --------------------------------------------------------------------- 账务动作写法归一
+#
+# 与凭证分录同一条原则：只改写意思唯一的写法，改不了的原样交给领域模型报错。
+# 账务动作里免验证的会**当场执行**，所以这里刻意不猜「delete」这类可能指凭证
+# 也可能指科目的动作名，也不替调用方补任何会改变执行对象的字段。
+
+_ACTION_ALIASES = {
+    "post": "post_vouchers", "post_voucher": "post_vouchers",
+    "unpost": "unpost_vouchers", "unpost_voucher": "unpost_vouchers",
+    "organize": "organize_vouchers", "organize_voucher": "organize_vouchers",
+    "carry_forward": "carry_forward_profit",
+    "close": "close_period", "unclose": "unclose_period", "reopen_period": "unclose_period",
+    "delete_vouchers": "delete_voucher",
+}
+_CATEGORY_ALIASES = {
+    "资产": "ASSET", "资产类": "ASSET", "负债": "LIABILITY", "负债类": "LIABILITY",
+    "所有者权益": "EQUITY", "所有者权益类": "EQUITY", "权益": "EQUITY", "权益类": "EQUITY",
+    "净资产": "EQUITY", "净资产类": "EQUITY",
+    "成本": "COST", "成本类": "COST", "损益": "PROFIT", "损益类": "PROFIT",
+}
+_SUBJECT_ACTIONS = ("create_subject", "rename_subject", "recode_subject", "delete_subject")
+
+
+def _normalize_accounting_operations(db, book_id: int, operations: list[Any]) -> list[Any]:
+    """账务动作里意思唯一的写法 → 领域模型认的标准写法。
+
+    * ``action`` 简写（``post``/``close``/``organize``…）→ 全名；
+    * ``period``/``month`` → ``period_code``，``2026/09`` → ``2026-09``；
+    * 科目类别写中文或小写（``损益``/``profit``）→ ``PROFIT`` 等；方向 ``借``/``贷`` → ``DEBIT``/``CREDIT``；
+    * 科目动作用 ``subject_code``/``parent_code`` 代替 id → 按 ``year`` 的科目表解析；
+    * 科目动作没给 ``year`` 但给了 ``subject_id``/``parent_id`` → 取该科目所在年度
+      （科目 id 只属于一个年度的科目表，所以这是唯一的）。
+    """
+    from sqlalchemy import select
+
+    from app.models import Subject
+
+    out: list[Any] = []
+    for idx, op in enumerate(operations, start=1):
+        if not isinstance(op, dict):
+            out.append(op)
+            continue
+        op = dict(op)
+        action = op.get("action")
+        if isinstance(action, str):
+            key = action.strip().lower()
+            op["action"] = _ACTION_ALIASES.get(key, key)
+        for alias in ("period", "month"):
+            if alias in op and "period_code" not in op:
+                op["period_code"] = op.pop(alias)
+        if isinstance(op.get("period_code"), str):
+            op["period_code"] = normalize_period(op["period_code"])
+        if op.get("action") in _SUBJECT_ACTIONS:
+            cat = op.get("category")
+            if isinstance(cat, str):
+                c = cat.strip()
+                op["category"] = _CATEGORY_ALIASES.get(c, c.upper() if c.upper() in (
+                    "ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT") else cat)
+            if isinstance(op.get("direction"), str):
+                op["direction"] = normalize_direction(op["direction"])
+            if op.get("year") is None:
+                ref_id = op.get("subject_id") or op.get("parent_id")
+                if isinstance(ref_id, int) or (isinstance(ref_id, str) and ref_id.isdigit()):
+                    year = db.scalar(select(Subject.year).where(
+                        Subject.book_id == book_id, Subject.id == int(ref_id)))
+                    if year is not None:
+                        op["year"] = year
+            year = op.get("year")
+            for code_key, id_key in (("subject_code", "subject_id"), ("parent_code", "parent_id")):
+                code = op.get(code_key)
+                if code is None:
+                    continue
+                if not isinstance(year, int):
+                    raise McpBadRequest(
+                        f"第 {idx} 个动作用 {code_key} 指定科目时必须同时给 year"
+                        "（科目表每年一份，同一编码在不同年度是不同的科目）")
+                text = str(code).strip()
+                sid = db.scalar(select(Subject.id).where(
+                    Subject.book_id == book_id, Subject.year == year, Subject.code == text))
+                if sid is None:
+                    raise McpBadRequest(
+                        f"第 {idx} 个动作：科目编码 {text} 在 {year} 年科目表里找不到",
+                        detail={"next": [{"tool": "find_subjects",
+                                          "arguments": {"book": book_id, "keyword": text},
+                                          "why": f"查 {text} 对应的科目"}]})
+                if op.get(id_key) not in (None, sid):
+                    raise McpBadRequest(
+                        f"第 {idx} 个动作：{id_key}={op.get(id_key)} 与 {code_key}={text!r}"
+                        f"（{year} 年科目表里是 id={sid}）指的不是同一个科目，只传其中一个")
+                op.pop(code_key)
+                op[id_key] = sid
+        out.append(op)
+    return out
+
+
 @mcp_tool(name="propose_voucher_changes", description=_DESC_PROPOSE)
 def propose_voucher_changes(
     ctx: Context,
@@ -252,6 +469,7 @@ def propose_voucher_changes(
                 f"{ACCOUNTING_YEAR_MAX} 年之间（如 2026-08）")
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
+    operations = _normalize_operations(tc.db, book_id, operations)
     api = _proposal_api()
     payload = api.ProposalIn(
         book_id=book_id,
@@ -379,6 +597,7 @@ def propose_accounting_changes(
     require_accounting_propose_capability(tc.db, tc.principal)
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
+    operations = _normalize_accounting_operations(tc.db, book_id, operations)
     api = _accounting_api()
     payload = api.AccountingProposalIn(
         book_id=book_id,

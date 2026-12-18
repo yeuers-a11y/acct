@@ -118,6 +118,16 @@ _DIRECTION = {"借": "DEBIT", "借方": "DEBIT", "debit": "DEBIT", "d": "DEBIT",
               "贷": "CREDIT", "贷方": "CREDIT", "credit": "CREDIT", "c": "CREDIT"}
 
 
+def normalize_direction(value: Any) -> Any:
+    """借/贷方向的各种写法 → ``DEBIT``/``CREDIT``；认不出的原样返回。"""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if text.upper() in ("DEBIT", "CREDIT"):
+        return text.upper()
+    return _DIRECTION.get(text.lower(), value)
+
+
 def _norm_period(text: str) -> str:
     m = _PERIOD_RE.match(text)
     if m and 1 <= int(m.group(2)) <= 12:
@@ -135,6 +145,20 @@ def _norm_date(text: str) -> str:
         return _date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
     except ValueError:  # 2026-02-30 之类：留给下游报错
         return text
+
+
+def normalize_date(value: Any) -> Any:
+    """``2026/03/08``、``20260308``、``2026.3.8`` 等 → ``2026-03-08``；认不出的原样返回。"""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    return _norm_date(value.strip())
+
+
+def normalize_period(value: Any) -> Any:
+    """``2026/09``、``202609``、``2026年9月`` → ``2026-09``；认不出的原样返回。"""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    return _norm_period(value.strip())
 
 
 def _norm_money(text: str) -> str:

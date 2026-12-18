@@ -2790,11 +2790,33 @@ def _enrich_error(
 
     # 工具自己给出的「改这几个参数就能跑通」→ 合并进原入参，生成可直接调用的 next
     retry_with = detail.get("retry_with") if isinstance(detail, dict) else None
+    # 工具自己给出的「先调别的工具查一下」→ 原样作为 next
+    tool_next = detail.get("next") if isinstance(detail, dict) else None
     shown_detail = err_obj.get("detail")
     if isinstance(shown_detail, dict):
         shown_detail.pop("retry_with", None)  # 已经转成 next，不再原样重复
+        shown_detail.pop("next", None)
         if not shown_detail:
             err_obj.pop("detail")
+    if isinstance(tool_next, list):
+        for call in tool_next[:3]:
+            if (isinstance(call, dict) and isinstance(call.get("tool"), str)
+                    and isinstance(call.get("arguments"), dict)):
+                next_calls.append({"tool": call["tool"], "arguments": dict(call["arguments"]),
+                                   "why": str(call.get("why") or "先查清再重试")})
+
+    # 凭证提案挂到了非末级科目 → 直接给出查它下面末级科目的调用
+    if tool == "propose_voucher_changes" and "不是末级科目" in message:
+        book_arg = (call_args or {}).get("book", (call_args or {}).get("book_id"))
+        tail = message.split("请改到末级科目：", 1)[-1]
+        for label in tail.split("、")[:3]:
+            code = label.strip().split(" ", 1)[0]
+            if code and book_arg is not None:
+                next_calls.append({
+                    "tool": "find_subjects",
+                    "arguments": {"book": book_arg, "code_prefix": code, "only_leaf": True},
+                    "why": f"列出 {label.strip()} 下的末级科目，改挂到其中一个",
+                })
     if isinstance(retry_with, list) and tool and tool != "error":
         for patch in retry_with[:3]:
             if not isinstance(patch, dict) or not isinstance(patch.get("arguments"), dict):

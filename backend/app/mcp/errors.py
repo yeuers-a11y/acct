@@ -390,8 +390,19 @@ def _format_validation_error(exc: ValidationError) -> str:
             text = "不允许出现多余字段"
         elif etype == "missing":
             text = "缺少必填字段"
-        elif etype in ("union_tag_invalid", "union_tag_not_found"):
-            text = f"缺少或无法识别的动作类型（{msg}）"
+        elif etype == "union_tag_invalid":
+            ctx = err.get("ctx") or {}
+            text = (f"action={ctx.get('tag')!r} 不是可用动作，可选：{ctx.get('expected_tags')}"
+                    if ctx.get("expected_tags") else f"无法识别的动作类型（{msg}）")
+        elif etype == "union_tag_not_found":
+            text = "缺少 action 字段（每个动作都要写明 action）"
+        elif etype == "string_pattern_mismatch":
+            last = str((err.get("loc") or ("",))[-1])
+            if "period" in last:
+                text = "须为 YYYY-MM（如 2026-09）"
+            else:
+                pattern = (err.get("ctx") or {}).get("pattern")
+                text = f"格式不对（应匹配 {pattern}）" if pattern else msg
         elif etype == "literal_error":
             expected = (err.get("ctx") or {}).get("expected")
             text = f"取值不合法，允许：{expected}" if expected else msg
