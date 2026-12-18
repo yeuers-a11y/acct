@@ -673,8 +673,9 @@ def build_book_overview_payload(
 
 _DESC_LIST_BOOKS = (
     "items[] 列出当前账号已授权的账套清单（含进度与口径备忘 accounting_notes；账套较多时自动折叠历史逐年明细仅留当前年度进度）。"
+    "多本账套共用同一段备忘时，原文只在顶层 shared_accounting_notes 给一次，行内以 accounting_notes_ref 引用。"
     "keyword 按账套名/公司名/别名/备忘模糊筛选（不搜科目表；按铺位或科目反查账套用 find_subjects/global_search）。"
-    "carried（别名 year_fully_closed）= 该年全部期间均已结账，与期间级 has_carry_forward（有无结转凭证）含义不同。"
+    "year_fully_closed = 该年全部期间均已结账，与期间级 has_carry_forward（有无结转凭证）含义不同。"
     "账套名可能带序号前缀，干净公司名在 company_name；其他工具均支持直接传 book=id 或账套名。"
 )
 

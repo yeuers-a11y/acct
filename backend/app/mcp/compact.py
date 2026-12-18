@@ -105,7 +105,18 @@ _NOTE_DROP_PATTERNS: tuple[re.Pattern[str], ...] = (
 #: ``"*"`` 对所有工具生效。
 _NOTE_FIELD_NAMES: dict[str, dict[str, str]] = {
     "*": {"book_id": "book"},
-    "list_books": {"current_year_progress": "rows[].cur_year/closed/vouchers"},
+    "list_books": {
+        "current_year_progress": "rows[].cur_year/closed/vouchers",
+        "items": "rows",
+        "company_name": "company",
+        "year_fully_closed": "year_closed",
+    },
+    "get_book_overview": {
+        "posting_progress": "summary.periods_closed",
+        "pending_invoices": "pending_inv",
+        "unmatched_transactions": "unmatched_tx",
+    },
+    "get_shared_card_links": {"links": "rows"},
     "query_ledger_detail": {
         "book_balance": "rows[].bal",
         "filtered_balance": "rows[].fbal",
@@ -129,10 +140,14 @@ _NOTE_FIELD_NAMES: dict[str, dict[str, str]] = {
         "period_debit": "p_dr", "period_credit": "p_cr",
         "ytd_debit": "ytd_dr", "ytd_credit": "ytd_cr",
         "entries": "period_rows[].cnt",
+        "filtered": "summary",
     },
-    "income_expense_trend": {"totals.subjects_included": "subjects_included"},
+    "income_expense_trend": {
+        "totals.subjects_included": "subjects_included",
+        "series": "rows",
+    },
     "render_report": {"totals.subjects_included": "subjects_included"},
-    "find_subjects": {"by_book": "summary.by_book"},
+    "find_subjects": {"by_book": "summary.by_book", "items": "rows"},
 }
 
 _IDENT_EDGE_BEFORE = r"(?<![A-Za-z0-9_.])"
@@ -564,6 +579,23 @@ def _extract_period(payload: dict[str, Any], tool: str) -> Optional[dict[str, An
     return p or None
 
 
+#: 句末已经有终止标点时，再补「；」会拼出「。；」这种粘连。
+_NOTE_SENTENCE_END = ("。", "！", "？", "；", "!", "?", ";")
+
+
+def _join_notes(parts: list[str]) -> str:
+    """把多条提醒拼成一段：上一条已以句末标点收尾就直接接，不再插「；」。"""
+    out = ""
+    for part in parts:
+        text = part.strip()
+        if not text:
+            continue
+        if out and not out.endswith(_NOTE_SENTENCE_END):
+            out += "；"
+        out += text
+    return out
+
+
 def _clean_notes(
     notes: Any,
     *,
@@ -592,7 +624,7 @@ def _clean_notes(
         if text not in seen:
             seen.add(text)
             out.append(text)
-    return "；".join(out) if out else None
+    return _join_notes(out) if out else None
 
 
 def _compact_artifact(artifact: Any) -> Optional[dict[str, Any]]:
@@ -1518,12 +1550,28 @@ def _render_find_subjects(
     return body, total, returned, truncated, next_calls
 
 
+def _shared_note_ref(idx: int) -> str:
+    """共用备忘的引用键：N1、N2……（短、稳定、不会与账套 id 混淆）。"""
+    return f"N{idx + 1}"
+
+
 def _render_list_books(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
     raw_items = payload.get("items") or []
     compact_rows: list[dict[str, Any]] = []
     active_cnt = 0
+    # 同一段口径备忘常被一组账套共用（如 6 家民宿同一条收入口径），逐行重复
+    # 既占上下文又让人以为是 6 条不同约定：出现 ≥2 次的只在顶层给一次。
+    note_counts: dict[str, int] = {}
+    for b in raw_items:
+        if isinstance(b, dict) and b.get("accounting_notes"):
+            key = str(b["accounting_notes"])
+            note_counts[key] = note_counts.get(key, 0) + 1
+    shared_refs: dict[str, str] = {}
+    for text, n in note_counts.items():
+        if n >= 2:
+            shared_refs[text] = _shared_note_ref(len(shared_refs))
     for b in raw_items:
         if not isinstance(b, dict):
             continue
@@ -1540,7 +1588,11 @@ def _render_list_books(
         if b.get("aliases"):
             row["aliases"] = b["aliases"]
         if b.get("accounting_notes"):
-            row["accounting_notes"] = b["accounting_notes"]
+            ref = shared_refs.get(str(b["accounting_notes"]))
+            if ref:
+                row["accounting_notes_ref"] = ref
+            else:
+                row["accounting_notes"] = b["accounting_notes"]
         sy = b.get("start_year")
         ly = b.get("latest_year")
         if sy is not None and ly is not None:
@@ -1567,8 +1619,10 @@ def _render_list_books(
     returned = len(compact_rows)
     body: dict[str, Any] = {
         "summary": {"total": total, "active": active_cnt},
-        "rows": compact_rows,
     }
+    if shared_refs:
+        body["shared_accounting_notes"] = {ref: text for text, ref in shared_refs.items()}
+    body["rows"] = compact_rows
     next_calls: list[dict[str, Any]] = []
     if len(compact_rows) == 1 and compact_rows[0].get("id") is not None:
         next_calls.append({
@@ -2152,16 +2206,30 @@ def _render_income_expense_trend(
         body["summary"] = summary
 
     if isinstance(totals.get("subjects_included"), list) and totals["subjects_included"]:
-        body["subjects_included"] = [
-            _strip_empty({
+        # ``leaf_subjects`` 是这个一级科目下纳入统计的**末级科目个数**，不是分录笔数
+        # —— 全站 ``cnt`` 都指笔数，同名会让「电费净收益 cnt=1」被读成「只有 1 笔」。
+        # 收入、费用都为 0 的一级科目只列编码名称，不占整行。
+        active_buckets: list[dict[str, Any]] = []
+        idle_buckets: list[str] = []
+        for s in totals["subjects_included"]:
+            if not isinstance(s, dict):
+                continue
+            income = _money_num(s.get("income")) if s.get("income") is not None else _ZERO_MONEY
+            expense = _money_num(s.get("expense")) if s.get("expense") is not None else _ZERO_MONEY
+            if income == _ZERO_MONEY and expense == _ZERO_MONEY:
+                idle_buckets.append(f"{s.get('code') or ''} {s.get('name') or ''}".strip())
+                continue
+            active_buckets.append(_strip_empty({
                 "sc": s.get("code"),
                 "sn": s.get("name"),
-                "income": _money_num(s.get("income")) if s.get("income") is not None else _ZERO_MONEY,
-                "expense": _money_num(s.get("expense")) if s.get("expense") is not None else _ZERO_MONEY,
-                "cnt": int(s.get("subject_count") or 0),
-            })
-            for s in totals["subjects_included"] if isinstance(s, dict)
-        ]
+                "income": income,
+                "expense": expense,
+                "leaf_subjects": int(s.get("subject_count") or 0),
+            }))
+        if active_buckets:
+            body["subjects_included"] = active_buckets
+        if idle_buckets:
+            body["subjects_idle"] = idle_buckets
 
     body["rows"] = _compact_trend_rows(payload.get("series"))
 
@@ -2477,10 +2545,18 @@ def _render_batch_query(payload: dict[str, Any]) -> str:
             else:
                 entry["data"] = raw_sum
         else:
-            entry["error"] = _strip_empty({
-                "code": item.get("error_code") or "error",
-                "message": str(item.get("error_message") or item.get("summary") or "").strip(),
-            })
+            sub_tool = str(item.get("tool") or "")
+            sub_args = item.get("arguments") if isinstance(item.get("arguments"), dict) else None
+            err_obj, err_next = _enrich_error(
+                str(item.get("error_code") or "error"),
+                str(item.get("error_message") or item.get("summary") or "").strip(),
+                item.get("error_detail"),
+                tool=sub_tool or "error",
+                call_args=sub_args,
+            )
+            entry["error"] = _strip_empty(err_obj)
+            if err_next:
+                entry["next"] = [_normalize_next_item(n) for n in err_next[:3]]
         results_out.append(entry)
 
     total = int(payload.get("total") or len(results_out))
@@ -2678,7 +2754,7 @@ def _render_error(
         if str(n).strip() and str(n).strip() != message
     ]
     if extra_notes:
-        out["notes"] = "；".join(extra_notes)
+        out["notes"] = _join_notes(extra_notes)
     if next_calls:
         out["next"] = next_calls[:3]
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -2907,7 +2983,13 @@ def render_compact(
     if artifact is not None:
         envelope_out["artifact"] = artifact
 
-    notes = _clean_notes(payload.get("notes"), tool=tool)
+    raw_notes = payload.get("notes")
+    book_memo = book.get("accounting_notes") if isinstance(book, dict) else None
+    if book_memo and isinstance(raw_notes, list):
+        # 备忘原文已在 book.accounting_notes 里，notes 再念一遍只是重复。
+        memo_note = f"账套口径备忘：{book_memo}"
+        raw_notes = [n for n in raw_notes if str(n or "").strip() != memo_note]
+    notes = _clean_notes(raw_notes, tool=tool)
     if notes:
         envelope_out["notes"] = notes
 

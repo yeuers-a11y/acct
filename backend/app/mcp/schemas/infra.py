@@ -240,6 +240,8 @@ class BatchQueryItemResult(_Row):
     ok: bool = Field(description="该子调用是否成功")
     error_code: Optional[str] = Field(default=None, description="失败时的错误码")
     error_message: Optional[str] = Field(default=None, description="失败时的中文错误说明")
+    error_detail: Optional[dict[str, Any]] = Field(default=None, description="失败时的结构化线索（候选账套、合法取值等）")
+    arguments: Optional[dict[str, Any]] = Field(default=None, description="失败时回显归一后的入参，便于改参重试")
     summary: Optional[str] = Field(default=None, description="紧凑可读结果或错误摘要")
     data: Optional[dict[str, Any]] = Field(default=None, description="结构化出参（仅在 include_raw=true 或 JSON 模式下附带）")
 

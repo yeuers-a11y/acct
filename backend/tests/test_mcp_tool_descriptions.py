@@ -226,7 +226,9 @@ def test_最容易说错话的口径写进了说明(tools):
         "ledger_balance": ["符号", "query_ledger_detail", "结转"],
         "query_ledger_detail": ["search_vouchers", "相反", "paging"],
         "find_subjects": ["年度", "分页"],
-        "list_books": ["carried"],
+        # 紧凑格式里这一列叫 year_closed（出参模型里是 year_fully_closed）。
+        "list_books": ["year_closed" if compact_enabled() else "year_fully_closed",
+                       "has_carry_forward"],
         "get_book_overview": ["1002", "get_fund_line"],
         "get_fund_line": ["BROKEN", "ignored_params"],
         "read_artifact": ["artifact_id", "分页"],

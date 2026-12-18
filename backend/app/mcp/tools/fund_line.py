@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select
 from app.bankstatement import fundline
 from app.core.deps import DB_INT_MAX
 from app.mcp.caliber import (
+    McpPeriodError,
     check_enum,
     clamp_page,
     clamp_page_size,
@@ -19,6 +20,7 @@ from app.mcp.caliber import (
 )
 from app.mcp.errors import (
     McpBadRequest,
+    McpError,
     McpForbiddenError,
     McpInternalError,
     McpNotFoundError,
@@ -391,6 +393,34 @@ def _run_shared_card_bank(
     }
 
 
+def _tx_date_bound(transactions: list[dict[str, Any]], pick) -> Optional[str]:
+    dates = [str(t.get("tx_date"))[:10] for t in transactions if t.get("tx_date")]
+    return pick(dates) if dates else None
+
+
+#: 账面侧自动对齐时最多展开的会计期间数：对账单跨年太久时宁可退回旧口径，
+#: 也不要一次把几十期明细拉出来。
+_ALIGN_MAX_PERIODS = 24
+
+
+def _statement_period_span(bank_data: Optional[dict[str, Any]]) -> Optional[tuple[str, str]]:
+    """银行侧实际流水覆盖的会计期间 ``(起, 止)``（``YYYY-MM``）；没有流水或跨度过大返回 ``None``。"""
+    if not bank_data:
+        return None
+    lo, hi = bank_data.get("tx_date_min"), bank_data.get("tx_date_max")
+    if not lo or not hi:
+        return None
+    try:
+        y1, m1 = int(lo[:4]), int(lo[5:7])
+        y2, m2 = int(hi[:4]), int(hi[5:7])
+    except (TypeError, ValueError):
+        return None
+    span = (y2 * 12 + m2) - (y1 * 12 + m1) + 1
+    if not 1 <= span <= _ALIGN_MAX_PERIODS:
+        return None
+    return lo[:7], hi[:7]
+
+
 def _run_account_bank(
     tc,
     book,
@@ -508,6 +538,10 @@ def _run_account_bank(
         "bank_available": bank_available,
         "from_date": line["from_date"],
         "to_date": line["to_date"],
+        # 银行侧**实际有流水**的首末日期（不受筛选影响）：side='both' 不传期间时
+        # 账面侧按它对齐会计期间，两侧才在比同一段时间。
+        "tx_date_min": _tx_date_bound(line["transactions"], min),
+        "tx_date_max": _tx_date_bound(line["transactions"], max),
         "summary": line["summary"],
         "rows": rows,
         "issues": line["issues"],
@@ -795,6 +829,7 @@ def get_fund_line(
         )
         notes.extend(bank_data["notes"])
 
+    aligned_span: Optional[tuple[str, str]] = None
     if side_mode in ("book", "both"):
         from app.mcp.tools.ledger_detail import run_account_ledger
 
@@ -810,11 +845,7 @@ def get_fund_line(
             if target_subject_code
             else {"subject_id": subject_id}
         )
-        book_data = run_account_ledger(
-            tc, book_obj,
-            **ledger_subj_kwargs,
-            period=inferred_period,
-            from_period=inferred_from_period,
+        ledger_kwargs: dict[str, Any] = dict(
             keyword=keyword,
             direction=want_book_dir,
             periods_mode=periods_mode,
@@ -822,12 +853,34 @@ def get_fund_line(
             fields=(fields if side_mode == "book" else None),
             order=order, page=page, page_size=page_size, compress="none",
         )
+        if side_mode == "both" and period is None and not from_date and not to_date:
+            aligned_span = _statement_period_span(bank_data)
+        if aligned_span is not None:
+            try:
+                book_data = run_account_ledger(
+                    tc, book_obj, **ledger_subj_kwargs,
+                    period=aligned_span[1], from_period=aligned_span[0], **ledger_kwargs,
+                )
+            except (McpError, McpPeriodError):
+                # 对账单早于建账期等：退回「账面只看当前期」的旧口径，提醒照旧给。
+                aligned_span = None
+        if book_data is None:
+            book_data = run_account_ledger(
+                tc, book_obj, **ledger_subj_kwargs,
+                period=inferred_period, from_period=inferred_from_period, **ledger_kwargs,
+            )
         notes.extend(book_data["notes"])
 
     comparison = None
     if side_mode == "both" and bank_data and book_data:
         comparison = _build_comparison(bank_data["summary"], book_data["summary"], bank_data["bank_available"])
-        if period is None and not from_date and not to_date:
+        if aligned_span is not None:
+            span_txt = aligned_span[0] if aligned_span[0] == aligned_span[1] else f"{aligned_span[0]}~{aligned_span[1]}"
+            notes.append(
+                f"双侧对比口径提醒：未指定期间/日期，账面侧已对齐到银行流水覆盖的会计期间 {span_txt}"
+                f"（银行侧按实际流水日期 {bank_data.get('tx_date_min')}~{bank_data.get('tx_date_max')}，账面侧按整月汇总，月初月末可能有时间性差异）。"
+            )
+        elif period is None and not from_date and not to_date:
             notes.append(
                 f"双侧对比口径提醒：未指定期间/日期时，银行侧覆盖全部已导入对账单，账面侧默认仅查当前期间（{book_data.get('period') or ''}），"
                 "两侧时间范围不同，closing_diff_book_minus_bank 仅供参考。"

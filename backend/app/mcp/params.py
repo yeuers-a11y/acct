@@ -159,11 +159,11 @@ def normalize_tool_arguments(
 
 
 def _book_label_row(book: Any) -> dict[str, Any]:
-    return {
-        "id": int(book.id),
-        "name": book.name,
-        "company_name": getattr(book, "company_name", "") or "",
-    }
+    row: dict[str, Any] = {"id": int(book.id), "name": book.name}
+    company = getattr(book, "company_name", "") or ""
+    if company and company != book.name:  # 与账套名相同就不再重复一遍
+        row["company_name"] = company
+    return row
 
 
 def resolve_book_ref(

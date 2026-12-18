@@ -110,7 +110,7 @@ TREND_CALIBER = "report"
 TREND_DESCRIPTION = (
     "按月/季/年统计账套损益类收支趋势与同月同比（已排除结转凭证，与利润表口径一致；成本类不计入）。"
     "同比仅比共同有数月份区间（见 yoy_basis），无法比较时返回 null；负数为红字冲销。"
-    "totals.subjects_included 按一级科目拆出纳入收入/费用的具体科目构成。"
+    "totals.subjects_included 按一级科目拆出纳入收入/费用的具体科目构成（leaf_subjects 是末级科目个数，不是笔数；收支皆 0 的一级科目只列在 subjects_idle）。"
     "支持 books 跨多账套逐本计算（结果在 books[]，顶层仅属锚点 book，不做跨账套合计）。序列在 series[]。"
 )
 

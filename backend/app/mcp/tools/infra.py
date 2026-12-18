@@ -87,9 +87,22 @@ def _bare_tool_name(raw: str) -> str:
     return bare if bare in TOOL_SPECS else name
 
 
-def _failed(call_id: str, tool_name: str, code: str, message: str) -> dict[str, Any]:
-    return {"id": call_id, "tool": tool_name, "ok": False, "error_code": code,
-            "error_message": message, "summary": None, "data": None}
+def _failed(call_id: str, tool_name: str, code: str, message: str, *,
+            detail: Optional[dict[str, Any]] = None,
+            arguments: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """一条失败子调用的回执。
+
+    ``error_detail`` / ``arguments`` 让批量里的失败与直接调用拿到**同样**的纠偏
+    线索（候选账套、合法取值、改好参数的 ``next``）—— 否则 agent 只看到一句
+    「匹配到多本账套」，还得再单独调一次才拿得到候选 id。
+    """
+    out: dict[str, Any] = {"id": call_id, "tool": tool_name, "ok": False, "error_code": code,
+                           "error_message": message, "summary": None, "data": None}
+    if detail:
+        out["error_detail"] = {k: v for k, v in detail.items() if k != "exception"} or None
+    if arguments:
+        out["arguments"] = arguments
+    return out
 
 
 def _run_one(ctx: Context, server, idx: int, item: Any, include_raw: bool,
@@ -108,8 +121,10 @@ def _run_one(ctx: Context, server, idx: int, item: Any, include_raw: bool,
         return _failed(call_id, tool_name, "bad_request",
                        f"未知只读工具 {tool_name!r}；可用：{', '.join(sorted(BATCHABLE_TOOLS))}")
     raw_args = item.get("arguments") if "arguments" in item else item.get("args")
+    echo_args: Optional[dict[str, Any]] = raw_args if isinstance(raw_args, dict) else None
     try:
         call_args = pipeline.normalize_arguments(tool, tool_name, raw_args or {})
+        echo_args = call_args if isinstance(call_args, dict) else echo_args
         kwargs = pipeline.validate_arguments(tool, call_args)
         with pipeline.compact_slot(tool_name, kwargs):
             sub_res = tool.fn(ctx=ctx, **kwargs)
@@ -117,13 +132,17 @@ def _run_one(ctx: Context, server, idx: int, item: Any, include_raw: bool,
                 err = (sub_res.structured_content or {}).get("error") or {}
                 return _failed(call_id, tool_name, err.get("code") or "error",
                                err.get("message") or (
-                                   sub_res.content[0].text if sub_res.content else "调用失败"))
+                                   sub_res.content[0].text if sub_res.content else "调用失败"),
+                               detail=err.get("detail") if isinstance(err.get("detail"), dict) else None,
+                               arguments=echo_args)
             dumped = sub_res.model_dump(mode="json") if isinstance(sub_res, BaseModel) else (
                 sub_res if isinstance(sub_res, dict) else {"value": sub_res})
             summary = render_compact(dumped, tool_name=tool_name, call_args=kwargs)
     except Exception as exc:
         err = to_mcp_error(exc, request_id=request_id)
-        return _failed(call_id, tool_name, err.code, err.message)
+        return _failed(call_id, tool_name, err.code, err.message,
+                       detail=err.detail if isinstance(err.detail, dict) else None,
+                       arguments=echo_args)
     return {"id": call_id, "tool": tool_name, "ok": True, "error_code": None,
             "error_message": None, "summary": summary,
             "data": dumped if include_raw else None}
