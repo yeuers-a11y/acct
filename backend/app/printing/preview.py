@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models import Book, Period, Subject
+from app.printing.fields import indent_of
 from app.printing.template import REPORT_LINE_NO, REPORT_STATIC, report_column_sides
 
 _CATEGORY_CN = {"ASSET": "资产", "LIABILITY": "负债", "EQUITY": "所有者权益",
@@ -341,11 +342,13 @@ def report_rows(payload: dict) -> list[dict]:
         style = row.get("style") or {}
         if not isinstance(style, dict):        # 老数据的 style 可能不是 dict
             style = {}
+        row_indent = indent_of(row.get("indent", 0))
+        right_indent = indent_of(style.get("indent_right", 0))
         item = {
             "label": row.get("label", ""),
-            "indent": row.get("indent", 0),
+            "indent": row_indent,
             "bold": row.get("bold", False),
-            "indent_right": style.get("indent_right", 0),
+            "indent_right": right_indent,
             "bold_right": bool(style.get("bold_right", False)),
             "hidden": False,
         }
@@ -375,11 +378,11 @@ def report_rows(payload: dict) -> list[dict]:
             if col.get("kind") == REPORT_STATIC:
                 if side:                       # 右半：项目名随行存在 style 里
                     item[key] = style.get("label_right") or ""
-                    col_indent[key] = style.get("indent_right", 0)
+                    col_indent[key] = right_indent
                     col_bold[key] = bool(style.get("bold_right", False))
                 else:                          # 左半：就是 row 自己的三个字段
                     item[key] = row.get("label", "")
-                    col_indent[key] = row.get("indent", 0)
+                    col_indent[key] = row_indent
                     col_bold[key] = bool(row.get("bold", False))
             elif col.get("kind") == REPORT_LINE_NO:
                 no = style.get("line_right" if side else "line_left")

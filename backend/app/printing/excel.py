@@ -23,6 +23,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.core.business_time import business_today
+from app.printing.fields import indent_of
 from app.printing.template import ledger_book_period_label
 
 ZERO = Decimal("0")
@@ -1077,21 +1078,17 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
                 # 项目名是用户可控文本：绕过了 _text 就能把报表名/项目名写成公式
                 if side:
                     label = style.get("label_right") or ""
-                    depth = style.get("indent_right", 0)
+                    depth = indent_of(style.get("indent_right", 0))
                     bold = bool(style.get("bold_right"))
                 else:
                     label = row.get("label") or ""
-                    depth = row.get("indent", 0)
+                    depth = indent_of(row.get("indent", 0))
                     bold = bool(row.get("bold"))
                 # 会小企01表：段标题与最外层总计压灰，其余白底。
                 if sk == "SHADE":
                     cell_fill = PatternFill("solid", fgColor="D9D9D9")
                 else:
                     cell_fill = PatternFill()
-                try:
-                    depth = int(depth or 0)
-                except (TypeError, ValueError):
-                    depth = 0
                 c = ws.cell(row=r, column=idx, value=_text("　" * depth + str(label)))
                 c.alignment = LEFT
                 c.font = FONT_CELL_BOLD if bold else FONT_CELL

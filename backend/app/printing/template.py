@@ -39,7 +39,7 @@ from app.core.money import MONEY_ROUNDING
 
 from .fonts import (DEFAULT_EMBEDDED, EMBEDDED_FONTS, embedded_family,
                     embedded_key, font_stylesheet_link)
-from .fields import object_of
+from .fields import indent_of, object_of
 
 # --------------------------------------------------------------------- 纸型
 
@@ -1318,10 +1318,7 @@ def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: 
                 depth = col_indent.get(c["key"], r.get("indent"))
                 if depth is None or depth == "":
                     depth = c.get("indent", 0)
-                try:
-                    depth = int(depth)
-                except (TypeError, ValueError):
-                    depth = 0
+                depth = indent_of(depth)
                 if depth:
                     decls.append(f"padding-left:{5 + depth * 14}px")
                 if col_bold.get(c["key"], r.get("bold")):
