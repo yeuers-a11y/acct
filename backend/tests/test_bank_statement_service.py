@@ -576,6 +576,15 @@ def test_画像按账套隔离(db, book, admin_user, cash, store):
     assert service.list_profiles(db, other.id) == []
 
 
+def test_格式画像拒绝负列号(db, book):
+    with pytest.raises(ValueError, match="非负"):
+        service.save_profile(db, book.id, {
+            "fingerprint": "bad-mapping",
+            "column_mapping": {"DATE": -1},
+        })
+    assert service.list_profiles(db, book.id) == []
+
+
 # ----------------------------------------------------------------------
 # 去重与制证
 # ----------------------------------------------------------------------

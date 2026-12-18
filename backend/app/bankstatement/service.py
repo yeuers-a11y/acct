@@ -723,7 +723,7 @@ def _parse_with_profile(db: Session, book_id: int, data: bytes,
         BankStatementProfile.fingerprint == parsed.fingerprint,
     ))
     if profile is not None and profile.column_mapping:
-        mapping = {str(k): int(v) for k, v in profile.column_mapping.items()}
+        mapping = semantics.normalize_column_mapping(profile.column_mapping) or {}
         if container == formats.CONTAINER_PDF:
             parsed = semantics.parse_grid(
                 _pdf_grid(db, data), column_mapping=mapping)
@@ -759,9 +759,7 @@ def parse_only(db: Session, data: bytes, *,
     """
     from app.bankstatement import pdf_table
 
-    mapping: Optional[dict[str, int]] = None
-    if column_mapping is not None:
-        mapping = {str(k): int(v) for k, v in column_mapping.items()}
+    mapping = semantics.normalize_column_mapping(column_mapping)
     container = formats.sniff(data)
     if container == formats.CONTAINER_PDF:
         if mapping:
@@ -2203,14 +2201,8 @@ def save_profile(db: Session, book_id: int, payload: dict[str, Any]) -> dict[str
     mapping = payload.get("column_mapping") or {}
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("列映射不能为空")
-    clean: dict[str, int] = {}
-    for field, index in mapping.items():
-        if not field:
-            continue
-        try:
-            clean[str(field)] = int(index)
-        except (TypeError, ValueError):
-            raise ValueError("列映射里的列号必须是整数")
+    checked = semantics.normalize_column_mapping(mapping) or {}
+    clean = {field: index for field, index in checked.items() if field}
     profile = db.scalar(select(BankStatementProfile).where(
         BankStatementProfile.book_id == book_id,
         BankStatementProfile.fingerprint == fingerprint,

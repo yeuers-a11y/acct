@@ -755,6 +755,28 @@ def _decimal_or_none(text: str) -> Decimal | None:
 # 解析入口
 # ----------------------------------------------------------------------
 
+def normalize_column_mapping(
+        column_mapping: dict[str, int] | None) -> dict[str, int] | None:
+    """校验人工列映射，列号只能是非负整数。
+
+    Python 的负下标会从行尾反向取列：``-1`` 会把最后一列当成指定字段，
+    超大负数还会在逐行取单元格时抛 ``IndexError``。列号不是业务值，
+    没有「负数表示从右数」的口径，直接在解析入口拒绝。
+    """
+    if column_mapping is None:
+        return None
+    if not isinstance(column_mapping, dict):
+        raise ValueError("列映射必须是对象")
+    checked: dict[str, int] = {}
+    for field, index in column_mapping.items():
+        if not isinstance(field, str):
+            raise ValueError("列映射的字段名必须是字符串")
+        if type(index) is not int or index < 0:
+            raise ValueError("列映射里的列号必须是非负整数")
+        checked[field] = index
+    return checked
+
+
 def parse_statement(data: bytes, *, column_mapping: dict[str, int] | None = None,
                     header_row: int | None = None) -> ParsedStatement:
     """把一份对账单文件解析成流水行。
@@ -797,6 +819,7 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
     指定过了」的场合 —— 自动映射认不出来只是「这一家银行的列名怪」，
     不是「列名里藏着线索」，这时候再自动一遍只会把错的答案又算一遍。
     """
+    checked_mapping = normalize_column_mapping(column_mapping)
     result = ParsedStatement(container=grid.container, sheet=grid.sheet)
     preview = [[cell_text(cell) for cell in row] for row in grid.rows[:20]]
     result.grid_preview = preview
@@ -831,7 +854,7 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
 
     result.header_row = header_index
     result.header_cells = header_cells
-    mapping = (dict(column_mapping) if column_mapping
+    mapping = (checked_mapping if checked_mapping
                else map_columns(header_cells, data_rows[:40]))
     result.column_mapping = mapping
     result.fingerprint = fingerprint_of(grid.container, header_cells)

@@ -211,6 +211,23 @@ def test_对方账号与对方户名分得开():
     assert mapping["CP_ACCOUNT"] != mapping["CP_NAME"]
 
 
+@pytest.mark.parametrize("bad_index", [-1, -999999])
+def test_手工列映射不接受负数(bad_index):
+    """负列号在 Python 里会从行尾取值，不能当成合法列号。"""
+    from app.bankstatement.grid import Grid
+
+    grid = Grid(container="XLS", sheet="Sheet1", rows=[
+        ["交易日期", "金额", "摘要"],
+        ["2026-04-02", "100.00", "收入"],
+    ])
+    with pytest.raises(ValueError, match="非负"):
+        semantics.parse_grid(grid, column_mapping={"DATE": bad_index})
+
+    no_header = Grid(container="XLS", sheet="Sheet1", rows=[["说明"]])
+    with pytest.raises(ValueError, match="非负"):
+        semantics.parse_grid(no_header, column_mapping={"DATE": bad_index})
+
+
 # ----------------------------------------------------------------------
 # 方向判定：五条通路
 # ----------------------------------------------------------------------

@@ -702,6 +702,33 @@ def test_格式画像的存与删(client, auth, db, book):
     assert r.status_code == 200
 
 
+def test_手工列映射负列号返回400且不改原流水(client, auth, book, cash, store):
+    created = _upload(client, auth, book, cash).json()
+    rows_url = f"/api/books/{book.id}/bank-statements/{created['id']}/rows"
+    before = client.get(rows_url, headers=auth).json()
+
+    r = client.post(
+        f"/api/books/{book.id}/bank-statements/{created['id']}/reparse",
+        headers=auth, json={"column_mapping": {"DATE": -999999}})
+
+    assert r.status_code == 400, r.text
+    assert "非负" in r.json()["detail"], r.text
+    assert client.get(rows_url, headers=auth).json() == before
+
+
+def test_格式画像拒绝负列号(client, auth, book):
+    r = client.post(
+        f"/api/books/{book.id}/bank-statement-profiles",
+        headers=auth,
+        json={"fingerprint": "bad-mapping", "column_mapping": {"DATE": -1}},
+    )
+    assert r.status_code == 400, r.text
+    assert "非负" in r.json()["detail"], r.text
+    assert client.get(
+        f"/api/books/{book.id}/bank-statement-profiles", headers=auth
+    ).json() == []
+
+
 def test_格式画像路径的越界编号返回422(client, auth, book):
     r = client.delete(
         f"/api/books/{book.id}/bank-statement-profiles/2147483648",
