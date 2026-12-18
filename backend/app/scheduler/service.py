@@ -24,6 +24,7 @@ from app.maintenance import prune_log_tables
 from app.models import (SCOPE_SYSTEM, STATUS_FAILED, TIER_DAILY, AuditLog, BackupRun,
                         ScheduledTask, ScheduledTaskRun)
 from app.models.system import SysUser
+from app.scheduler.schedule_fields import schedule_of
 
 log = logging.getLogger(__name__)
 LEASE_SECONDS = 600
@@ -161,8 +162,13 @@ def _claim(db, row, now):
         run.status, run.finished_at, run.error_code, run.message = "RUNNING", None, "", ""
         scheduled_for = run.scheduled_for
     else:
+        schedule = schedule_of(row.schedule)
+        if schedule is None:
+            row.enabled = False
+            log.warning("scheduled task disabled: invalid schedule key=%s", row.task_key)
+            return None
         scheduled_for = row.next_run_at
-        row.next_run_at = _next_after_claim(row.schedule, scheduled_for, now)
+        row.next_run_at = _next_after_claim(schedule, scheduled_for, now)
         # Re-enabling a cron task in the same minute must not repeat a finished
         # occurrence or violate its unique key (which would roll back other claims).
         if db.scalar(select(ScheduledTaskRun.run_id).where(

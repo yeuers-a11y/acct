@@ -50,6 +50,7 @@ from app.notify import mfa as mfa_service
 from app.periodic.access import (grant_periodic_access, list_periodic_access,
                                  revoke_periodic_access)
 from app.scheduler import service as scheduler_service
+from app.scheduler.schedule_fields import schedule_of
 from app.sharedcard.access import (grant_sharedcard_access, list_sharedcard_access,
                                    revoke_sharedcard_access)
 
@@ -1556,7 +1557,7 @@ def list_scheduler_tasks(user: SysUser = Depends(get_current_user), db: Session 
     result = []
     for row in db.scalars(select(ScheduledTask).order_by(ScheduledTask.task_key)):
         result.append({"task_key": row.task_key, "owner_type": row.owner_type,
-                       "task_name": row.task_name, "schedule": row.schedule,
+                       "task_name": row.task_name, "schedule": schedule_of(row.schedule),
                        "enabled": row.enabled,
                        "next_run_at": row.next_run_at.isoformat(),
                        "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None})
