@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 from app.invoice import service
 from app.models import InvoiceBatch, InvoiceRecord
@@ -80,6 +81,33 @@ def test_排除行后金额税额从票面合计里扣掉():
     )
     assert (base, tax, total) == (
         Decimal("5.00"), Decimal("0.30"), Decimal("5.30"))
+
+
+def test_人工排除行号容错Unicode与超长数字():
+    override = {
+        "exclude_lines": [0, "1", "²", "9" * 5000, None, "不是行号", True],
+    }
+
+    assert service._excluded_line_indexes(override) == {0, 1}
+
+
+def test_落库覆盖项的脏科目编号自动剔除(db, book, subjects):
+    chosen = subjects["560203"].id
+    invalid = [float("inf"), float("nan"), 10**30, True, "不是编号"]
+    record = SimpleNamespace(id=1, payload={
+        "resolution": {"overrides": {
+            "tax_subject_id": invalid[0],
+            "settlement_subject_id": invalid[2],
+            "line_subjects": {
+                **{str(i): value for i, value in enumerate(invalid)},
+                "9": chosen,
+            },
+        }},
+    })
+
+    saved = service._saved_overrides_by_record(db, book.id, [record])
+
+    assert saved[1] == {"line_subjects": {"9": chosen}}
 
 
 def test_排除明细行后按剩余金额记账而不是票面全额(db, book, subjects):

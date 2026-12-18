@@ -699,7 +699,10 @@ def _usable_subject_ids(db: Session, book_id: int, ids: Iterable[int | None]) ->
     判据逐字一致，区别只在于：那边遇到不能用的会**抛错**，这里把不能用的
     **剔掉**。两处判据必须一致，否则会出现「这里放过去了、那边又炸了」。
     """
-    wanted = {int(v) for v in ids if v is not None}
+    wanted = {
+        subject_id for value in ids
+        if (subject_id := _dirty_subject_id(value)) is not None
+    }
     if not wanted:
         return set()
     rows = db.scalars(
@@ -722,15 +725,38 @@ def _sanitize_saved_override(override: dict[str, Any], usable: set[int]) -> dict
     out = dict(override)
     for key in ("tax_subject_id", "settlement_subject_id"):
         value = out.get(key)
-        if value is not None and int(value) not in usable:
+        subject_id = _dirty_subject_id(value)
+        if value is not None and (subject_id is None or subject_id not in usable):
             out.pop(key)
     lines = out.get("line_subjects")
     if isinstance(lines, dict):
-        kept = {k: v for k, v in lines.items() if v is None or int(v) in usable}
+        kept = {
+            key: value for key, value in lines.items()
+            if value is None
+            or (subject_id := _dirty_subject_id(value)) is not None
+            and subject_id in usable
+        }
         if kept:
             out["line_subjects"] = kept
         else:
             out.pop("line_subjects")
+    return out
+
+
+def _excluded_line_indexes(override: dict[str, Any]) -> set[int]:
+    """人工排除的明细行号；非数字、Unicode 数字与超长串一律忽略。"""
+    raw = override.get("exclude_lines")
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    out: set[int] = set()
+    for index in raw:
+        text = str(index)
+        if not text.isdigit():
+            continue
+        try:
+            out.add(int(text))
+        except (ValueError, OverflowError):
+            continue
     return out
 
 
@@ -1117,10 +1143,7 @@ def _prefetch_statement_candidates(
         direction = matching.direction_for_invoice(invoice_type)
         if direction is None:
             continue
-        excluded = {
-            int(index) for index in override.get("exclude_lines", [])
-            if str(index).isdigit()
-        }
+        excluded = _excluded_line_indexes(override)
         _, _, total = _booked_totals(_meta(record), _lines(record), excluded)
         if total == 0:
             continue
@@ -1212,10 +1235,7 @@ def _plan_statement_settlements(
         direction = matching.direction_for_invoice(invoice_type)
         if direction is None:
             continue
-        excluded = {
-            int(index) for index in override.get("exclude_lines", [])
-            if str(index).isdigit()
-        }
+        excluded = _excluded_line_indexes(override)
         _, _, total = _booked_totals(meta, lines, excluded)
         if total == 0:
             continue
@@ -1387,7 +1407,7 @@ def _build_preview(
             fallback_subject_id = config.get("output_fallback_subject_id")
         line_subjects: dict[int, int] = {}
         line_resolution: list[dict[str, Any]] = []
-        excluded = {int(index) for index in override.get("exclude_lines", []) if str(index).isdigit()}
+        excluded = _excluded_line_indexes(override)
         for index, line in enumerate(lines):
             if index in excluded:
                 line_resolution.append({"line_index": index, "excluded": True, "subject_id": None, "reason": "人工排除"})
@@ -3240,7 +3260,7 @@ def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list
             # 同名往来科目已经接住 —— 不是「没配规则」（用户定的口径不含这一类）。
             continue
         manual = override.get("line_subjects") or {}
-        excluded = {int(i) for i in override.get("exclude_lines") or [] if str(i).isdigit()}
+        excluded = _excluded_line_indexes(override)
         misses: list[tuple[int, str]] = []
         for index, line in enumerate(_lines(record)):
             if index in excluded or str(index) in manual:
