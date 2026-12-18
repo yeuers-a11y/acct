@@ -26,6 +26,8 @@
 """
 from __future__ import annotations
 
+import pytest
+
 from app.invoice import service
 from app.invoice.text_parser import extract_meta
 from app.models import InvoiceBatch, InvoiceRecord, InvoiceRule
@@ -107,6 +109,29 @@ def _preview(db, book, batch, rules=()):
 
 def _entries(preview):
     return preview["resolution"]["entries"]
+
+
+@pytest.mark.parametrize("dirty_payload", [
+    "不是对象",
+    {
+        "meta": "不是对象",
+        "lines": "不是数组",
+        "resolution": "不是对象",
+    },
+])
+def test_快照结构脏数据预览能重算(db, book, dirty_payload):
+    """打开批次会自动重算预览；损坏快照要按空内容收口，不能再 500。"""
+    batch, record = _make_record(
+        db, book, lines=[_line("*办公用品*打印纸", "100.00", "6.00")])
+    record.payload = dirty_payload
+    db.flush()
+
+    previews, _ready, _errors = _preview(db, book, batch)
+
+    assert len(previews) == 1, previews
+    assert previews[0]["meta"] == {}, previews[0]
+    assert previews[0]["lines"] == [], previews[0]
+    assert previews[0]["resolution"]["entries"] == [], previews[0]
 
 
 # ------------------------------------------------- 一、方向：多个本方税号 / 名称

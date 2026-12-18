@@ -137,6 +137,33 @@ def test_脏页数在导出里仍按一页显示(db, book, client, auth):
     assert rows[0]["页码"] == "1", rows
 
 
+def test_快照结构脏数据仍能导出(db, book, client, auth):
+    """脏结构不能把整份异常明细拖成 500；合法的那一行仍按原序号显示。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, page_index=0, invoice_no=LONG_NO)
+    record.payload = {
+        "meta": "不是对象",
+        "lines": [
+            None,
+            {"name": "粮油米面", "display_name": "粮油米面", "amount": "100.00"},
+        ],
+        "resolution": {
+            "total": "100.00",
+            "entries": ["坏分录"],
+            "line_amounts": "不是对象",
+            "line_resolution": ["坏项", {"line_index": 1, "excluded": False}],
+        },
+    }
+    db.commit()
+
+    rows = _rows(_export(client, book, batch, auth))
+
+    assert len(rows) == 1, rows
+    assert rows[0]["发票号码"] == LONG_NO, rows[0]
+    assert rows[0]["价税合计"] == 100, rows[0]
+    assert rows[0]["发票项目"] == "粮油米面 100.00", rows[0]
+
+
 def test_分类按口径给(db, book, subjects, make_voucher, client, auth):
     batch, records = _five_records(db, book, subjects, make_voucher)
 

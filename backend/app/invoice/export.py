@@ -39,7 +39,7 @@ from openpyxl.utils import get_column_letter
 from app.core.business_time import business_now
 from app.core.text_clean import filename_part
 from app.invoice import duplicates, service
-from app.invoice.payload import page_span_of
+from app.invoice.payload import object_of, objects_of, page_span_of
 from app.printing.excel import (MAX_EXPORT_ROWS, ExportTooLarge, _num, _text,
                                 _to_bytes)
 
@@ -130,12 +130,17 @@ def _items(row: dict[str, Any]) -> str:
     ``line_amounts`` 里，也不在 ``价税合计`` 里；照抄票面原额，这一行就
     再也加不平了。
     """
-    lines = row.get("lines") or []
-    resolution = row.get("resolution") or {}
-    amounts = resolution.get("line_amounts") or {}
-    excluded = {int(item.get("line_index"))
-                for item in (resolution.get("line_resolution") or [])
-                if item.get("excluded") and item.get("line_index") is not None}
+    lines = objects_of(row.get("lines"), keep_index=True)
+    resolution = object_of(row.get("resolution"))
+    amounts = object_of(resolution.get("line_amounts"))
+    excluded: set[int] = set()
+    for item in objects_of(resolution.get("line_resolution"), keep_index=True):
+        if not item.get("excluded") or item.get("line_index") is None:
+            continue
+        try:
+            excluded.add(int(item["line_index"]))
+        except (TypeError, ValueError):
+            continue
     parts = []
     for index, line in enumerate(lines):
         name = line.get("display_name") or line.get("name") or ""
@@ -178,8 +183,8 @@ def _date(value: Any) -> Any:
 
 def _sheet_row(row: dict[str, Any]) -> list[Any]:
     """一行发票 → 一行单元格（顺序与 ``HEADERS`` 一致）。"""
-    meta = row.get("meta") or {}
-    resolution = row.get("resolution") or {}
+    meta = object_of(row.get("meta"))
+    resolution = object_of(row.get("resolution"))
     status = _effective_status(row)
     return [
         _text("；".join(_tags(row))),

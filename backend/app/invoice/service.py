@@ -24,7 +24,7 @@ from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
-from app.invoice.payload import page_span_of
+from app.invoice.payload import object_of, objects_of, page_span_of
 from app.invoice.parser import invoice_dict, parse_pdf_with_fallback
 from app.invoice.text_parser import (
     extract_pages_text, merge_invoice_pages, page_count, parse_page,
@@ -138,12 +138,20 @@ def _date(value: Any) -> date | None:
         return None
 
 
+def _payload(record: InvoiceRecord) -> dict[str, Any]:
+    return object_of(record.payload)
+
+
 def _meta(record: InvoiceRecord) -> dict[str, Any]:
-    return (record.payload or {}).get("meta") or {}
+    return object_of(_payload(record).get("meta"))
 
 
 def _lines(record: InvoiceRecord) -> list[dict[str, Any]]:
-    return list((record.payload or {}).get("lines") or [])
+    return objects_of(_payload(record).get("lines"), keep_index=True)
+
+
+def _resolution(record: InvoiceRecord) -> dict[str, Any]:
+    return object_of(_payload(record).get("resolution"))
 
 
 def counterparty(meta: dict[str, Any], invoice_type: str) -> str:
@@ -260,7 +268,7 @@ def _book_date(record: InvoiceRecord) -> date | None:
 
     预览过的发票都有；没有就退回开票日期 —— 跟过去完全一样。
     """
-    resolution = (record.payload or {}).get("resolution") or {}
+    resolution = _resolution(record)
     return _date(resolution.get("book_date")) or record.issue_date
 
 
@@ -319,14 +327,9 @@ def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) 
     """
     wanted: set[int] = set()
     for record in records:
-        resolution = (record.payload or {}).get("resolution") or {}
-        # resolution 该是对象；若不是（脏数据），当作没有科目 ——
-        # 一条坏记录不该让**整个页面** 500。
-        if not isinstance(resolution, dict):
-            continue
-        for item in list(resolution.get("entries") or []) + list(resolution.get("line_resolution") or []):
-            if not isinstance(item, dict):
-                continue
+        resolution = _resolution(record)
+        for item in (objects_of(resolution.get("entries"))
+                     + objects_of(resolution.get("line_resolution"))):
             value = item.get("subject_id")
             if value is None:
                 continue
@@ -338,6 +341,16 @@ def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) 
         return {}
     rows = db.scalars(select(Subject).where(Subject.book_id == book_id, Subject.id.in_(wanted))).all()
     return {row.id: row for row in rows}
+
+
+def subject_for_id(subjects: dict[int, Subject], value: Any) -> Subject | None:
+    """从已取好的科目表里安全取一条；脏的科目 id 当没配。"""
+    if value is None:
+        return None
+    try:
+        return subjects.get(int(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _default_config(db: Session, book_id: int) -> dict[str, Any]:
@@ -657,7 +670,7 @@ def _persisted_overrides(record: InvoiceRecord) -> dict[str, Any]:
     存在 ``payload.resolution.overrides`` 里 —— 预览算完时一起写进去的，
     所以它是「用户上次做好的决定」的存根。
     """
-    resolution = (record.payload or {}).get("resolution") or {}
+    resolution = _resolution(record)
     saved = resolution.get("overrides")
     return dict(saved) if isinstance(saved, dict) else {}
 
@@ -793,8 +806,7 @@ def _is_ignored(record: InvoiceRecord, override: dict[str, Any]) -> bool:
         return False
     if record.status == "IGNORED":
         return True
-    resolution = (record.payload or {}).get("resolution") or {}
-    return bool(resolution.get("ignored"))
+    return bool(_resolution(record).get("ignored"))
 
 
 def _norm_tax_id(value: str) -> str:
@@ -955,8 +967,7 @@ def _resolve_invoice_type(
     if manual not in ("INPUT", "OUTPUT"):
         manual = ""
     stored = str(record.invoice_type or "UNKNOWN")
-    stored_source = str(((record.payload or {}).get("resolution") or {})
-                        .get("direction_source") or "")
+    stored_source = str(_resolution(record).get("direction_source") or "")
     detected, source = _detect_invoice_type(
         meta, config.get("taxpayer_id", ""), own_names)
     if detected == "UNKNOWN":
@@ -1325,8 +1336,8 @@ def _build_preview(
             record.status = "IGNORED"
             record.errors = []
             record.payload = {
-                **(record.payload or {}),
-                "resolution": {**((record.payload or {}).get("resolution") or {}), "ignored": True},
+                **_payload(record),
+                "resolution": {**_resolution(record), "ignored": True},
             }
             previews.append(serialize_record(record, subjects))
             continue
@@ -1605,7 +1616,7 @@ def _build_preview(
         record.issue_date = issue_date
         record.errors = problems
         record.payload = {
-            **(record.payload or {}),
+            **_payload(record),
             "resolution": {
                 "invoice_type": invoice_type,
                 # 方向**凭什么判的**：MANUAL 人工指定 / TAX_ID 按税号 /
@@ -1775,20 +1786,20 @@ def _output_entries(
 
 
 def serialize_record(record: InvoiceRecord, subjects: dict[int, Subject] | None = None) -> dict[str, Any]:
-    payload = record.payload or {}
-    meta = payload.get("meta") or {}
-    lines = payload.get("lines") or []
-    resolution = payload.get("resolution") or {}
+    payload = _payload(record)
+    meta = object_of(payload.get("meta"))
+    lines = objects_of(payload.get("lines"), keep_index=True)
+    resolution = object_of(payload.get("resolution"))
     subjects = subjects or {}
     entries = []
-    for entry in resolution.get("entries") or []:
-        subject = subjects.get(entry.get("subject_id"))
+    for entry in objects_of(resolution.get("entries")):
+        subject = subject_for_id(subjects, entry.get("subject_id"))
         entries.append({**entry, "subject_code": subject.code if subject else "", "subject_name": subject.name if subject else ""})
     # 逐项的科目也要带上编码和名称：界面上「入账科目」那一列显示的是
     # **最终记到哪个科目**，已入账的发票不再能改，只能显示结果。
     line_resolution = []
-    for item in resolution.get("line_resolution") or []:
-        subject = subjects.get(item.get("subject_id"))
+    for item in objects_of(resolution.get("line_resolution"), keep_index=True):
+        subject = subject_for_id(subjects, item.get("subject_id"))
         line_resolution.append({**item, "subject_code": subject.code if subject else "", "subject_name": subject.name if subject else ""})
     resolved = {**resolution, "entries": entries}
     if "line_resolution" in resolution:
@@ -1836,7 +1847,7 @@ def duplicate_warnings(db: Session, batch: InvoiceBatch,
                                   [_book_date(record) for record in wanted])
     probes: list[tuple[InvoiceRecord, duplicates.Probe]] = []
     for record in wanted:
-        resolution = (record.payload or {}).get("resolution") or {}
+        resolution = _resolution(record)
         total = _money(resolution.get("total"))
         if total <= 0:
             continue
@@ -1886,7 +1897,7 @@ def _settlement_subject_id(resolution: dict[str, Any], direction: str,
     销项的借方结算行）。判重要跟**将来真正写进账里的那一条**对齐 ——
     对不上号，比出来的就是另一笔。
     """
-    for entry in resolution.get("entries") or []:
+    for entry in objects_of(object_of(resolution).get("entries")):
         if entry.get("direction") != direction:
             continue
         if _money(entry.get("amount")) != total:
@@ -2386,7 +2397,7 @@ def batch_sources(db: Session, batch_id: int) -> list[str]:
     rows = db.scalars(
         select(InvoiceRecord.payload).where(InvoiceRecord.batch_id == batch_id)
     ).all()
-    return sorted({_text((row or {}).get("source_file")) for row in rows} - {""})
+    return sorted({_text(object_of(row).get("source_file")) for row in rows} - {""})
 
 
 def _lock_batch(db: Session, batch_id: int) -> InvoiceBatch:
@@ -2624,7 +2635,7 @@ def reparse_record(
     config = get_config(db, batch.book_id)
     # 来源文件沿用旧记录的那一个：重新解析的是**同一页**，它原来是从哪个
     # 文件来的还是哪个文件（批次里的「来源文件」列不能凭空变个名字）。
-    source_file = _text((record.payload or {}).get("source_file"))
+    source_file = _text(_payload(record).get("source_file"))
     # 人工改过的东西（选过的进项/销项、手工挑过的科目）要**跟着搬到新记录上** ——
     # 重新解析换掉的是记录（新的记录新的 id），用户改过的那张发票还是那张，
     # 不能让他的修改跟着旧记录一起消失。
@@ -2818,7 +2829,7 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
     subject_years.preload(
         int(entry["subject_id"])
         for record in targets
-        for entry in (((record.payload or {}).get("resolution") or {}).get("entries") or [])
+        for entry in objects_of(_resolution(record).get("entries"))
         if entry.get("subject_id") is not None
     )
     periods = _BookPeriodCache(db, batch.book_id)
@@ -2831,8 +2842,8 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
         # 生成同事务；少认领一张就以冲突回滚，不会留下半批状态。
         _claim_records_for_commit(db, targets)
         for record in targets:
-            resolution = (record.payload or {}).get("resolution") or {}
-            entries = resolution.get("entries") or []
+            resolution = _resolution(record)
+            entries = objects_of(resolution.get("entries"))
             # **凭证日期 = 入账时间**（默认就是开票日期，与过去一致）。
             book_date = _book_date(record)
             if book_date is None:

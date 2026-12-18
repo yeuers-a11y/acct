@@ -252,6 +252,79 @@ def test_结构脏数据不炸整页(db, book):
     assert result["items"][0]["items"] == []
 
 
+def test_明细数组里的脏元素不炸整页(db, book):
+    """数组本身是数组，但其中某个元素不是对象时也不能炸整页。
+
+    检索会逐行按位置取 ``line_resolution``；第一条若是字符串，直接调用
+    ``.get`` 就会把整页拖成 500。合法元素仍要按原来的位置显示。
+    """
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = {
+        **record.payload,
+        "lines": [None, {"name": "办公用品", "display_name": "办公用品",
+                         "amount": "10.00", "tax": "0.00"}],
+        "resolution": {"line_resolution": ["坏元素", {"subject_id": []}]},
+    }
+    db.flush()
+
+    result = search.search_records(db, book.id)
+
+    assert result["total"] == 1
+    items = result["items"][0]["items"]
+    assert [item["name"] for item in items] == ["", "办公用品"], items
+    assert items[1]["subject_name"] == "", items
+
+
+def test_快照结构脏数据批次详情不炸(client, db, book, auth):
+    """批次详情与异常导出共用序列化；结构脏了不能让整批打不开。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = {
+        "meta": "不是对象",
+        "lines": [None, "坏行"],
+        "resolution": {
+            "total": "100.00",
+            "entries": ["坏分录", None],
+            "line_resolution": ["坏项", {"line_index": 1, "excluded": True}],
+        },
+    }
+    db.commit()
+
+    response = client.get(
+        f"/api/books/{book.id}/invoices/batches/{batch.id}", headers=auth)
+
+    assert response.status_code == 200, response.text
+    invoice = next(row for row in response.json()["invoices"]
+                   if row["id"] == record.id)
+    assert invoice["meta"] == {}, invoice
+    assert invoice["lines"] == [{}, {}], invoice
+    assert invoice["resolution"]["entries"] == [], invoice
+    assert invoice["resolution"]["line_resolution"] == [
+        {"subject_code": "", "subject_name": ""},
+        {"line_index": 1, "excluded": True,
+         "subject_code": "", "subject_name": ""},
+    ], invoice
+
+
+def test_顶层不是对象的快照不炸批次详情(client, db, book, auth):
+    """历史快照本身不是对象时，也按空快照展示，不能把批次页拖成 500。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = "不是对象"
+    db.commit()
+
+    response = client.get(
+        f"/api/books/{book.id}/invoices/batches/{batch.id}", headers=auth)
+
+    assert response.status_code == 200, response.text
+    invoice = next(row for row in response.json()["invoices"]
+                   if row["id"] == record.id)
+    assert invoice["meta"] == {}, invoice
+    assert invoice["lines"] == [], invoice
+    assert invoice["resolution"] == {"entries": []}, invoice
+
+
 # -------------------------------------------------------- 组合与账套边界
 
 

@@ -22,8 +22,8 @@ from sqlalchemy import Numeric, case, cast, column, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
-from app.invoice.payload import page_span_of
-from app.invoice.service import counterparty, subjects_by_id
+from app.invoice.payload import object_of, objects_of, page_span_of
+from app.invoice.service import counterparty, subject_for_id, subjects_by_id
 from app.models import InvoiceBatch, InvoiceRecord, Voucher
 
 
@@ -102,16 +102,6 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _obj(value: Any) -> dict[str, Any]:
-    """payload 里该是对象的地方若不是对象（脏数据），就当它是空的。
-
-    一条脏记录不该让**整页**检索 500 —— 用户看到的是「没有发票」，
-    而不是「有一条票的数据坏了」。检索的查询侧已经挡住了脏数据
-    （见 :func:`_item_clause` 与 :func:`_amount_eq`），这里挡的是输出侧。
-    """
-    return value if isinstance(value, dict) else {}
-
-
 def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
                voucher_no: str, batch_filename: str) -> dict[str, Any]:
     """一条检索结果。**只带检索页要显示的东西**。
@@ -119,17 +109,16 @@ def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
     不复用 ``service.serialize_record``：那个是批次预览用的，一条里带着整份
     分录、结算科目来源、逐项科目 —— 一页 50 条就是几千个字段，检索页用不上。
     """
-    payload = record.payload or {}
-    meta = _obj(payload.get("meta"))
-    resolution = _obj(payload.get("resolution"))
-    line_resolution = list(resolution.get("line_resolution") or [])
-    raw_lines = payload.get("lines")
-    lines = raw_lines if isinstance(raw_lines, list) else []
+    payload = object_of(record.payload)
+    meta = object_of(payload.get("meta"))
+    resolution = object_of(payload.get("resolution"))
+    line_resolution = objects_of(
+        resolution.get("line_resolution"), keep_index=True)
+    lines = objects_of(payload.get("lines"), keep_index=True)
     items = []
-    for index, raw in enumerate(lines):
-        line = _obj(raw)
+    for index, line in enumerate(lines):
         hit = line_resolution[index] if index < len(line_resolution) else {}
-        subject = subjects.get(hit.get("subject_id"))
+        subject = subject_for_id(subjects, hit.get("subject_id"))
         items.append({
             "name": _text(line.get("display_name")) or _text(line.get("name")),
             "amount": _text(line.get("amount")),
