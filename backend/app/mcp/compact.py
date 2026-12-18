@@ -917,10 +917,16 @@ def _render_query_ledger_detail(
         if bid is not None and subj_code:
             from_p = (call_args or {}).get("from_period")
             if not from_p and payload.get("from_period") == payload.get("to_period"):
+                kw_arg = (call_args or {}).get("keyword")
+                e_args: dict[str, Any] = {"book": bid, "subject_code": subj_code, "from_period": "earliest"}
+                if kw_arg:
+                    # 拆户时保留 keyword：要的是「这个人的全部历史」，不是整个共户科目
+                    e_args["keyword"] = kw_arg
                 next_calls.append({
                     "tool": "query_ledger_detail",
-                    "arguments": {"book": bid, "subject_code": subj_code, "from_period": "earliest"},
-                    "why": "查看该科目自首期以来的完整滚动明细与历史往来",
+                    "arguments": e_args,
+                    "why": (f"按摘要「{kw_arg}」查该科目自首期以来的全部往来" if kw_arg
+                            else "查看该科目自首期以来的完整滚动明细与历史往来"),
                 })
             if compact_rows and not (call_args or {}).get("include_counterparty") and not any("cp" in r for r in compact_rows):
                 nc_args: dict[str, Any] = {"book": bid, "subject_code": subj_code, "include_counterparty": True}
@@ -1137,6 +1143,35 @@ def _compact_trial_balance(check: Any) -> Optional[dict[str, Any]]:
     return out
 
 
+def _keyword_zero_hit_next(
+    tool: str,
+    book_id: Any,
+    call_args: Optional[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """科目关键词零命中时的下一步：多词拆开单查，再改到凭证/流水/发票里全局找。
+
+    ``keyword`` 只匹配科目编码与全路径。人名、铺位号常常只出现在**摘要**里，
+    多个词也常常不在同一条科目路径上 —— 0 行不等于「账上没有」。
+    """
+    kw = str((call_args or {}).get("keyword") or "").strip()
+    if not kw:
+        return []
+    out: list[dict[str, Any]] = []
+    tokens = [t for t in kw.split() if t]
+    if len(tokens) > 1:
+        for tok in tokens[:2]:
+            args = {k: v for k, v in (call_args or {}).items() if k not in ("keyword", "page")}
+            args["keyword"] = tok
+            out.append({"tool": tool, "arguments": args,
+                        "why": f"多个词要同时出现在一条科目路径上；单独查「{tok}」"})
+    g_args: dict[str, Any] = {"query": kw}
+    if book_id is not None:
+        g_args["book"] = book_id
+    out.append({"tool": "global_search", "arguments": g_args,
+                "why": "keyword 只匹配科目编码/路径；改在凭证摘要、银行流水、发票里定位"})
+    return out
+
+
 def _render_ledger_balance(
     payload: dict[str, Any],
     *,
@@ -1268,6 +1303,9 @@ def _render_ledger_balance(
 
     paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
     total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
+    if not total:
+        next_calls.extend(_keyword_zero_hit_next(
+            "ledger_balance", book["id"] if book else payload.get("book_id"), call_args))
     returned = len(compact_rows)
     truncated = bool(
         payload.get("artifact")
@@ -1538,6 +1576,10 @@ def _render_find_subjects(
                     "arguments": {"book": target_book, "subject_code": leaf_hit["sc"], "from_period": "earliest"},
                     "why": f"查看末级科目「{leaf_hit['sc']} {leaf_hit.get('sn', '')}」滚动明细与余额",
                 })
+
+    if not total:
+        next_calls.extend(_keyword_zero_hit_next(
+            "find_subjects", book["id"] if book else payload.get("book_id"), call_args))
 
     paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
     returned = len(compact_rows)
@@ -2016,6 +2058,15 @@ def _render_global_search(
         next_calls.append(item)
 
     total = len(books_list) + subj_total + voucher_total + len(fs_list) + bank_total + inv_total
+    tokens = payload.get("tokens") if isinstance(payload.get("tokens"), list) else []
+    if not total and len(tokens) > 1:
+        # 多词是 AND：任一个词对不上就整体 0。拆开单查，看是哪个词拖了后腿。
+        for tok in tokens[:3]:
+            next_calls.append({
+                "tool": "global_search",
+                "arguments": {"query": tok},
+                "why": f"多个词须同时命中；单独查「{tok}」",
+            })
     returned = len(books_list) + len(subj_list) + len(voucher_list) + len(fs_list) + len(bank_list) + len(inv_list)
     count_cut = any(
         isinstance(payload.get(tk), int) and isinstance(payload.get(lk), list) and payload[tk] > len(payload[lk])

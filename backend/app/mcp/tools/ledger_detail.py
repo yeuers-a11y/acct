@@ -408,6 +408,12 @@ def run_account_ledger(
             f"已按摘要「{str(keyword).strip()}」拆户：命中 {len(entries)}/{full_entry_count} 笔；"
             "summary 与 book_balance 仍为全科目口径，单户小计看 filtered_summary / filtered_balance。"
         )
+        if not entries and not from_period and start_period.id == target_period.id:
+            # 「命中 0/0」最容易被读成「这个人在这个科目上没有往来」——其实只查了一个月。
+            notes.append(
+                f"本次只查了 {target_period.code} 一期（未传 from_period）；"
+                "拆户查个人往来应传 from_period='earliest' 覆盖全部历史。"
+            )
 
     is_cash_subj = is_cash_code(subject.code)
     bank_available = False
