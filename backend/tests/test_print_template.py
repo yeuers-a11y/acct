@@ -1,4 +1,5 @@
 """打印模板引擎：模板归一化、纸型、金额大写、HTML 渲染。"""
+import math
 import re
 from decimal import Decimal
 
@@ -73,6 +74,31 @@ def test_列宽归一化到100():
     ]})
     widths = [c["width"] for c in tpl["columns"]]
     assert widths == [25.0, 25.0, 50.0]
+
+
+def test_模板的非有限与超量级数值按默认值归一():
+    tpl = validate_template("VOUCHER", {
+        "columns": [
+            {"key": "a", "width": float("nan"), "indent": float("inf")},
+            {"key": "b", "width": float("inf")},
+            {"key": "c", "width": 10 ** 400},
+        ],
+        "voucher": {
+            "rows_per_page": float("inf"),
+            "slots_per_page": float("-inf"),
+        },
+    })
+
+    widths = [c["width"] for c in tpl["columns"]]
+    assert all(math.isfinite(width) and width > 0 for width in widths)
+    assert abs(sum(widths) - 100) < 0.01
+    assert [c["indent"] for c in tpl["columns"]] == [0, 0, 0]
+    assert tpl["voucher"]["rows_per_page"] == 5
+    assert tpl["voucher"]["slots_per_page"] == 2
+
+    ledger = validate_template(
+        "LEDGER", {"ledger_book": {"rows_per_page": float("inf")}})
+    assert ledger["ledger_book"]["rows_per_page"] == 25
 
 
 def test_未知纸型报错并列出可选项():

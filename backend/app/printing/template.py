@@ -461,11 +461,23 @@ def _num(value: Any, default: float, low: float, high: float) -> float:
     """
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         value = float(default)
-    if value != value or value in (float("inf"), float("-inf")):   # NaN / 无穷
+    if not math.isfinite(value):
         value = float(default)
     return max(low, min(high, value))
+
+
+def _int(value: Any, default: int) -> int:
+    """把模板里的行数、缩进等整数字段安全转成整数。
+
+    JSON 解码会接受 ``Infinity`` / ``NaN``，而 ``int(float("inf"))``
+    抛出的是 ``OverflowError``；与 ``ValueError`` 一样按损坏模板回落。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _safe_font(value: Any) -> str:
@@ -613,35 +625,31 @@ def validate_template(scope: str, content: dict | None) -> dict:
             {
                 "key": str(c["key"]),
                 "label": str(c.get("label", "")),
-                "width": max(0.5, float(c.get("width", 10) or 10)),
+                "width": _num(c.get("width", 10) or 10, 10, 0.5, float("inf")),
                 "align": align if align in ALIGN else "left",
-                "indent": int(c.get("indent", 0) or 0),
+                "indent": _int(c.get("indent", 0) or 0, 0),
                 # 表头竖排（用友总账的「方向」列：窄到只能把「方」「向」摞起来）。
                 # **默认 False**：绝大多数列都是横排的。
                 "vertical": bool(c.get("vertical", False)),
             }
         )
-    total = sum(c["width"] for c in cleaned) or 1.0
+    scale = max(c["width"] for c in cleaned)
+    total = sum(c["width"] / scale for c in cleaned)
     for c in cleaned:
-        c["width"] = round(c["width"] / total * 100.0, 4)   # 归一化到 100%
+        c["width"] = round(c["width"] / scale / total * 100.0, 4)   # 归一化到 100%
     merged["columns"] = cleaned
 
     if scope == "VOUCHER":
         voucher = merged.setdefault("voucher", {})
-        try:
-            rows_per_page = int(voucher.get("rows_per_page", 5) or 5)
-        except (TypeError, ValueError):
-            rows_per_page = 5
+        rows_per_page = _int(voucher.get("rows_per_page", 5) or 5, 5)
         # 会计凭证的物理版式固定最多五行，不能通过模板把分录挤到下一张纸上。
         voucher["rows_per_page"] = max(1, min(5, rows_per_page))
         # **一张 A4 纸上放几张凭证**（1 或 2）。这一项取代了原先「靠纸型决定
         # 放几张」：纸型固定 A4 之后，「A4 一页一张」就只能自己说了。
         # 老模板没这个字段时按它原来的纸型推（上面 _legacy_slots 已算好），
         # 所以一张 A5 版式的历史模板**不会**因为这次改动变成一页两张。
-        try:
-            slots_per_page = int(voucher.get("slots_per_page", _legacy_slots))
-        except (TypeError, ValueError):
-            slots_per_page = _legacy_slots
+        slots_per_page = _int(
+            voucher.get("slots_per_page", _legacy_slots), _legacy_slots)
         voucher["slots_per_page"] = 1 if slots_per_page <= 1 else 2
         voucher["split_number"] = bool(voucher.get("split_number", True))
         voucher["fill_rows"] = bool(voucher.get("fill_rows", True))
@@ -711,10 +719,7 @@ def validate_template(scope: str, content: dict | None) -> dict:
             # 值会留着，下游 ``tpl.get("ledger_book") or {}`` 拿到的仍是它。
             lb = {}
             merged["ledger_book"] = lb
-        try:
-            rows_per_page = int(lb.get("rows_per_page", 26) or 26)
-        except (TypeError, ValueError):
-            rows_per_page = 25
+        rows_per_page = _int(lb.get("rows_per_page", 26) or 26, 25)
         # 一页至少一行、至多一百行。上限是防呆：写坏了的模板不该让服务端
         # 一次渲染一百页纸（那是给自己挖的坑，也是给打印机的）。
         lb["rows_per_page"] = max(1, min(100, rows_per_page))
