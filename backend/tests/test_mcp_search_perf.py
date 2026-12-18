@@ -25,7 +25,7 @@ from app.mcp.caliber import build_subject_paths
 from app.models import Book, Subject, UserBook
 from app.seed.chart_of_accounts import install_chart
 from tests.conftest import TEST_DB_URL, build_voucher_factory
-from tests.mcp_helpers import call_tool, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
 
 
 @pytest.fixture
@@ -335,15 +335,15 @@ def test_global_search_科目最新年优先与历史年回退_及凭证溢出�
         f"按 year 过滤仍在使用破坏索引的 EXTRACT(year)：{[q for q in sqls if 'extract(year' in q.lower()]}"
     )
 
-    # 5) 越界 year（如 20261 或 0）应平滑返回空结果，不应因 date() 抛 ValueError 变 400
+    # 5) 越界 year（如 20261 或 0）必须返回结构化 bad_request，不能漏到 date() 抛 ValueError
     for bad_year in (20261, 0):
-        res_oob = call_tool(
+        err = call_tool_expect_error(
             "global_search", principal,
             query="溢出校验单", book_id=b.id, year=bad_year,
         )
-        assert res_oob["voucher_total"] == 0
-        assert res_oob["bank_total"] == 0
-        assert res_oob["invoice_total"] == 0
+        assert err.code == "bad_request"
+        assert "会计年度" in err.message
+        assert "1900" in err.message and "9999" in err.message
 
 
 def test_migration_0072_降级并重升回填完整():
