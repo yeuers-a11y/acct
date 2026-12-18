@@ -92,6 +92,84 @@ _SUGGEST_ONLY_HINTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# --------------------------------------------------------------------- 取值归一
+#
+# **只收「意思唯一」的写法**：模型常把期间写成「2026/11」「2026年11月」，
+# 金额带千分位或货币符号，方向写「借」——意思没有任何歧义，却要被打回去
+# 重试一轮。这里把它们改写成标准格式；拿不准的（「2026-13」「date」这种）
+# 原样放行，由下游给出带合法取值的报错。
+
+_PERIOD_KEYS = frozenset({"period", "from_period", "to_period"})
+_DATE_KEYS = frozenset({"from_date", "to_date"})
+_MONEY_KEYS = frozenset({"amount", "min_amount", "max_amount",
+                         "voucher_total_min", "voucher_total_max"})
+_PERIOD_RE = re.compile(r"^(\d{4})\s*(?:[-/.年]\s*)?(\d{1,2})\s*月?$")
+_DATE_SEP_RE = re.compile(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?$")
+_DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+#: 千分位分组必须规整（1,010 / 12,345.60），「1,01」这类不当千分位处理。
+_THOUSANDS_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_GRANULARITY = {
+    "month": "month", "m": "month", "monthly": "month", "月": "month", "月度": "month", "按月": "month",
+    "quarter": "quarter", "q": "quarter", "quarterly": "quarter", "季": "quarter", "季度": "quarter",
+    "按季": "quarter", "year": "year", "y": "year", "yearly": "year", "annual": "year",
+    "年": "year", "年度": "year", "按年": "year",
+}
+_DIRECTION = {"借": "DEBIT", "借方": "DEBIT", "debit": "DEBIT", "d": "DEBIT",
+              "贷": "CREDIT", "贷方": "CREDIT", "credit": "CREDIT", "c": "CREDIT"}
+
+
+def _norm_period(text: str) -> str:
+    m = _PERIOD_RE.match(text)
+    if m and 1 <= int(m.group(2)) <= 12:
+        return f"{m.group(1)}-{int(m.group(2)):02d}"
+    return text
+
+
+def _norm_date(text: str) -> str:
+    from datetime import date as _date
+
+    m = _DATE_SEP_RE.match(text) or _DATE_COMPACT_RE.match(text)
+    if not m:
+        return text
+    try:
+        return _date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:  # 2026-02-30 之类：留给下游报错
+        return text
+
+
+def _norm_money(text: str) -> str:
+    t = text.strip()
+    for prefix in ("¥", "￥", "RMB", "CNY"):
+        if t.upper().startswith(prefix):
+            t = t[len(prefix):].strip()
+    if t.endswith("元"):
+        t = t[:-1].strip()
+    if _THOUSANDS_RE.match(t):
+        t = t.replace(",", "")
+    return t
+
+
+def normalize_arg_value(tool_name: str, key: str, value: Any) -> Any:
+    """把意思唯一的取值写法改写成标准格式；其它一律原样返回。"""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if key in _PERIOD_KEYS:
+        return value if text.lower() == "earliest" else _norm_period(text)
+    if key in _DATE_KEYS:
+        return _norm_date(text)
+    if key in _MONEY_KEYS:
+        return _norm_money(text)
+    if key == "granularity":
+        return _GRANULARITY.get(text.lower(), value)
+    if key == "direction":
+        # 银行侧的 IN/OUT 不动；只把借/贷的各种写法归到 DEBIT/CREDIT。
+        return _DIRECTION.get(text.lower(), value)
+    return value
+
+
 def normalize_tool_arguments(
     tool_name: str,
     arguments: dict[str, Any],
@@ -111,6 +189,10 @@ def normalize_tool_arguments(
         if k in allowed:
             normalized[k] = v
 
+    # 第一遍半：意思明确的取值写法归一（「2026/11」「1,010.00」「借」……）
+    for k in list(normalized):
+        normalized[k] = normalize_arg_value(tool_name, k, normalized[k])
+
     # 第二遍：对不在 allowed 内的参数尝试同义归一
     for k, v in arguments.items():
         if k in allowed:
@@ -128,7 +210,7 @@ def normalize_tool_arguments(
             if {k, mapped} == {"sort", "order"} and str(v).lower() not in ("asc", "desc"):
                 unknown.append(k)
                 continue
-            normalized[mapped] = v
+            normalized[mapped] = normalize_arg_value(tool_name, mapped, v)
         else:
             unknown.append(k)
 

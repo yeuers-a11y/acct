@@ -222,10 +222,12 @@ def test_没有权限的账套整次拒绝(db, plain_user, book, subjects):
 
 
 def test_期间格式不合法报参数错误(db, book, subjects, principal):
+    # 「2026/03」这类意思唯一的写法入口会归一成 2026-03（见 params.normalize_arg_value），
+    # 这里用一个真正认不出的写法。
     failure = call_tool_expect_error("query_ledger_detail", principal,
                                      book_id=book.id,
                                      subject_id=subjects["1002"].id,
-                                     period_code="2026/03")
+                                     period_code="三月")
     assert failure.code == "bad_request"
 
 

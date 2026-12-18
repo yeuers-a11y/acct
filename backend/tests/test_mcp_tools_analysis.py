@@ -420,10 +420,11 @@ def test_不存在的期间给出结构化400(db, book, principal):
     assert failure.code == "bad_request"
     assert "2026-12" in failure.message
 
+    # 「2026/03」会被入口归一成 2026-03；用真正认不出的写法测格式报错。
     bad_format = call_tool_expect_error("render_report", principal,
                                          book_id=book.id,
                                          template_code="INCOME_SHEET",
-                                         period_code="2026/03")
+                                         period_code="三月")
     assert bad_format.code == "bad_request"
     assert "YYYY-MM" in bad_format.message
 
