@@ -791,6 +791,75 @@ def test_格式画像拒绝负列号(client, auth, book):
     ).json() == []
 
 
+@pytest.mark.parametrize("dirty_mapping", [
+    "坏",
+    123,
+    ["坏"],
+    {"DATE": -1},
+    {"DATE": "2"},
+    {"DATE": 0, "TIME": "1"},
+    {"": 0},
+])
+def test_格式画像列表容错脏列映射(client, auth, db, book, dirty_mapping):
+    """已存画像的列映射损坏时按空对象返回，不能把脏形状透给前端。"""
+    from app.models import BankStatementProfile
+
+    created = client.post(
+        f"/api/books/{book.id}/bank-statement-profiles",
+        headers=auth,
+        json={"fingerprint": "dirty-profile", "column_mapping": {"DATE": 0}},
+    )
+    assert created.status_code == 201, created.text
+    profile = db.get(BankStatementProfile, created.json()["id"])
+    profile.column_mapping = dirty_mapping
+    db.commit()
+
+    valid = client.post(
+        f"/api/books/{book.id}/bank-statement-profiles",
+        headers=auth,
+        json={"fingerprint": "valid-profile",
+              "column_mapping": {"DATE": 0, "IN": 2}},
+    )
+    assert valid.status_code == 201, valid.text
+    response = client.get(
+        f"/api/books/{book.id}/bank-statement-profiles", headers=auth)
+    assert response.status_code == 200, response.text
+    by_fingerprint = {item["fingerprint"]: item["column_mapping"]
+                      for item in response.json()}
+    assert by_fingerprint["dirty-profile"] == {}
+    assert by_fingerprint["valid-profile"] == {"DATE": 0, "IN": 2}
+
+
+@pytest.mark.parametrize("dirty_mapping", [
+    "坏",
+    123,
+    ["坏"],
+    {"DATE": -1},
+    {"DATE": "2"},
+])
+def test_上传套用脏格式画像时回退自动解析(
+        client, auth, db, book, cash, store, dirty_mapping):
+    """匹配到损坏的已存画像时忽略它，继续按自动识别入库而不是报解析失败。"""
+    from app.models import BankStatementProfile
+
+    first = _upload(client, auth, book, cash)
+    assert first.status_code == 201, first.text
+    fingerprint = first.json()["diagnosis"]["fingerprint"]
+    created = client.post(
+        f"/api/books/{book.id}/bank-statement-profiles",
+        headers=auth,
+        json={"fingerprint": fingerprint, "column_mapping": {"DATE": 0}},
+    )
+    assert created.status_code == 201, created.text
+    profile = db.get(BankStatementProfile, created.json()["id"])
+    profile.column_mapping = dirty_mapping
+    db.commit()
+
+    again = _upload(client, auth, book, cash)
+    assert again.status_code == 201, again.text
+    assert again.json()["row_count"] == 5
+
+
 def test_格式画像路径的越界编号返回422(client, auth, book):
     r = client.delete(
         f"/api/books/{book.id}/bank-statement-profiles/2147483648",

@@ -701,6 +701,23 @@ def _completeness(parsed: semantics.ParsedStatement) -> int:
     return score
 
 
+def _profile_column_mapping(value: Any) -> dict[str, int]:
+    """读取已存格式画像的列映射；损坏结构整体按空映射处理。
+
+    手工列映射的入口校验由 :func:`semantics.normalize_column_mapping`
+    负责，但画像表是历史 JSONB，不能因为一条脏记录让列表透出错误形状，
+    或把之后所有同格式上传都挡成解析失败。任一映射项损坏就整份放弃，
+    交回自动识别，避免把半份映射当成用户意图去解析金额。
+    """
+    if not isinstance(value, dict) or not value:
+        return {}
+    try:
+        checked = semantics.normalize_column_mapping(value) or {}
+    except ValueError:
+        return {}
+    return {field: index for field, index in checked.items() if field}
+
+
 def _parse_with_profile(db: Session, book_id: int, data: bytes,
                         ) -> tuple[semantics.ParsedStatement, Optional[BankStatementProfile]]:
     """解析一份文件，顺带套用**记住的格式画像**。
@@ -723,8 +740,9 @@ def _parse_with_profile(db: Session, book_id: int, data: bytes,
         BankStatementProfile.book_id == book_id,
         BankStatementProfile.fingerprint == parsed.fingerprint,
     ))
-    if profile is not None and profile.column_mapping:
-        mapping = semantics.normalize_column_mapping(profile.column_mapping) or {}
+    mapping = (_profile_column_mapping(profile.column_mapping)
+               if profile is not None else {})
+    if profile is not None and mapping:
         if container == formats.CONTAINER_PDF:
             parsed = semantics.parse_grid(
                 _pdf_grid(db, data), column_mapping=mapping)
@@ -2184,7 +2202,7 @@ def list_profiles(db: Session, book_id: int) -> list[dict[str, Any]]:
     return [{
         "id": row.id,
         "fingerprint": row.fingerprint,
-        "column_mapping": row.column_mapping,
+        "column_mapping": _profile_column_mapping(row.column_mapping),
         "hit_count": row.hit_count,
         "created_at": row.created_at.isoformat() if row.created_at else "",
     } for row in rows]
