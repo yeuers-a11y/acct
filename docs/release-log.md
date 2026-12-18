@@ -12,6 +12,55 @@
 
 ---
 
+## 2026-12-18 · 生产机 43.138.178.174（前端测试契约对齐，恢复 CI 全绿并发布）`42db9a9`
+
+**上的是什么**：宿主整包，HEAD `42db9a994078514dc33e8952ee381c91060bef05`（线上被替换的是 `22e09f141686`）。
+自 `22e09f14` 起累计 303 个提交（含发票/金额/日期口径修复、离页守卫、共享卡与 MCP 性能收口等）；
+本次修复提交只改 7 个前端测试文件（28+/15−），把源码断言与测试夹具对齐到已上线的实现：
+`batchMutationBusy` 批级锁、`statementStructureBusy`/`rowWriteBusy` 按钮禁用条件、
+期初页换账套/年度时先 `invalidatePageContext()`、内部账套移出加 try/catch，以及
+`single_source` 金额形态判据不再把 `ms / 100` 的耗时换算误判为金额格式化。
+**生产代码未改**；无 schema 迁移，`requirements.lock` 与 `deploy/` 未改。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| GitHub Actions CI（run `50223636942`） | **7 / 7 全绿** | backend / frontend / docker / deploy / docs / build-artifacts 全过 |
+| 前端 `node --test tests/*.test.mjs`（本地） | **515 passed / 0 failed** | 修复前 7 个文件失败；修复后与 CI 一致 |
+| 前端 `npm run check`、`npm run build`（本地） | **通过** | 语法自检 413 个文件；构建 177 个预压缩文件 |
+| 迁移链 | **空操作** | schema 保持 `0092_sharedcard_alloc_row_index (head)`；迁移前已备份数据库（283,760 行） |
+| 目标机 `sha256sum --check` | **3 个 OK** | 本地与目标机各校验一次；发布脚本与产物同版（`14a1eaed335a`） |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-42db9a994078.log`，退出码 `/root/deploy-42db9a994078.exit` |
+
+### 投放与发布
+
+产物来自 CI `build-artifacts`（run `50223636942`），5 个文件投放
+`/root/cwq-release-42db9a994078/artifact/`；发布脚本 `setsid` 脱离 SSH 会话执行，
+`APP_DIR=/www/wwwroot/acct.xins.live`、`BACKUP_DIR=/www/wwwroot/acct.xins.live/backups`、
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`。
+
+- 备份现网到 `.releases/20261218-123534`；依赖不变，venv 未改写。
+- 静态资源上传 OSS：新传 143 个 / 跳过 37 个已存在；边缘缓存校正 180 个带 ACAO，0 个异常。
+- 前端 `dist -> releases/dist-42db9a994078-20261218-123534`；重启后 `/api/health` 应答正常。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 源站 `runtime-config.js` 的 `version` | `42db9a994078` |
+| 入口 chunk `index-CJsgwp4D.js` | 本地产物与 CDN 的 sha256 一致（`5f3c2481…fd5ae0`） |
+| 站点首页 | HTTP 200 |
+| 重启后 `api.err.log` 末 50 行 | error / traceback / exception **0 行** |
+
+### 已知问题 / 待办
+
+- 无新增已知问题；本次测试修复提交本身不改生产代码，线上从 `22e09f141686`
+  推进到 `42db9a994078`，同时带上期间累计 303 个提交里的既有修复。
+
+---
+
 ## 2026-12-16 · 生产机 43.138.178.174（底层性能与可靠性收口）`21f194c`
 
 **上的是什么**：宿主整包，HEAD `21f194cdced56aad1e117fdb9a791fc320fc4f6f`（线上被替换的是 `e24d4343eadc`）。
