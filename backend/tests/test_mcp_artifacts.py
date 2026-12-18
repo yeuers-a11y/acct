@@ -178,6 +178,20 @@ def test_过期与非法id都取不到(artifact_env):
     assert artifacts.resolve("../" + artifact_id) is None
 
 
+def test_属主侧车损坏时按无权限处理(artifact_env):
+    from app.mcp.errors import McpForbiddenError
+
+    data_path = artifact_env / ("a" * 32 + ".json")
+    data_path.write_text("{}", encoding="utf-8")
+    artifacts._meta_path_of(data_path).write_text(
+        json.dumps({"owner_user_id": "not-an-int"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(McpForbiddenError):
+        artifacts._check_artifact_owner(data_path, 1)
+
+
 def test_下载口返回完整文件(client, artifact_env):
     out = artifacts.maybe_spill(_big(40), ctx=make_ctx())
     artifact_id = out.artifact.url.rsplit("/", 1)[-1]

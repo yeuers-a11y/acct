@@ -646,7 +646,8 @@ def _check_artifact_owner(path: Path, owner_user_id: Optional[int]) -> None:
     if not isinstance(meta, dict) or meta.get("owner_user_id") is None:
         raise McpForbiddenError("大结果文件缺少有效属主元信息，拒绝通过 MCP 读取")
     expected = meta.get("owner_user_id")
-    if int(expected) != int(owner_user_id):
+    if (type(expected) is not int or expected < 1
+            or type(owner_user_id) is not int or expected != owner_user_id):
         raise McpForbiddenError("无权读取其他账号生成的大结果文件")
 
 
