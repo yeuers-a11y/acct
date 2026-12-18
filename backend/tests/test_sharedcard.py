@@ -607,6 +607,116 @@ def test_上传与归属(shared, client, auth, loaded):
     assert detail["closing_balance"] == "75844188.00"
 
 
+@pytest.mark.parametrize(("dirty_extra", "dirty_problems",
+                          "expected_extra", "expected_problems"), [
+    (["坏"], 123, {}, []),
+    ("坏", {"detail": "坏"}, {}, []),
+    (["坏"], "单条问题", {}, ["单条问题"]),
+    ({"tx_type": "POS"}, ["可读", 7, None, {"x": 1}],
+     {"tx_type": "POS"}, ["可读"]),
+])
+def test_流水行接口容错脏JSON字段(
+        shared, client, auth, db, loaded, dirty_extra, dirty_problems,
+        expected_extra, expected_problems):
+    from app.models.sharedcard import SharedCardRow
+
+    stmt_id = loaded["stmt_id"]
+    listed = _json(client.get(shared + f"/statements/{stmt_id}/rows",
+                              headers=auth, params={"limit": 50}))
+    row_id = listed["rows"][0]["id"]
+    row = db.get(SharedCardRow, row_id)
+    row.extra = dirty_extra
+    row.problems = dirty_problems
+    db.commit()
+
+    response = client.get(shared + f"/statements/{stmt_id}/rows",
+                          headers=auth, params={"limit": 50})
+
+    assert response.status_code == 200, response.text
+    target = next(item for item in response.json()["rows"]
+                  if item["id"] == row_id)
+    assert target["extra"] == expected_extra
+    assert target["problems"] == expected_problems
+
+
+@pytest.mark.parametrize(("dirty_problems", "expected"), [
+    (123, []),
+    ("多字脏问题", ["多字脏问题"]),
+    (["可读", 7, None, {"x": 1}], ["可读"]),
+])
+def test_工作台容错流水脏问题(shared, client, auth, db, loaded,
+                       dirty_problems, expected):
+    from app.models.sharedcard import SharedCardRow
+
+    stmt_id = loaded["stmt_id"]
+    listed = _json(client.get(shared + f"/statements/{stmt_id}/rows",
+                              headers=auth, params={"limit": 50}))
+    row_id = listed["rows"][0]["id"]
+    row = db.get(SharedCardRow, row_id)
+    row.problems = dirty_problems
+    db.commit()
+
+    response = client.get(shared + f"/cards/{loaded['card_id']}/workspace",
+                          headers=auth)
+
+    assert response.status_code == 200, response.text
+    workspace = response.json()
+    tx = next(item for item in workspace["transactions"]
+              if any(source["row_id"] == row_id for source in item["sources"]))
+    assert tx["problems"] == expected
+
+
+@pytest.mark.parametrize(("dirty_diagnosis", "dirty_mapping",
+                          "expected_diagnosis", "expected_mapping"), [
+    ("单条诊断", "坏", ["单条诊断"], {}),
+    (123, ["坏"], [], {}),
+    ({"detail": "坏"}, {"amount": 1}, [], {"amount": 1}),
+    (["可读", 7, None], {"计入支出": 2}, ["可读"], {"计入支出": 2}),
+])
+def test_对账单展示容错脏JSON字段(
+        shared, client, auth, db, loaded, dirty_diagnosis, dirty_mapping,
+        expected_diagnosis, expected_mapping):
+    from app.models.sharedcard import SharedCardStmt
+
+    stmt_id = loaded["stmt_id"]
+    stmt = db.get(SharedCardStmt, stmt_id)
+    stmt.diagnosis = dirty_diagnosis
+    stmt.column_mapping = dirty_mapping
+    db.commit()
+
+    detail = client.get(shared + f"/statements/{stmt_id}", headers=auth)
+    listed = client.get(
+        shared + f"/cards/{loaded['card_id']}/statements", headers=auth)
+
+    assert detail.status_code == 200, detail.text
+    assert listed.status_code == 200, listed.text
+    assert detail.json()["diagnosis"] == expected_diagnosis
+    assert detail.json()["column_mapping"] == expected_mapping
+    target = next(item for item in listed.json()["statements"]
+                  if item["id"] == stmt_id)
+    assert target["diagnosis"] == expected_diagnosis
+
+
+def test_重复上传响应容错脏对账字段(shared, client, auth, db, loaded):
+    from app.models.sharedcard import SharedCardStmt
+
+    stmt = db.get(SharedCardStmt, loaded["stmt_id"])
+    stmt.diagnosis = 123
+    stmt.column_mapping = ["坏"]
+    db.commit()
+    data = (FIXTURES / SAMPLE).read_bytes()
+
+    response = client.post(
+        shared + f"/cards/{loaded['card_id']}/statements", headers=auth,
+        files={"files": (SAMPLE, data, "application/octet-stream")})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["duplicate"] is True
+    assert body["diagnosis"] == []
+    assert body["column_mapping"] == {}
+
+
 def test_上传不用选账套_是为这个共享卡上传的(shared, client, auth, cash_subjects):
     """**不为这份对账单选账套** —— 它是「为这张共享卡上传的」。
 

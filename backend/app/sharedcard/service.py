@@ -60,6 +60,7 @@ from app.core.money import money_str
 from app.core.version_cache import cached_response
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.sharedcard.ctx import Ctx, ctx_dep
+from app.sharedcard.fields import object_of, text_list_of
 
 #: 路径与查询参数里的数据库编号范围。
 #:
@@ -866,8 +867,8 @@ def _row_payload(row):
         "purpose": _text(row.get("purpose")),
         "cp_name": _text(row.get("counterparty_name") or row.get("cp_name")),
         "cp_account": _text(row.get("counterparty_account") or row.get("cp_account")),
-        "extra": _jsonable(row.get("extra")) or {},
-        "problems": _jsonable(row.get("problems")) or [],
+        "extra": _jsonable(object_of(row.get("extra"))),
+        "problems": text_list_of(row.get("problems")),
     }
 
 
@@ -1553,7 +1554,8 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False, *, include_extra
               "owner_name": books.get(owner, {}).get("name", ""),
               "allocation_evidence": evidence,
               "has_legacy_voucher": any(a.get("status") == "VOUCHER_POSTED" for a in evidence),
-              "problems": [problem for alias in group for problem in alias.get("problems", [])]}
+              "problems": [problem for alias in group
+                           for problem in text_list_of(alias.get("problems"))]}
         transactions.append(tx)
         row_to_transaction.update({alias["id"]: tx_id for alias in group})
 
@@ -3610,7 +3612,7 @@ def list_statements(card_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
                 "status": _text(row.get("status")),
                 "assigned": len(assigned),
                 "pending": max(0, int(row.get("row_count") or 0) - len(assigned)),
-                "diagnosis": row.get("diagnosis") or [],
+                "diagnosis": text_list_of(row.get("diagnosis")),
                 "match_months": [_month_label(y, m) for (y, m)
                                  in _parse_months(row.get(MATCH_MONTHS_COLUMN))],
                 "match_months_effective": [_month_label(y, m) for (y, m)
@@ -3668,8 +3670,8 @@ def upload_statement(card_id: DbPathId, files: list[UploadFile] = File(...),
                 "fingerprint": _text(existing.get("fingerprint")),
                 "header_cells": [],
                 "header_row": -1,
-                "column_mapping": existing.get("column_mapping") or {},
-                "diagnosis": existing.get("diagnosis") or [],
+                "column_mapping": object_of(existing.get("column_mapping")),
+                "diagnosis": text_list_of(existing.get("diagnosis")),
                 # 重复上传的响应用不到这两样，给空值让老前端照常渲染。
                 "via_ocr": bool(existing.get("via_ocr")),
                 "via_merge": bool(existing.get("via_merge")),
@@ -3984,8 +3986,8 @@ def statement_detail(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
         "opening_balance": _money(stmt.get("opening_balance")),
         "closing_balance": _money(stmt.get("closing_balance")),
         "fingerprint": _text(stmt.get("fingerprint")),
-        "column_mapping": stmt.get("column_mapping") or {},
-        "diagnosis": stmt.get("diagnosis") or [],
+        "column_mapping": object_of(stmt.get("column_mapping")),
+        "diagnosis": text_list_of(stmt.get("diagnosis")),
         "via_ocr": bool(stmt.get("via_ocr")),
         "via_merge": bool(stmt.get("via_merge")),
         "file_path": _text(stmt.get("file_path")),
@@ -4031,8 +4033,8 @@ def statement_rows(stmt_id: DbPathId, offset: int = 0, limit: int = 50,
             "purpose": _text(row.get("purpose")),
             "cp_name": _text(row.get("cp_name")),
             "cp_account": _text(row.get("cp_account")),
-            "extra": row.get("extra") or {},
-            "problems": row.get("problems") or [],
+            "extra": object_of(row.get("extra")),
+            "problems": text_list_of(row.get("problems")),
             "alloc": None if alloc is None else {
                 "id": alloc.get("id"), "book_id": alloc["book_id"],
                 "book_name": names.get(alloc["book_id"], {}).get("name") or str(alloc["book_id"]),
