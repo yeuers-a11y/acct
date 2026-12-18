@@ -30,7 +30,8 @@ from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Annotated, Literal, Optional, Union
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict,
+                      Field, model_validator)
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -67,7 +68,24 @@ log_ = logging.getLogger("cwq.mcp_actions")
 #: 第二阶段冻结载荷的格式版本（旧提案仍是 1，按首期语义解析）。
 FORMAT_VERSION = 2
 
-_PERIOD_CODE = re.compile(r"^(\d{4})-(\d{2})$")
+_PERIOD_CODE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+def _parse_period_code(value: str) -> tuple[int, int]:
+    matched = _PERIOD_CODE.match(value or "")
+    if not matched:
+        raise ValueError("period_code 必须是 YYYY-MM")
+    year, month = int(matched.group(1)), int(matched.group(2))
+    if not ACCOUNTING_YEAR_MIN <= year <= ACCOUNTING_YEAR_MAX:
+        raise ValueError(
+            f"period_code 的年度必须在 {ACCOUNTING_YEAR_MIN} 到 "
+            f"{ACCOUNTING_YEAR_MAX} 之间")
+    return year, month
+
+
+def _valid_period_code(value: str) -> str:
+    _parse_period_code(value)
+    return value
 
 #: 动作 → 动作族。一份提案只能含同一族。
 ACTION_FAMILY = {
@@ -125,6 +143,10 @@ class _Op(BaseModel):
 _DbId = Annotated[int, Field(ge=1, le=DB_INT_MAX)]
 VoucherIds = Annotated[list[_DbId], BeforeValidator(unwrap_item_list),
                        Field(min_length=1, max_length=200)]
+PeriodCode = Annotated[str, Field(
+                           min_length=7, max_length=7,
+                           pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+                       AfterValidator(_valid_period_code)]
 
 
 class DeleteVoucherOp(_Op):
@@ -175,24 +197,24 @@ class UnpostVouchersOp(_Op):
 
 class OrganizeVouchersOp(_Op):
     action: Literal["organize_vouchers"]
-    period_code: str = Field(min_length=7, max_length=7)
+    period_code: PeriodCode
     strategy: Literal["SORT_DATE", "RENUM"] = "SORT_DATE"
 
 
 class CarryForwardProfitOp(_Op):
     action: Literal["carry_forward_profit"]
-    period_code: str = Field(min_length=7, max_length=7)
+    period_code: PeriodCode
 
 
 class ClosePeriodOp(_Op):
     action: Literal["close_period"]
-    period_code: str = Field(min_length=7, max_length=7)
+    period_code: PeriodCode
     auto_post: bool = True
 
 
 class UnclosePeriodOp(_Op):
     action: Literal["unclose_period"]
-    period_code: str = Field(min_length=7, max_length=7)
+    period_code: PeriodCode
 
 
 ActionOperation = Annotated[
@@ -273,11 +295,8 @@ def _invalid(message: str) -> ProposalInvalid:
 
 
 def _period_by_code(db: Session, book_id: int, code: str) -> Period:
-    matched = _PERIOD_CODE.match(code or "")
-    if not matched:
-        raise _invalid("period_code 必须是 YYYY-MM")
-    year, month = int(matched.group(1)), int(matched.group(2))
     try:
+        year, month = _parse_period_code(code)
         return find_period(db, book_id, date(year, month, 1))
     except ValueError as exc:
         raise _invalid(str(exc)) from exc
