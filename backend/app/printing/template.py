@@ -39,6 +39,7 @@ from app.core.money import MONEY_ROUNDING
 
 from .fonts import (DEFAULT_EMBEDDED, EMBEDDED_FONTS, embedded_family,
                     embedded_key, font_stylesheet_link)
+from .fields import object_of
 
 # --------------------------------------------------------------------- 纸型
 
@@ -436,7 +437,15 @@ def merge_defaults(scope: str, content: dict | None) -> dict:
     base = DEFAULT_TEMPLATES.get(scope)
     if base is None:
         raise ValueError(f"未知的打印范围：{scope}")
-    return _deep_merge(base, content or {})
+    cleaned = dict(object_of(content))
+    for field, default in base.items():
+        if field not in cleaned:
+            continue
+        if isinstance(default, dict) and not isinstance(cleaned[field], dict):
+            cleaned.pop(field)
+        elif isinstance(default, list) and not isinstance(cleaned[field], list):
+            cleaned.pop(field)
+    return _deep_merge(base, cleaned)
 
 
 def _correct_voucher_title(text: str) -> str:
@@ -641,7 +650,9 @@ def validate_template(scope: str, content: dict | None) -> dict:
         split_format = str(voucher.get("split_format") or "").strip()
         voucher["split_format"] = split_format or SPLIT_NUMBER_FORMAT
 
-        elements = merged.get("elements") or []
+        elements = merged.get("elements")
+        if not isinstance(elements, list):
+            elements = []
         clean_elements: list[dict] = []
         for i, raw in enumerate(elements):
             if not isinstance(raw, dict):
@@ -930,7 +941,7 @@ def _page_css(tpl: dict) -> str:
     elif paper == "A5":
         size_line = "A5 landscape" if landscape else "A5"
 
-    border = "1px solid #333" if tpl.get("body", {}).get("border", True) else "none"
+    border = "1px solid #333" if object_of(tpl.get("body")).get("border", True) else "none"
     # 屏幕预览必须用**同一套**纸型与页边距，否则「所见即所得」是假的：
     # 用户在左边把 A4 改成 A5、把页边距调小，右边预览纹丝不动，
     # 等真打印出来才发现版式不对 —— 那就失去了预览的意义。
@@ -968,7 +979,7 @@ def _page_css(tpl: dict) -> str:
 
     title_align, title_size = _title_like("title", 16)
     subtitle_align, subtitle_size = _title_like("subtitle", 11)
-    title_bold = "700" if (tpl.get("title") or {}).get("bold", True) else "400"
+    title_bold = "700" if object_of(tpl.get("title")).get("bold", True) else "400"
 
     return f"""
 @page {{ size: {size_line}; margin: {mt}mm {mr}mm {mb}mm {ml}mm; }}
@@ -1501,9 +1512,7 @@ def ledger_book_rows_per_page(tpl: dict) -> int:
     @param tpl 已归一化的模板（``validate_template`` 的输出）
     @return 每页的行数，至少 1 行
     """
-    lb = tpl.get("ledger_book") or {}
-    if not isinstance(lb, dict):
-        lb = {}
+    lb = object_of(tpl.get("ledger_book"))
     try:
         want = int(lb.get("rows_per_page") or 26)
     except (TypeError, ValueError):
@@ -1560,9 +1569,7 @@ def balance_page_plan(tpl: dict, rows: list[dict]) -> list[list[dict]]:
     浏览器实测（Chromium，12pt，A4 横向、上下边距 12mm）：
     单行表头 6.35mm、两行表头 12.44mm、短行 6.35mm、长名行 12.44mm。
     """
-    lb = tpl.get("ledger_book") or {}
-    if not isinstance(lb, dict):
-        lb = {}
+    lb = object_of(tpl.get("ledger_book"))
     paper = str(tpl.get("paper", "A4"))
     spec = PAPERS.get(paper, PAPERS["A4"])
     landscape = tpl.get("orientation") == "landscape"
@@ -1709,7 +1716,7 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
     打印时的页眉是 ``@page`` 边距框（浏览器不支持自定义内容），所以只能
     一页一页地渲染出来。
     """
-    lb = tpl.get("ledger_book") or {}
+    lb = object_of(tpl.get("ledger_book"))
     cols = tpl["columns"]
     paper = str(tpl.get("paper", "A4"))
     spec = PAPERS.get(paper, PAPERS["A4"])
@@ -1727,13 +1734,13 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
     mt, mr, mb, ml = (
         _num(m.get(k), 10.0, *MARGIN_RANGE) for k in ("top", "right", "bottom", "left")
     )
-    font = tpl.get("font") or {}
+    font = object_of(tpl.get("font"))
     family = _safe_font(font.get("family"))
     family_stack = _font_stack(family, tpl)
     # 三个字号都不得低于 12pt（见 _ledger_sizes）。
     fsize, title_size, subtitle_size = _ledger_sizes(tpl)
     footer_size = max(LEDGER_MIN_FONT_SIZE, _num(fsize * 0.9, 12, 6, 40))
-    title = tpl.get("title") or {}
+    title = object_of(tpl.get("title"))
     title_bold = "700" if title.get("bold", True) else "400"
     # 副标题：模板里填了就印填的，**没填就印期间**。
     #
@@ -1744,11 +1751,11 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
     #
     # 只空白算没填：模板里存的是单个空格（用户为了「先别显示」随手敲的），
     # 那也要落到期间上，而不是印出一个空行。
-    subtitle = tpl.get("subtitle") or {}
+    subtitle = object_of(tpl.get("subtitle"))
     subtitle_text = str(subtitle.get("text") or "").strip() or str(ctx.get("period") or "")
     subtitle_align = _safe_align(subtitle.get("align"))
     row_h = _num(lb.get("row_height_mm"), 6.0, 3.0, 20.0)
-    border = "1px solid #000" if tpl.get("body", {}).get("border", True) else "none"
+    border = "1px solid #000" if object_of(tpl.get("body")).get("border", True) else "none"
 
     # ---- 页眉 ----
     title_text = _ledger_book_text(title.get("text", ""), ctx)
@@ -1957,7 +1964,7 @@ ELEMENT_DEFAULT_TEXT = {
 def voucher_rows_per_page(tpl: dict) -> int:
     """一张凭证最多几行。validate_template 已经把越界的值夹回 1~5。"""
     try:
-        n = int((tpl.get("voucher") or {}).get("rows_per_page", MAX_VOUCHER_ROWS))
+        n = int(object_of(tpl.get("voucher")).get("rows_per_page", MAX_VOUCHER_ROWS))
     except (TypeError, ValueError):
         return MAX_VOUCHER_ROWS
     return max(1, min(MAX_VOUCHER_ROWS, n))
@@ -1972,7 +1979,7 @@ def voucher_slots_per_page(tpl: dict) -> int:
     validate 阶段按旧纸型补齐，所以到这里一定有值；下面的兜底只是防御。
     """
     try:
-        n = int((tpl.get("voucher") or {}).get("slots_per_page", 2))
+        n = int(object_of(tpl.get("voucher")).get("slots_per_page", 2))
     except (TypeError, ValueError):
         return 2
     return 1 if n <= 1 else 2
@@ -2184,8 +2191,8 @@ def _element_values(tpl: dict, ctx: dict, voucher: dict, page: int, total_pages:
     """元素占位符能取到的值。凭证字段来自这张（分片后的）凭证，其余来自账套上下文。"""
     period = voucher.get("period") or ctx.get("period", "")
     return {
-        "title": (tpl.get("title") or {}).get("text", ""),
-        "subtitle": (tpl.get("subtitle") or {}).get("text", "") or period,
+        "title": object_of(tpl.get("title")).get("text", ""),
+        "subtitle": object_of(tpl.get("subtitle")).get("text", "") or period,
         "company": ctx.get("company", ""),
         "book": ctx.get("book", ""),
         "period": period,
@@ -2211,8 +2218,8 @@ def _fill(text: str, values: dict) -> str:
 
 def _element_enabled(tpl: dict, bind: str) -> bool:
     """旧模板用 meta / show 开关控制页眉显示，元素化之后这两组开关继续有效。"""
-    meta = tpl.get("meta") or {}
-    show = tpl.get("show") or {}
+    meta = object_of(tpl.get("meta"))
+    show = object_of(tpl.get("show"))
     if bind in META_LABELS and not meta.get(bind, True):
         return False
     if bind in ("period", "voucher_no", "date", "attachments", "remark"):
@@ -2246,8 +2253,11 @@ def _capital_inside_table(tpl: dict, table_el: dict | None) -> bool:
     """
     if not table_el:
         return False
-    cap = next((e for e in (tpl.get("elements") or [])
-                if e.get("bind") == CAPITAL_BIND), None)
+    elements = tpl.get("elements")
+    if not isinstance(elements, list):
+        elements = []
+    cap = next((e for e in elements
+                if isinstance(e, dict) and e.get("bind") == CAPITAL_BIND), None)
     if not cap or cap.get("visible", True) is False:
         return False
     tb, cb = _element_box(table_el), _element_box(cap)
@@ -2363,7 +2373,7 @@ def _voucher_table_html(tpl: dict, voucher: dict, el: dict | None = None) -> str
                 tds.append(f'<td class="{cls}"><span class="clamp2">{_esc(shown)}</span></td>')
         rows.append("<tr>" + "".join(tds) + "</tr>")
 
-    if (tpl.get("voucher") or {}).get("fill_rows", True):
+    if object_of(tpl.get("voucher")).get("fill_rows", True):
         # 补足空行：凭证是固定版式，3 行和 5 行的凭证高度必须一样，
         # 否则叠放的两张在纸上的分界线会错位。
         blank = "<td></td>" * len(cols)
@@ -2461,15 +2471,19 @@ def render_voucher_sheet(tpl: dict, ctx: dict, vouchers: list[dict],
     # 槽位尺寸恒定（见 _page_css 的注释）。
     flow = "flow-columns" if tpl.get("orientation") == "landscape" else "flow-rows"
     inner = ""
+    elements_cfg = tpl.get("elements")
+    if not isinstance(elements_cfg, list):
+        elements_cfg = []
     for v in vouchers:
         elements = v.get("invoice_html") or "".join(
             _voucher_element_html(tpl, ctx, v, el, page, total_pages)
-            for el in (tpl.get("elements") or []) if el.get("visible", True)
+            for el in elements_cfg
+            if isinstance(el, dict) and el.get("visible", True)
         )
         cls = "voucher-slot invoice-slot" if v.get("invoice_html") else "voucher-slot"
         inner += f'<div class="{cls}">{elements}</div>'
 
-    doc_title = _esc((tpl.get("title") or {}).get("text", "") or "记 账 凭 证")
+    doc_title = _esc(object_of(tpl.get("title")).get("text", "") or "记 账 凭 证")
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 {print_csp_meta(tpl, invoice_images=invoice_images)}
 <title>{doc_title}</title>

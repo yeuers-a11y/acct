@@ -45,6 +45,7 @@ from app.reports.design import ReportDesignError, visible_template
 # 写法沿用仓库里已有的先例（app/api/books.py 的期初余额导入入口就是
 # 函数内 ``from app.printing import excel as xl``），不是引入新约定。
 from app.printing import preview as pv
+from app.printing.fields import object_of
 from app.printing.template import (
     DEFAULT_TEMPLATES,
     DIRECTIONS,
@@ -251,7 +252,7 @@ def _template(db: Session, book: Book, scope: str, template_id: int | None,
 
 
 def _tpl_dict(t) -> dict:
-    return validate_template(t.scope, t.content or {})
+    return validate_template(t.scope, object_of(t.content))
 
 
 def _with_orientation(tpl: dict, orientation: str | None) -> dict:
@@ -393,7 +394,7 @@ def templates(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
     # 判据用 ``forked_from_id`` 而不是 name：名字是用户自己可改的，改完就对不上。
     forked = {t.forked_from_id for t in rows
               if t.user_id == user.id and t.forked_from_id is not None}
-    return [dict(_tpl_dict_of(t), content=t.content)
+    return [dict(_tpl_dict_of(t), content=object_of(t.content))
             for t in rows if not (_is_baseline(t) and t.id in forked)]
 
 
@@ -403,7 +404,7 @@ def template_detail(template_id: DbId, book: Book = Depends(get_my_book),
     t = _scoped_template(db, book, template_id, user.id)
     merged = _tpl_dict(t)
     # 三层归属字段与列表接口保持一致（见 _tpl_dict_of）。
-    return dict(_tpl_dict_of(t), content=merged, raw=t.content)
+    return dict(_tpl_dict_of(t), content=merged, raw=object_of(t.content))
 
 
 @router.post("/templates", status_code=201)
@@ -496,10 +497,11 @@ def update_template(template_id: DbId, payload: TemplatePatch, book: Book = Depe
         # 必须在改自身内容、尤其是 flush 之前拿组锁。否则两个并发切换会先
         # 各锁住自己那一行，再抢组锁去清对方那一行，形成反向等待。
         _lock_default_group(db, t.scope, t.user_id, t.book_id)
-    before = t.content
+    before = object_of(t.content)
     # 局部更新：先把补丁叠到「已保存的模板」上，再叠加内置默认值兜底。
     # 直接把补丁丢给 validate_template 会让默认值里的 paper/margins 盖掉用户已保存的值。
-    patched = _deep_merge(t.content or {}, payload.content) if payload.content is not None else (t.content or {})
+    patched = (_deep_merge(object_of(t.content), payload.content)
+               if payload.content is not None else object_of(t.content))
     try:
         merged = validate_template(t.scope, patched)
     except ValueError as e:
@@ -563,7 +565,7 @@ def copy_template(template_id: DbId, book: Book = Depends(get_my_book),
     _require_global_template_write(link, user)
     t = PrintTemplate(book_id=book.id, scope=src.scope, name=f"{src.name} 副本",
                       paper=src.paper,
-                      content=dict(src.content or {}), is_default=False,
+                      content=dict(object_of(src.content)), is_default=False,
                       remark=src.remark)
     db.add(t)
     db.commit()
@@ -628,7 +630,7 @@ def _fork_private(db: Session, user: SysUser, src: PrintTemplate) -> PrintTempla
     t = PrintTemplate(
         book_id=None, user_id=user.id, forked_from_id=src.id,
         scope=src.scope, name=src.name, paper=src.paper,
-        content=deepcopy(src.content or {}),
+        content=deepcopy(object_of(src.content)),
         is_default=src.is_default, remark=src.remark)
     try:
         with db.begin_nested():

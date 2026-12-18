@@ -2216,3 +2216,89 @@ def test_两张凭证之间的缝等于页边距之和(orientation, margins, gap
     cell = (content - gap) / 2
     second_start = margins[lead] + cell + gap
     assert second_start == pytest.approx(long_side / 2 + margins[lead])
+
+
+# --------------------------------------------------------------------- 脏模板容错
+
+
+@pytest.mark.parametrize("dirty_content", ["坏", 123, ["坏"]])
+def test_模板归一化容错非对象内容(dirty_content):
+    """库里模板顶层不是对象时按空模板合并默认值，不能在校验里抛属性错误。"""
+    tpl = validate_template("VOUCHER", dirty_content)
+    assert isinstance(tpl, dict)
+    assert tpl["paper"] == "A4"
+    assert tpl["columns"]
+
+
+def test_模板归一化容错脏分区结构():
+    """voucher / show / meta / footer / body 等分区损坏时退回默认分区。"""
+    dirty = {
+        "voucher": "坏",
+        "show": 7,
+        "meta": ["坏"],
+        "footer": 123,
+        "body": "坏",
+        "elements": 42,
+    }
+    tpl = validate_template("VOUCHER", dirty)
+    for key in ("voucher", "show", "meta", "footer", "body",
+                "margins", "font", "title"):
+        assert isinstance(tpl[key], dict), key
+    assert isinstance(tpl["elements"], list)
+    doc = render_voucher_sheet(tpl, {}, [_voucher()], 1, 1)
+    assert "记 账 凭 证" in doc
+    report = validate_template("REPORT", {"header": ["坏"]})
+    assert isinstance(report["header"], dict)
+
+
+def test_渲染容错未被校验的脏分区():
+    """渲染层同样不能假设 voucher / show / meta 一定是对象。"""
+    tpl = validate_template("VOUCHER", {})
+    tpl["voucher"] = "坏"
+    tpl["show"] = "坏"
+    tpl["meta"] = "坏"
+    doc = render_voucher_sheet(tpl, {}, [_voucher()], 1, 1)
+    assert doc
+
+
+@pytest.mark.parametrize("dirty_content", ["坏", 123, ["坏"]])
+def test_打印模板接口容错脏存储内容(client, auth, db, book, dirty_content):
+    """列表、详情、复制和只改名遇到脏顶层内容都不能 500 或透出脏形状。"""
+    from app.models import PrintTemplate
+
+    created = client.post(
+        f"/api/books/{book.id}/print/templates",
+        headers=auth,
+        json={"scope": "VOUCHER", "name": "脏内容模板", "content": {}},
+    )
+    assert created.status_code == 201, created.text
+    template_id = created.json()["id"]
+    row = db.get(PrintTemplate, template_id)
+    row.content = dirty_content
+    db.commit()
+
+    listed = client.get(f"/api/books/{book.id}/print/templates", headers=auth)
+    assert listed.status_code == 200, listed.text
+    item = next(x for x in listed.json() if x["id"] == template_id)
+    assert item["content"] == {}
+
+    detail = client.get(
+        f"/api/books/{book.id}/print/templates/{template_id}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["raw"] == {}
+    assert detail.json()["content"]["paper"] == "A4"
+
+    copied = client.post(
+        f"/api/books/{book.id}/print/templates/{template_id}/copy",
+        headers=auth)
+    assert copied.status_code == 200, copied.text
+    assert copied.json()["content"] == {}
+
+    renamed = client.put(
+        f"/api/books/{book.id}/print/templates/{template_id}",
+        headers=auth,
+        json={"name": "脏内容模板已修复"},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "脏内容模板已修复"
+    assert renamed.json()["content"]["paper"] == "A4"
