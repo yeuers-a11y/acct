@@ -648,6 +648,8 @@ _FILING_GRACE_DAYS = 20
 
 def _filing_due(year: int, quarter: int) -> date:
     """这一季的申报表最早从哪天起算「应该已经上传」。"""
+    if year == date.max.year and quarter == 4:
+        return date.max
     next_month = date(year, quarter * 3 + 1, 1) if quarter < 4 else date(year + 1, 1, 1)
     return next_month + timedelta(days=_FILING_GRACE_DAYS)
 
