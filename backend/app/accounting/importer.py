@@ -79,6 +79,8 @@ from sqlalchemy.orm import Session
 
 from app.accounting import amounts, subject_importer
 from app.accounting.audit_helper import log
+from app.accounting.import_fields import (integer_of, object_list_of, object_of,
+                                          text_list_of)
 from app.accounting.util import find_period, is_summary_label, money
 from app.core.config import settings
 from app.core.uploads import (RowBudget, UploadTooLarge, check_archive_size,
@@ -744,6 +746,7 @@ def _parse_rows(rows_iter, book_id: int, db: Session) -> dict:
 
 # 摘要里最多留多少条错误：够人回源文件定位，又不至于把整份表又存一遍。
 _SUMMARY_ERROR_LIMIT = 200
+_CORRUPT_PAYLOAD_MESSAGE = "导入暂存数据已损坏，请重新上传"
 
 
 def _summarized_payload(payload: dict | None) -> dict:
@@ -757,20 +760,22 @@ def _summarized_payload(payload: dict | None) -> dict:
 
     保留的仍然够复盘用：失败在哪一行、错在什么科目、这次导了多少张。
     """
-    payload = payload or {}
-    errors = list(payload.get("errors") or [])[:_SUMMARY_ERROR_LIMIT]
-    dropped = max(0, len(payload.get("errors") or []) - len(errors))
+    payload = object_of(payload)
+    all_errors = object_list_of(payload.get("errors"))
+    errors = all_errors[:_SUMMARY_ERROR_LIMIT]
+    dropped = max(0, len(all_errors) - len(errors))
+    vouchers = object_list_of(payload.get("vouchers"))
     summary = {
         "cleared": True,
-        "total": len(payload.get("vouchers") or []),
-        "ok": sum(1 for v in payload.get("vouchers") or [] if v.get("ok")),
+        "total": len(vouchers),
+        "ok": sum(1 for v in vouchers if v.get("ok")),
         "errors": errors,
-        "unknown_subjects": payload.get("unknown_subjects") or {},
-        "unknown_headers": payload.get("unknown_headers") or [],
+        "unknown_subjects": object_of(payload.get("unknown_subjects")),
+        "unknown_headers": text_list_of(payload.get("unknown_headers")),
         # 这两项是「这份表长什么样」的描述，不含凭证正文，留在摘要里正好
         # 让事后复盘知道当初是不是走的序时账排版、跳过了几行合计。
         "journal": bool(payload.get("journal")),
-        "footer_rows": int(payload.get("footer_rows") or 0),
+        "footer_rows": integer_of(payload.get("footer_rows")),
     }
     if dropped:
         summary["errors_truncated"] = dropped
@@ -913,6 +918,54 @@ def _failed_line(item: dict) -> str:
             f"{item.get('error')}")
 
 
+def _commit_vouchers(payload: Any) -> list[dict]:
+    """确认入库前先确认暂存包仍是可消费的结构。
+
+    确认操作会把整包标成 COMMITTED。若损坏的 payload 被当成「没有凭证」
+    处理，批次会显示成功却一张都没导入；因此这里必须整包拒绝，而不是
+    跳过坏项继续执行。正常导入器写出的结构一字不改，只拒绝无法安全读取
+    的标量、坏数组项和缺失的必备字段。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+    vouchers = payload.get("vouchers", [])
+    if not isinstance(vouchers, list):
+        raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+    for voucher in vouchers:
+        if not isinstance(voucher, dict):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        if not voucher.get("ok"):
+            continue
+        if isinstance(voucher.get("line"), bool) or not isinstance(voucher.get("line"), int):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        if not isinstance(voucher.get("voucher_date"), str):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        voucher_no = voucher.get("voucher_no")
+        if voucher_no is not None and not isinstance(voucher_no, str):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        remark = voucher.get("remark")
+        if remark is not None and not isinstance(remark, str):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        attachments = voucher.get("attachments")
+        if attachments is not None:
+            try:
+                int(attachments)
+            except (ArithmeticError, TypeError, ValueError) as exc:
+                raise ValueError(_CORRUPT_PAYLOAD_MESSAGE) from exc
+        entries = voucher.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+        for entry in entries:
+            if not isinstance(entry, dict) or "amount" not in entry:
+                raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+            if entry.get("direction") not in ("DEBIT", "CREDIT"):
+                raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+            summary = entry.get("summary")
+            if summary is not None and not isinstance(summary, str):
+                raise ValueError(_CORRUPT_PAYLOAD_MESSAGE)
+    return vouchers
+
+
 def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     """把暂存包里通过校验的凭证写入。任一张失败则整体回滚。
 
@@ -937,6 +990,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
         raise ValueError("导入批次不存在")
     if batch.status != "PENDING":
         raise ValueError(f"该导入批次已是「{batch.status}」状态，不能重复提交")
+    vouchers = _commit_vouchers(batch.payload)
 
     created, failed, renumbered = 0, [], []
     imported: list[dict] = []
@@ -945,7 +999,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     period_cache: dict[tuple[int, int], object] = {}
     taken_numbers: dict[int, set[str]] = {}
     number_allocator = svc.VoucherNumberAllocator(db)
-    for v in batch.payload.get("vouchers", []):
+    for v in vouchers:
         if not v.get("ok"):
             continue
         try:

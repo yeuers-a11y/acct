@@ -29,6 +29,8 @@ from sqlalchemy.orm import Session
 from app.accounting import importer as svc_import
 from app.accounting import organize as svc_organize
 from app.accounting import vouchers as svc
+from app.accounting.import_fields import (integer_of, object_list_of, object_of,
+                                          text_list_of)
 from app.accounting.util import MONEY_LIMIT, constraint_name, find_period, money
 from app.api.schemas import BatchIds, DbId, DbInt, VoucherIn
 from app.core.business_time import business_today
@@ -591,17 +593,18 @@ def upload_import(file: UploadFile = File(...), book: Book = Depends(get_my_book
         raise HTTPException(413, str(e))
     except (ValueError, ArithmeticError) as e:
         raise HTTPException(400, str(e))
+    payload = object_of(batch.payload)
     return {
         "batch_id": batch.id, "filename": batch.filename, "status": batch.status,
         "total": batch.total, "ok_count": batch.ok_count, "error_count": batch.error_count,
-        "vouchers": batch.payload.get("vouchers", []),
-        "errors": batch.payload.get("errors", []),
-        "unknown_subjects": batch.payload.get("unknown_subjects", {}),
-        "unknown_headers": batch.payload.get("unknown_headers", []),
+        "vouchers": object_list_of(payload.get("vouchers")),
+        "errors": object_list_of(payload.get("errors")),
+        "unknown_subjects": object_of(payload.get("unknown_subjects")),
+        "unknown_headers": text_list_of(payload.get("unknown_headers")),
         # 这份表是不是按用友序时账的排版读的、有没有跳过表尾的合计行。
         # 「合计」行被跳过时用户该知道 —— 否则他会以为表里没这行数据。
-        "journal": bool(batch.payload.get("journal")),
-        "footer_rows": int(batch.payload.get("footer_rows") or 0),
+        "journal": bool(payload.get("journal")),
+        "footer_rows": integer_of(payload.get("footer_rows")),
     }
 
 
