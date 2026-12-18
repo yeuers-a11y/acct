@@ -62,6 +62,16 @@ def test_小结果不落文件(artifact_env):
     assert list(artifact_env.glob("*.json")) == []
 
 
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), "不是行数"])
+def test_列式块脏行数安全归零(bad):
+    block = {
+        "rows": {"a": []},
+        "counts": {"row_count": bad},
+    }
+
+    assert artifacts._columnar_row_count(block) == 0
+
+
 def test_大结果只留预览_文件里是全量(artifact_env):
     out = artifacts.maybe_spill(_big(40), ctx=make_ctx())
 

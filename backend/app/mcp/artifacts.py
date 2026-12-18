@@ -211,7 +211,7 @@ def _columnar_row_count(block: object) -> int:
         return 0
     try:
         n = int(counts.get("row_count") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return n if n > 0 else 0
 

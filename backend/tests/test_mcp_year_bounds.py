@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.mcp.caliber import parse_year
 from app.mcp.errors import McpBadRequest
 from app.mcp.years import checked_year
 from tests.mcp_helpers import call_tool_expect_error, make_principal
@@ -20,6 +21,19 @@ def test_checked_year_boundaries():
     for bad in (1899, 10000):
         with pytest.raises(McpBadRequest):
             checked_year(bad)
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_checked_year_non_finite_rejects_as_bad_request(bad):
+    with pytest.raises(McpBadRequest):
+        checked_year(bad)
+
+
+def test_parse_year_non_finite_rejects_as_period_error():
+    from app.mcp.caliber import McpPeriodError
+
+    with pytest.raises(McpPeriodError):
+        parse_year(float("inf"))
 
 
 @pytest.mark.parametrize(

@@ -607,7 +607,7 @@ def paging_block(*, page: int, requested: Optional[int], effective: int,
     """
     try:
         wanted = int(requested) if requested is not None else 50
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         wanted = 50
     eff = int(effective)
     if capped_by is None and wanted > eff:

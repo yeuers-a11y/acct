@@ -363,7 +363,7 @@ def clamp_page_size(page_size: Optional[int]) -> int:
         return min(50, limit)
     try:
         value = int(page_size)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return min(50, limit)
     return max(1, min(value, limit))
 
@@ -372,7 +372,7 @@ def clamp_page(page: Optional[int]) -> int:
     """把页码夹到 ``[1, DB_INT_MAX]``，避免 OFFSET 超出数据库 bigint 范围。"""
     try:
         value = int(page or 1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1
     return min(max(1, value), DB_INT_MAX)
 
@@ -1084,7 +1084,7 @@ def parse_year(value) -> Optional[int]:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise McpPeriodError(f"年度 {value!r} 不是整数")
 
 
