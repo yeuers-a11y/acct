@@ -166,7 +166,12 @@ def test_停用的计划也是合法的():
     assert plugin._clean_plan(_payload(enabled=False))["enabled"] is False
 
 
-@pytest.mark.parametrize("amount", ["1e1000", "Infinity", "坏金额"])
+@pytest.mark.parametrize("amount", [
+    "1e1000",
+    "1e999999999999999999",
+    "Infinity",
+    "坏金额",
+])
 def test_历史计划与台账金额坏值按零展示(amount):
     plan = {
         "id": 1,

@@ -115,7 +115,7 @@ def _decimal(value):
         raise HTTPException(422, "金额必须是有限数字")
     if raw <= 0:
         raise HTTPException(422, "金额必须大于 0（费用支出为正数，方向由分录借贷决定）")
-    if abs(raw) >= MAX_AMOUNT:
+    if raw >= MAX_AMOUNT:
         raise HTTPException(422, "金额过大")
     try:
         rounded = raw.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING)
@@ -132,7 +132,7 @@ def _stored_amount(value):
         raw = Decimal(_text(value) or "0")
     except (DecimalException, ValueError):
         return Decimal("0")
-    if not raw.is_finite() or abs(raw) >= MAX_AMOUNT:
+    if not raw.is_finite() or raw >= MAX_AMOUNT or raw <= -MAX_AMOUNT:
         return Decimal("0")
     return raw
 

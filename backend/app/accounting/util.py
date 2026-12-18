@@ -113,7 +113,7 @@ def amount_text(value) -> str:
             "（字符串或数字都行）")
     if not amount.is_finite():
         raise ValueError(f"{value!r} 不是合法金额（NaN / 无穷大）")
-    if abs(amount) > MONEY_INPUT_LIMIT:
+    if amount > MONEY_INPUT_LIMIT or amount < -MONEY_INPUT_LIMIT:
         raise ValueError(
             f"金额超出上限（最大 ±{MONEY_INPUT_LIMIT} 元）：再大请拆成多笔")
     # 两位小数交给全系统唯一那份量化口径（``money``）—— 不在这里再写一份

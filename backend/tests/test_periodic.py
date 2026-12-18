@@ -468,7 +468,11 @@ def test_周期记账拒绝无穷数值(converter, payload):
     assert caught.value.status_code == 422
 
 
-@pytest.mark.parametrize("amount", ["1e1000", "1e999999"])
+@pytest.mark.parametrize("amount", [
+    "1e1000",
+    "1e999999",
+    "1e999999999999999999",
+])
 def test_周期记账拒绝超出量级的指数金额(amount):
     from fastapi import HTTPException
 
