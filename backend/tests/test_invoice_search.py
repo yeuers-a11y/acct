@@ -325,6 +325,32 @@ def test_顶层不是对象的快照不炸批次详情(client, db, book, auth):
     assert invoice["resolution"] == {"entries": []}, invoice
 
 
+@pytest.mark.parametrize(
+    ("dirty_errors", "expected"),
+    [
+        ("结算科目没选", ["结算科目没选"]),
+        (123, []),
+        ({"code": "E1"}, []),
+        (["缺少发票号", None, {"detail": "坏"}, 42], ["缺少发票号"]),
+    ],
+)
+def test_错误字段脏结构批次详情不炸(
+        client, db, book, auth, dirty_errors, expected):
+    """错误列表也是 JSONB：单条字符串不能被拆成逐字，其它脏值按空/过滤。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.errors = dirty_errors
+    db.commit()
+
+    response = client.get(
+        f"/api/books/{book.id}/invoices/batches/{batch.id}", headers=auth)
+
+    assert response.status_code == 200, response.text
+    invoice = next(row for row in response.json()["invoices"]
+                   if row["id"] == record.id)
+    assert invoice["errors"] == expected, invoice
+
+
 # -------------------------------------------------------- 组合与账套边界
 
 

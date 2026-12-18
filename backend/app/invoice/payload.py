@@ -27,6 +27,20 @@ def objects_of(value: Any, *, keep_index: bool = False) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)]
 
 
+def text_list_of(value: Any) -> list[str]:
+    """快照里该是文本数组的地方，只保留可展示的文字。
+
+    发票的错误原因存在 JSONB 列里。历史单条字符串按一条错误保留，不能
+    被 ``list(...)`` 拆成逐字；混入的 null、数字或对象一律忽略，避免
+    批次详情或导出在拼接文本时 500。
+    """
+    if isinstance(value, str):
+        return [value] if value else []
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
 def page_span_of(payload: Any) -> int:
     """这张发票在批次原件里占几页。
 

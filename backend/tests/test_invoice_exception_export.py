@@ -164,6 +164,21 @@ def test_快照结构脏数据仍能导出(db, book, client, auth):
     assert rows[0]["发票项目"] == "粮油米面 100.00", rows[0]
 
 
+def test_错误字段脏元素仍能导出(db, book, client, auth):
+    """错误原因里有非字符串元素时只保留可展示文字，别让导出 join 炸成 500。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, page_index=0, invoice_no=LONG_NO,
+                     status="REJECTED")
+    record.errors = ["缺少发票号", None, {"detail": "坏"}, 42]
+    db.commit()
+
+    rows = _rows(_export(client, book, batch, auth))
+
+    assert len(rows) == 1, rows
+    assert rows[0]["分类"] == "异常", rows[0]
+    assert rows[0]["异常原因"] == "缺少发票号", rows[0]
+
+
 def test_分类按口径给(db, book, subjects, make_voucher, client, auth):
     batch, records = _five_records(db, book, subjects, make_voucher)
 

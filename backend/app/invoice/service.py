@@ -24,7 +24,7 @@ from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
-from app.invoice.payload import object_of, objects_of, page_span_of
+from app.invoice.payload import object_of, objects_of, page_span_of, text_list_of
 from app.invoice.parser import invoice_dict, parse_pdf_with_fallback
 from app.invoice.text_parser import (
     extract_pages_text, merge_invoice_pages, page_count, parse_page,
@@ -1816,7 +1816,7 @@ def serialize_record(record: InvoiceRecord, subjects: dict[int, Subject] | None 
         "invoice_type": record.invoice_type,
         "status": record.status,
         "parse_warning": record.parse_warning,
-        "errors": list(record.errors or []),
+        "errors": text_list_of(record.errors),
         "meta": meta,
         "lines": lines,
         "resolution": resolved,

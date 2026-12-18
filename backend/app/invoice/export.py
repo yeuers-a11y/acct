@@ -39,7 +39,7 @@ from openpyxl.utils import get_column_letter
 from app.core.business_time import business_now
 from app.core.text_clean import filename_part
 from app.invoice import duplicates, service
-from app.invoice.payload import object_of, objects_of, page_span_of
+from app.invoice.payload import object_of, objects_of, page_span_of, text_list_of
 from app.printing.excel import (MAX_EXPORT_ROWS, ExportTooLarge, _num, _text,
                                 _to_bytes)
 
@@ -198,7 +198,7 @@ def _sheet_row(row: dict[str, Any]) -> list[Any]:
         _text(_page_label(row)),
         _text(row.get("source_file") or ""),
         _text(STATUS_TEXT.get(status, status)),
-        _text("；".join(row.get("errors") or [])),
+        _text("；".join(text_list_of(row.get("errors")))),
         _text(_duplicate_text(row)),
     ]
 
