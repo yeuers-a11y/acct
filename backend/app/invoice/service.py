@@ -3079,10 +3079,28 @@ def batch_summary(batch: InvoiceBatch, counts: dict[str, int] | None = None) -> 
     }
 
 
-def _period_bounds(year: int, month: int) -> tuple[datetime, datetime]:
+def _period_date_bounds(
+    year: int, month: int
+) -> tuple[date, date | None]:
+    """某个期间的起日与下一期间起日；9999-12 没有可表示的下一边界。"""
+    start = date(year, month, 1)
+    if year == date.max.year and month == 12:
+        return start, None
+    return start, date(year + month // 12, month % 12 + 1, 1)
+
+
+def _period_bounds(
+    year: int, month: int
+) -> tuple[datetime, datetime | None]:
     """某个会计期间在东八区里的起止时刻（含头不含尾）。"""
-    start = datetime(year, month, 1, tzinfo=BUSINESS_TZ)
-    end = datetime(year + month // 12, month % 12 + 1, 1, tzinfo=BUSINESS_TZ)
+    start_date, end_date = _period_date_bounds(year, month)
+    start = datetime(
+        start_date.year, start_date.month, start_date.day, tzinfo=BUSINESS_TZ
+    )
+    end = (
+        datetime(end_date.year, end_date.month, end_date.day, tzinfo=BUSINESS_TZ)
+        if end_date is not None else None
+    )
     return start, end
 
 
@@ -3119,25 +3137,26 @@ def batches_in_period(db: Session, book_id: int, year: int, month: int,
     一张票都没有日期的批次**不**算进别的期间：它没有可归期的依据，硬按
     上传月算就是猜。
     """
-    start_date = date(year, month, 1)
-    end_date = date(year + month // 12, month % 12 + 1, 1)
-    dated = db.scalars(
-        select(InvoiceRecord.batch_id).where(
-            InvoiceRecord.book_id == book_id,
-            InvoiceRecord.issue_date >= start_date,
-            InvoiceRecord.issue_date < end_date,
-        ).distinct()).all()
+    start_date, end_date = _period_date_bounds(year, month)
+    dated_stmt = select(InvoiceRecord.batch_id).where(
+        InvoiceRecord.book_id == book_id,
+        InvoiceRecord.issue_date >= start_date,
+    )
+    if end_date is not None:
+        dated_stmt = dated_stmt.where(InvoiceRecord.issue_date < end_date)
+    dated = db.scalars(dated_stmt.distinct()).all()
     start_ts, end_ts = _period_bounds(year, month)
-    undated = db.scalars(
-        select(InvoiceBatch.id).where(
-            InvoiceBatch.book_id == book_id,
-            InvoiceBatch.created_at >= start_ts,
-            InvoiceBatch.created_at < end_ts,
-            ~select(InvoiceRecord.id).where(
-                InvoiceRecord.batch_id == InvoiceBatch.id,
-                InvoiceRecord.issue_date.is_not(None),
-            ).exists(),
-        )).all()
+    undated_stmt = select(InvoiceBatch.id).where(
+        InvoiceBatch.book_id == book_id,
+        InvoiceBatch.created_at >= start_ts,
+        ~select(InvoiceRecord.id).where(
+            InvoiceRecord.batch_id == InvoiceBatch.id,
+            InvoiceRecord.issue_date.is_not(None),
+        ).exists(),
+    )
+    if end_ts is not None:
+        undated_stmt = undated_stmt.where(InvoiceBatch.created_at < end_ts)
+    undated = db.scalars(undated_stmt).all()
     ids = list(dict.fromkeys([*dated, *undated]))
     if not ids:
         return []
@@ -3188,8 +3207,10 @@ def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list
     subject_rows = db.scalars(select(Subject).where(
         Subject.book_id == book_id, Subject.id.in_(wanted))).all() if wanted else []
     fallback_subjects = {row.id: row for row in subject_rows}
-    start_date = date(year, month, 1)
-    end_date = date(year + month // 12, month % 12 + 1, 1)
+    start_date, end_date = _period_date_bounds(year, month)
+    date_filter = InvoiceRecord.issue_date >= start_date
+    if end_date is not None:
+        date_filter = and_(date_filter, InvoiceRecord.issue_date < end_date)
     records = db.scalars(select(InvoiceRecord).where(
         InvoiceRecord.batch_id.in_(list(by_id)),
         InvoiceRecord.status.notin_(("IGNORED",)),
@@ -3198,8 +3219,7 @@ def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list
         or_(InvoiceRecord.status != "COMMITTED", InvoiceRecord.voucher_id.is_(None)),
         # 批次可能跨月：只列本期的票。
         or_(InvoiceRecord.issue_date.is_(None),
-            and_(InvoiceRecord.issue_date >= start_date,
-                 InvoiceRecord.issue_date < end_date)),
+            date_filter),
     ).order_by(InvoiceRecord.batch_id.desc(), InvoiceRecord.page_index)).all()
     saved_overrides = _saved_overrides_by_record(db, book_id, list(records))
 

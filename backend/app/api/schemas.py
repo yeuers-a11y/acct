@@ -6,6 +6,8 @@ from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
+
 Direction = Literal["DEBIT", "CREDIT"]
 # PostgreSQL 主键是 INTEGER；Python 能接收的更大整数不能直接带到查询参数里。
 DbId = Annotated[int, Field(ge=1, le=2_147_483_647)]
@@ -55,8 +57,6 @@ class RegisterIn(BaseModel):
 # 界面本身只给得出合法年份，但这条接口是开放的 —— 越界的年份要在这里挡回去。
 START_YEAR_MIN = 1900
 START_YEAR_MAX = 2100
-ACCOUNTING_YEAR_MIN = 1900
-ACCOUNTING_YEAR_MAX = 9999
 YearInt = Annotated[int, Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)]
 
 

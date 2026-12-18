@@ -77,6 +77,7 @@ from app.mcp.tools.base import (
     LooseText,
     Page,
     Year,
+    YearValue,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -84,6 +85,7 @@ from app.mcp.tools.base import (
     paging_block,
     resolve_book,
 )
+from app.mcp.years import checked_year
 from app.models import BankStatementRow, Entry, Period, Subject, UserBook, Voucher
 
 _DESC_SEARCH = (
@@ -700,7 +702,8 @@ def search_vouchers(
     ctx: Context,
     book: BookRef,
     year: Year = None,
-    years: Annotated[Optional[list[int]], Field(description="跨年检索年度列表（与 year/period 互斥）")] = None,
+    years: Annotated[Optional[list[YearValue]], Field(
+        description="跨年检索年度列表（与 year/period 互斥）")] = None,
     all_years: Annotated[bool, Field(description="true=跨本账套全部年度检索")] = False,
     period: Annotated[Optional[str], Field(description="限定单期间 YYYY-MM")] = None,
     from_date: DateStr = None,
@@ -782,12 +785,7 @@ def search_vouchers(
                 raise McpBadRequest("years 不要传空数组；查单年请省略，查全部年度请传 all_years=true")
             parsed_years: list[int] = []
             for raw_y in years:
-                try:
-                    yv = int(raw_y)
-                except (TypeError, ValueError):
-                    raise McpBadRequest(f"years 里只能是整数年度，收到 {raw_y!r}") from None
-                if yv < 1900 or yv > 2200:
-                    raise McpBadRequest(f"years 包含不合法年度：{yv}")
+                yv = checked_year(raw_y, field="years")
                 if yv not in parsed_years:
                     parsed_years.append(yv)
             target_years = sorted(parsed_years)

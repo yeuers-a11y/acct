@@ -51,6 +51,7 @@ from app.accounting.mcp_proposals import (
     _as_mcp_error, _is_proposal_key_conflict, _now, _review_base, serialize,
 )
 from app.accounting.util import find_period, input_text
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import DB_INT_MAX, is_read_only
@@ -133,7 +134,7 @@ class DeleteVoucherOp(_Op):
 
 class CreateSubjectOp(_Op):
     action: Literal["create_subject"]
-    year: int = Field(ge=2000, le=2200)
+    year: int = Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)
     code: SubjectCode
     name: str = Field(min_length=1, max_length=200)
     category: Literal["ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT"]
@@ -144,21 +145,21 @@ class CreateSubjectOp(_Op):
 
 class RenameSubjectOp(_Op):
     action: Literal["rename_subject"]
-    year: int = Field(ge=2000, le=2200)
+    year: int = Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)
     subject_id: _DbId
     name: str = Field(min_length=1, max_length=200)
 
 
 class RecodeSubjectOp(_Op):
     action: Literal["recode_subject"]
-    year: int = Field(ge=2000, le=2200)
+    year: int = Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)
     subject_id: _DbId
     code: SubjectCode
 
 
 class DeleteSubjectOp(_Op):
     action: Literal["delete_subject"]
-    year: int = Field(ge=2000, le=2200)
+    year: int = Field(ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX)
     subject_id: _DbId
 
 

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
 from app.mcp.errors import McpBadRequest
 
 #: 与建账入口的起始年度、提案年度范围及 ``datetime.date`` 的年份上限保持一致。
-YEAR_MIN = 1900
-YEAR_MAX = 9999
+YEAR_MIN = ACCOUNTING_YEAR_MIN
+YEAR_MAX = ACCOUNTING_YEAR_MAX
 
 
 def checked_year(value: Any, *, field: str = "year") -> int:

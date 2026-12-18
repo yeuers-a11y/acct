@@ -1,0 +1,4 @@
+"""全系统共享的会计年度语义边界。"""
+
+ACCOUNTING_YEAR_MIN = 1900
+ACCOUNTING_YEAR_MAX = 9999

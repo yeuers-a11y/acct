@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.accounting.util import money
 from app.api.schemas import (DbId, InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
                              InvoiceRuleIn, InvoiceRulePatch)
+from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
 from app.core.config import settings
 from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
@@ -318,7 +319,8 @@ def get_invoice_original(record_id: DbId, request: Request, book: Book = Depends
 
 
 @router.get("/batches")
-def list_invoice_batches(year: Optional[int] = Query(None, ge=2000, le=2200),
+def list_invoice_batches(year: Optional[int] = Query(
+                         None, ge=ACCOUNTING_YEAR_MIN, le=ACCOUNTING_YEAR_MAX),
                          month: Optional[int] = Query(None, ge=1, le=12),
                          book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     """批次列表。带 ``year``+``month`` 时只给**该会计期间相关**的那批。
@@ -340,7 +342,9 @@ def list_invoice_batches(year: Optional[int] = Query(None, ge=2000, le=2200),
 
 
 @router.get("/unmatched")
-def list_unmatched_invoices(year: int = Query(..., ge=2000, le=2200),
+def list_unmatched_invoices(year: int = Query(
+                            ..., ge=ACCOUNTING_YEAR_MIN,
+                            le=ACCOUNTING_YEAR_MAX),
                             month: int = Query(..., ge=1, le=12),
                             book: Book = Depends(get_my_book),
                             db: Session = Depends(get_db)):

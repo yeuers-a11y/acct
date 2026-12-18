@@ -133,6 +133,9 @@ DateStr = Annotated[Optional[str], Field(
 Year = Annotated[Optional[int], Field(
     ge=YEAR_MIN, le=YEAR_MAX,
     description="会计年度（默认账套当前在记年度）")]
+YearValue = Annotated[int, Field(
+    ge=YEAR_MIN, le=YEAR_MAX,
+    description="会计年度")]
 RequiredYear = Annotated[int, Field(
     ge=YEAR_MIN, le=YEAR_MAX,
     description="会计年度（必填）")]
@@ -784,7 +787,7 @@ __all__ = [
     "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "Period", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredLooseText", "RequiredYear", "SubjectId", "SubjectKeyword",
-    "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",
+    "ToolContext", "WRITE_ANNOTATIONS", "Year", "YearValue", "add_proposal_tool",
     "add_readonly_tool", "add_write_tool",
     "current_tool_context",
     "envelope", "mcp_tool", "paging_block", "principal_of", "request_id_of",
