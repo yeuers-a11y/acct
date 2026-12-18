@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.accounting.organize import CASH_SUBJECT_PREFIXES, cash_flow_kind
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.core.money import money_str as _money_str
 from app.ledger.cache import cache_for
 from app.ledger.engine import orient as _orient
@@ -367,11 +368,12 @@ def clamp_page_size(page_size: Optional[int]) -> int:
 
 
 def clamp_page(page: Optional[int]) -> int:
+    """把页码夹到 ``[1, DB_INT_MAX]``，避免 OFFSET 超出数据库 bigint 范围。"""
     try:
         value = int(page or 1)
     except (TypeError, ValueError):
         return 1
-    return max(1, value)
+    return min(max(1, value), DB_INT_MAX)
 
 
 # --------------------------------------------------------------------- 科目
