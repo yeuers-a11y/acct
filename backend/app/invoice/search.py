@@ -18,7 +18,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, NamedTuple
 
-from sqlalchemy import Numeric, case, cast, column, func, or_, select
+from sqlalchemy import Numeric, and_, case, cast, column, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,25 @@ def _like(text: str) -> str:
     return f"%{text.strip()}%"
 
 
+#: 发票快照金额转 SQL ``NUMERIC`` 的文本长度上限。
+#:
+#: PostgreSQL 的 ``NUMERIC`` 最多接受约 13 万位整数；超长纯数字即使形状合法，
+#: 也会在 ``CAST`` 时抛 22003。正常金额远短于该上限，这里只挡不可能表示成
+#: 账务金额的异常快照。
+NUMERIC_TEXT_MAX_LEN = 256
+
+
+def safe_numeric_text_expr(column_expr):
+    """把 JSON 文本安全转成 SQL ``NUMERIC``；形状不符或超长一律按空值。"""
+    return case(
+        (and_(
+            func.char_length(column_expr) <= NUMERIC_TEXT_MAX_LEN,
+            column_expr.regexp_match(r"^-?\d+(\.\d+)?$"),
+        ), cast(column_expr, Numeric)),
+        else_=None,
+    )
+
+
 def _amount_eq(column_expr, amount: Decimal):
     """JSONB 里存成**文本**的金额 == 传入的金额。
 
@@ -51,10 +70,7 @@ def _amount_eq(column_expr, amount: Decimal):
     转数值会**炸掉整个查询**（invalid input syntax for type numeric），而 CASE
     只在条件成立时才算那一支 —— 脏数据因此只是「不匹配」，不是 500。
     """
-    return case(
-        (column_expr.regexp_match(r"^-?\d+(\.\d+)?$"), cast(column_expr, Numeric)),
-        else_=None,
-    ) == amount
+    return safe_numeric_text_expr(column_expr) == amount
 
 
 def _item_clause(keyword: str):

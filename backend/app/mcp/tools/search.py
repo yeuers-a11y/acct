@@ -38,13 +38,14 @@ from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import Numeric, and_, any_, case, cast, column, exists, func, or_, select, union
+from sqlalchemy import and_, any_, case, column, exists, func, or_, select, union
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased, selectinload
 
 from app.accounting.vouchers import side_totals
 from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.invoice import print_pages
+from app.invoice.search import safe_numeric_text_expr
 from app.invoice.service import counterparty as invoice_counterparty, effective_status as invoice_effective_status
 from app.mcp.artifacts import link_base as artifact_link_base
 from app.mcp.auth import accessible_books
@@ -206,11 +207,7 @@ def _book_matches_clauses(book: Book, clauses: list[SearchClause]) -> bool:
 
 
 def _invoice_abs_amount_expr(column_expr):
-    return case(
-        (column_expr.regexp_match(r"^-?\d+(\.\d+)?$"),
-         func.abs(cast(column_expr, Numeric))),
-        else_=None,
-    )
+    return func.abs(safe_numeric_text_expr(column_expr))
 
 
 #: 单次凭证定位走内存轻投影合并 SQL 1/2/3 的上限（绝大多数精准查询远低于此值）。

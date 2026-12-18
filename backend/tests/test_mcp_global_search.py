@@ -199,6 +199,30 @@ def test_global_search_amount_red_ink_bank_and_invoice(db, book, subjects, make_
     assert by_zero["auto_amount_matched"] is None
 
 
+def test_global_search_超长数字发票金额不溢出(db, book, principal):
+    """发票快照里的超长纯数字金额不能让跨账套金额反查落到数据库 22003。"""
+    batch = InvoiceBatch(
+        book_id=book.id, filename="超长金额.pdf", file_path="", status="PENDING",
+        total=0, created_by="tester",
+    )
+    db.add(batch)
+    db.flush()
+    db.add(InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=0,
+        invoice_no="2441700000003333333001", issue_date=date(2026, 6, 4),
+        invoice_type="INPUT", status="READY",
+        payload={"meta": {"invoice_no": "2441700000003333333001",
+                          "total_incl_tax": "9" * 140_000}},
+    ))
+    db.commit()
+
+    result = call_tool(
+        "global_search", principal, query="12800",
+        book_id=book.id, scopes=["invoices"],
+    )
+    assert result["invoice_total"] == 0
+
+
 def test_global_search_shared_card_hits_and_cross_year(db, book, admin_user, make_voucher, principal):
     """共享卡流水与跨年日期范围均可一次定位。"""
     grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)

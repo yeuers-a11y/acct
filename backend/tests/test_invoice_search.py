@@ -237,6 +237,19 @@ def test_金额脏数据不炸整页(db, book):
     assert result["total"] == 0
 
 
+def test_超长数字金额文本不触发数据库数值溢出(db, book):
+    """纯数字金额文本也有长度上界，不能让 SQL 转 NUMERIC 时抛 22003。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001", total="1234.00")
+    record.payload = {**record.payload,
+                      "meta": {**record.payload["meta"],
+                               "total_incl_tax": "9" * 140_000}}
+    db.flush()
+
+    result = search.search_records(db, book.id, amount=Decimal("1234.00"))
+    assert result["total"] == 0
+
+
 def test_结构脏数据不炸整页(db, book):
     """payload 的**结构**不对（meta/lines/resolution 不是该有的形状）时，
     那一条当空的即可 —— 不能把整页检索炸成 500。
