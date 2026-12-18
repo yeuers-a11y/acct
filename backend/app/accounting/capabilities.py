@@ -737,7 +737,7 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
             raise HTTPException(400, "流水行格式无效")
         try:
             row_id = int(item.get("id"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise HTTPException(400, "流水行缺少 id")
         amount = None
         raw_amount = item.get("amount")
@@ -746,9 +746,13 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
                 amount = Decimal(str(raw_amount))
             except (ArithmeticError, TypeError, ValueError):
                 amount = None
+            if amount is not None and not amount.is_finite():
+                amount = None
         tx_date = None
         raw_date = item.get("tx_date")
-        if isinstance(raw_date, date):
+        if isinstance(raw_date, datetime):
+            tx_date = raw_date.date()
+        elif isinstance(raw_date, date):
             tx_date = raw_date
         elif isinstance(raw_date, str) and raw_date.strip():
             try:
@@ -757,7 +761,7 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
                 tx_date = None
         try:
             seq = int(item.get("seq") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seq = 0
         sides.append(RowSide(
             id=row_id, tx_date=tx_date, amount=amount,

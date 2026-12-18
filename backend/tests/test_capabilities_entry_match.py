@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from sqlalchemy import event
 
 from app.accounting import capabilities
@@ -64,6 +65,29 @@ def test_流水初筛在最大日期仍按窗口查询(db, book, admin_user):
     )
 
     assert result == {"pairs": [], "unmatched_row_ids": [1]}
+
+
+def test_流水初筛把非有限金额视为无可配对金额(db, book, admin_user):
+    result = capabilities.entry_match(
+        db, admin_user, book.id, ["1002"],
+        [{"id": 1, "tx_date": "9999-12-31", "amount": "NaN",
+          "direction": "IN", "seq": float("inf")}],
+    )
+
+    assert result == {"pairs": [], "unmatched_row_ids": [1]}
+
+
+def test_流水初筛拒绝无穷行编号(db, book, admin_user):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        capabilities.entry_match(
+            db, admin_user, book.id, ["1002"],
+            [{"id": float("inf"), "tx_date": "2026-09-01",
+              "amount": "100.00", "direction": "IN"}],
+        )
+
+    assert caught.value.status_code == 400
 
 
 def test_能力层科目读取只投影输出字段(db, book, admin_user):
