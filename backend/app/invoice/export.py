@@ -139,7 +139,7 @@ def _items(row: dict[str, Any]) -> str:
             continue
         try:
             excluded.add(int(item["line_index"]))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     parts = []
     for index, line in enumerate(lines):

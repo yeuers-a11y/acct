@@ -15,10 +15,12 @@ from __future__ import annotations
 import pathlib
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from app.invoice import search
+from app.invoice import service
 from app.models import Book, InvoiceBatch, InvoiceRecord, UserBook
 
 
@@ -274,6 +276,27 @@ def test_明细数组里的脏元素不炸整页(db, book):
     items = result["items"][0]["items"]
     assert [item["name"] for item in items] == ["", "办公用品"], items
     assert items[1]["subject_name"] == "", items
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [float("inf"), float("nan"), 10**30, 0, -1, True, "不是编号"],
+)
+def test_发票快照的脏科目编号按未配置处理(db, book, bad_id):
+    record = SimpleNamespace(payload={
+        "resolution": {
+            "entries": [{"subject_id": bad_id}],
+            "line_resolution": [{"subject_id": bad_id}],
+        }
+    })
+
+    assert service.subjects_by_id(db, book.id, [record]) == {}
+    assert service.subject_for_id({1: object()}, bad_id) is None
+    assert service._settlement_subject_id(
+        {"entries": [{"direction": "DEBIT", "amount": "100.00",
+                      "subject_id": bad_id}]},
+        "DEBIT", Decimal("100.00"),
+    ) is None
 
 
 def test_快照结构脏数据批次详情不炸(client, db, book, auth):

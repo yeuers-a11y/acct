@@ -22,6 +22,7 @@ from app.accounting.util import constraint_name, find_period, money, period_labe
 from app.accounting.years import SubjectYearCache
 from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
+from app.core.deps import DB_INT_MAX
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
 from app.invoice.payload import object_of, objects_of, page_span_of, text_list_of
@@ -312,6 +313,17 @@ def _ensure_leaf_subjects(db: Session, book_id: int, ids: list[int | None], labe
     return by_id
 
 
+def _dirty_subject_id(value: Any) -> int | None:
+    """快照里的科目编号：非有限、非法或超出数据库整数范围的脏值当没配。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        ident = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ident if 1 <= ident <= DB_INT_MAX else None
+
+
 def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) -> dict[int, Subject]:
     """把一批记录里用到的科目 id 一次性查出来。
 
@@ -330,13 +342,9 @@ def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) 
         resolution = _resolution(record)
         for item in (objects_of(resolution.get("entries"))
                      + objects_of(resolution.get("line_resolution"))):
-            value = item.get("subject_id")
-            if value is None:
-                continue
-            try:
-                wanted.add(int(value))
-            except (TypeError, ValueError):
-                continue
+            subject_id = _dirty_subject_id(item.get("subject_id"))
+            if subject_id is not None:
+                wanted.add(subject_id)
     if not wanted:
         return {}
     rows = db.scalars(select(Subject).where(Subject.book_id == book_id, Subject.id.in_(wanted))).all()
@@ -345,12 +353,8 @@ def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) 
 
 def subject_for_id(subjects: dict[int, Subject], value: Any) -> Subject | None:
     """从已取好的科目表里安全取一条；脏的科目 id 当没配。"""
-    if value is None:
-        return None
-    try:
-        return subjects.get(int(value))
-    except (TypeError, ValueError):
-        return None
+    subject_id = _dirty_subject_id(value)
+    return subjects.get(subject_id) if subject_id is not None else None
 
 
 def _default_config(db: Session, book_id: int) -> dict[str, Any]:
@@ -1903,12 +1907,10 @@ def _settlement_subject_id(resolution: dict[str, Any], direction: str,
         if _money(entry.get("amount")) != total:
             continue
         subject_id = entry.get("subject_id")
+        subject_id = _dirty_subject_id(subject_id)
         if subject_id is None:
             continue
-        try:
-            return int(subject_id)
-        except (TypeError, ValueError):
-            continue
+        return subject_id
     return None
 
 

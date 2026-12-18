@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 import openpyxl
 
+from app.invoice import export as invoice_export
 from app.models import InvoiceBatch, InvoiceRecord
 
 #: 全电发票的号码就是这么长（20 位）。
@@ -162,6 +163,21 @@ def test_快照结构脏数据仍能导出(db, book, client, auth):
     assert rows[0]["发票号码"] == LONG_NO, rows[0]
     assert rows[0]["价税合计"] == 100, rows[0]
     assert rows[0]["发票项目"] == "粮油米面 100.00", rows[0]
+
+
+def test_无穷排除行号不会破坏发票项目导出():
+    row = {
+        "lines": [{"name": "粮油米面", "display_name": "粮油米面",
+                   "amount": "100.00"}],
+        "resolution": {
+            "line_amounts": {"0": "100.00"},
+            "line_resolution": [
+                {"line_index": float("inf"), "excluded": True},
+            ],
+        },
+    }
+
+    assert invoice_export._items(row) == "粮油米面 100.00"
 
 
 def test_错误字段脏元素仍能导出(db, book, client, auth):
