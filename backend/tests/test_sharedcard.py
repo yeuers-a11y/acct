@@ -5389,3 +5389,216 @@ def test_共享卡核对快照账套提示非法时不返回500(continuous_case,
         })
         assert response.status_code == 409, (
             bad_book, response.status_code, response.text[:300])
+
+
+# ---------------------------------------------------------------------------
+# 核对记录脏载荷
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dirty_payload", ["坏", 123, ["坏"]])
+def test_共享卡工作台与资金线容错脏归属载荷(
+        shared, client, auth, db, loaded, dirty_payload):
+    """OWNER 载荷不是对象时按无效归属忽略，不能拖垮工作台与资金线。"""
+    from app.models import SharedCardRecon
+
+    path = shared + f'/cards/{loaded["card_id"]}'
+    baseline = _json(client.get(path + "/workspace", headers=auth))
+    book_id = baseline["books"][0]["id"]
+    db.add(SharedCardRecon(
+        id=-930100, book_id=book_id, card_id=loaded["card_id"],
+        kind="OWNER", group_key=str(uuid.uuid4()), payload=dirty_payload))
+    db.commit()
+
+    workspace = client.get(path + "/workspace", headers=auth)
+    assert workspace.status_code == 200, workspace.text[:300]
+    assert {t["id"]: (t["ownership"], t["owner_book_id"])
+            for t in workspace.json()["transactions"]} == {
+        t["id"]: (t["ownership"], t["owner_book_id"])
+        for t in baseline["transactions"]}
+
+    fund = client.get(path + "/fund-line", headers=auth)
+    assert fund.status_code == 200, fund.text[:300]
+
+
+def test_共享卡归属载荷字段非法时忽略(
+        shared, client, auth, db, loaded):
+    """OWNER 载荷缺少账套或形状不对时不能当字典键，也不能覆盖归属。"""
+    from app.models import SharedCardRecon
+
+    path = shared + f'/cards/{loaded["card_id"]}'
+    baseline = _json(client.get(path + "/workspace", headers=auth))
+    tx = baseline["transactions"][0]
+    book_id = baseline["books"][0]["id"]
+    cases = [
+        {"tx_id": tx["id"]},
+        {"tx_id": tx["id"], "book_id": "not-int"},
+        {"tx_id": [tx["id"]], "book_id": book_id},
+        {"tx_id": {"bad": 1}, "book_id": book_id},
+    ]
+    for index, dirty in enumerate(cases):
+        db.add(SharedCardRecon(
+            id=-930200 - index, book_id=book_id,
+            card_id=loaded["card_id"], kind="OWNER",
+            group_key=str(uuid.uuid4()), payload=dirty))
+        db.commit()
+        response = client.get(path + "/workspace", headers=auth)
+        assert response.status_code == 200, (dirty, response.text[:300])
+        changed = next(t for t in response.json()["transactions"]
+                       if t["id"] == tx["id"])
+        assert (changed["ownership"], changed["owner_book_id"]) == (
+            tx["ownership"], tx["owner_book_id"]), dirty
+
+
+@pytest.mark.parametrize("dirty_payload", [
+    "坏",
+    123,
+    ["坏"],
+    {"bank_snapshot": 123, "entry_snapshot": "坏", "books": 7,
+     "bank": 5, "entries": "坏", "book_id": []},
+    {"bank_snapshot": [{"id": []}],
+     "entry_snapshot": [{"id": [], "book_id": [], "voucher_id": []}],
+     "books": [{"book_id": []}], "bank": [{"bad": 1}],
+     "entries": [{"bad": 1}]},
+])
+def test_共享卡核对历史载荷容错脏结构(
+        continuous_case, client, auth, db, dirty_payload):
+    """HISTORY 载荷顶层或数组字段损坏时，凭证关联与工作台都应返回 200。"""
+    from app.models import SharedCardRecon
+
+    path, _workspace, _tx, _entry, payload = continuous_case
+    card_id = int(path.rsplit("/", 1)[1])
+    group = _json(client.post(path + "/reconciliations", headers=auth,
+                              json=payload))["group"]
+    rows = db.scalars(select(SharedCardRecon).where(
+        SharedCardRecon.card_id == card_id)).all()
+    header = next(row for row in rows if row.kind == "GROUP"
+                  and row.id == group["id"])
+    history = next(row for row in rows if row.kind == "HISTORY"
+                   and row.group_key == header.group_key)
+    history.payload = dirty_payload
+    db.commit()
+
+    links = client.get(path + "/voucher-links", headers=auth)
+    assert links.status_code == 200, links.text[:300]
+    fresh = client.get(path + "/workspace", headers=auth)
+    assert fresh.status_code == 200, fresh.text[:300]
+
+
+def test_共享卡核对历史缺根编号时回退组头(continuous_case, client, auth, db):
+    """快照缺少 root_id 时用同组 GROUP 头编号补回，凭证关联与工作台仍可读。"""
+    from app.models import SharedCardRecon
+
+    path, _workspace, _tx, _entry, payload = continuous_case
+    card_id = int(path.rsplit("/", 1)[1])
+    group = _json(client.post(path + "/reconciliations", headers=auth,
+                              json=payload))["group"]
+    rows = db.scalars(select(SharedCardRecon).where(
+        SharedCardRecon.card_id == card_id)).all()
+    header = next(row for row in rows if row.kind == "GROUP"
+                  and row.id == group["id"])
+    history = next(row for row in rows if row.kind == "HISTORY"
+                   and row.group_key == header.group_key)
+    broken = dict(history.payload)
+    broken.pop("root_id", None)
+    history.payload = broken
+    db.commit()
+
+    links = client.get(path + "/voucher-links", headers=auth)
+    assert links.status_code == 200, links.text[:300]
+    assert links.json()["links"][0]["id"] == group["id"]
+    fresh = client.get(path + "/workspace", headers=auth)
+    assert fresh.status_code == 200, fresh.text[:300]
+    assert fresh.json()["groups"][0]["id"] == group["id"]
+
+
+@pytest.mark.parametrize("dirty_payload", ["坏", 123, ["坏"], {"books": 7}])
+def test_共享卡修改说明与撤销容错脏历史载荷(
+        continuous_case, client, auth, db, dirty_payload):
+    """修改说明与撤销直接读取 HISTORY，损坏载荷不能导致 500。"""
+    from app.models import SharedCardRecon
+
+    path, _workspace, _tx, _entry, payload = continuous_case
+    card_id = int(path.rsplit("/", 1)[1])
+    group = _json(client.post(path + "/reconciliations", headers=auth,
+                              json=payload))["group"]
+
+    def history_row():
+        return db.scalar(select(SharedCardRecon).where(
+            SharedCardRecon.card_id == card_id,
+            SharedCardRecon.kind == "HISTORY"))
+
+    history = history_row()
+    history.payload = dirty_payload
+    db.commit()
+    edited = client.patch(f"{path}/reconciliations/{group['id']}",
+                          headers=auth, json={"note": "损坏记录补说明"})
+    assert edited.status_code == 200, edited.text[:300]
+    edited_group = edited.json()["group"]
+    assert edited_group["id"] == group["id"]
+    assert edited_group["note"] == "损坏记录补说明"
+
+    db.expire_all()
+    history = history_row()
+    history.payload = dirty_payload
+    db.commit()
+    revoked = client.delete(f"{path}/reconciliations/{group['id']}",
+                            headers=auth)
+    assert revoked.status_code == 200, revoked.text[:300]
+    body = revoked.json()
+    assert body["ok"] is True
+    assert body["group"]["id"] == group["id"]
+    assert body["group"]["active"] is False
+
+
+@pytest.mark.parametrize("dirty_payload", [
+    "坏", 123, ["坏"], {"books": 7}, {"books": ["坏"]},
+])
+def test_共享卡删除成员容错脏核对载荷(
+        shared, client, auth, db, loaded, dirty_payload):
+    """脏核对组无法确认跨账套占用时必须保守拒绝，不能放行删除或返回 500。"""
+    from app.models import SharedCardRecon
+
+    card_id = loaded["card_id"]
+    members = _json(client.get(shared + f"/cards/{card_id}/members",
+                               headers=auth))["members"]
+    first, second = members[0], members[1]
+    db.add(SharedCardRecon(
+        id=-930300, book_id=int(first["book_id"]), card_id=card_id,
+        kind="GROUP", group_key=str(uuid.uuid4()), payload=dirty_payload))
+    db.commit()
+
+    refused = client.delete(
+        shared + f"/cards/{card_id}/members/{second['id']}", headers=auth)
+    assert refused.status_code == 409, refused.text[:300]
+    assert any(item["id"] == second["id"] for item in _json(client.get(
+        shared + f"/cards/{card_id}/members", headers=auth))["members"])
+
+    dirty = db.get(SharedCardRecon, -930300)
+    db.delete(dirty)
+    db.commit()
+    removed = client.delete(
+        shared + f"/cards/{card_id}/members/{second['id']}", headers=auth)
+    assert removed.status_code == 200, removed.text[:300]
+
+
+def test_共享卡凭证关联容错脏归属载荷(continuous_case, client, auth, db):
+    """凭证关联走核对快路径时，同样要跳过损坏的 OWNER 载荷。"""
+    from app.models import SharedCardRecon
+
+    path, _workspace, tx, entry, payload = continuous_case
+    card_id = int(path.rsplit("/", 1)[1])
+    _json(client.post(path + "/reconciliations", headers=auth, json=payload))
+    book_id = int(entry["book_id"])
+    cases = [
+        "坏", 123, ["坏"],
+        {"tx_id": tx["id"]},
+        {"tx_id": [tx["id"]], "book_id": book_id},
+    ]
+    for index, dirty in enumerate(cases):
+        db.add(SharedCardRecon(
+            id=-930400 - index, book_id=book_id, card_id=card_id,
+            kind="OWNER", group_key=str(uuid.uuid4()), payload=dirty))
+    db.commit()
+
+    response = client.get(path + "/voucher-links", headers=auth)
+    assert response.status_code == 200, response.text[:300]

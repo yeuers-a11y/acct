@@ -1717,6 +1717,94 @@ def _recon_rows(ctx, card_id, books=None):
     return _read_across(ctx, RECON_TABLE, books=books, where={"card_id": int(card_id)})
 
 
+def _iso_scalar(value):
+    """JSON 标量可以安全当映射键；对象或数组不行。"""
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _snapshot_list(value):
+    """核对快照数组只保留对象元素，并保证标识字段可用于内部映射。"""
+    if not isinstance(value, list):
+        return []
+    cleaned = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        if any(not _iso_scalar(item.get(key))
+               for key in ("id", "book_id", "voucher_id")):
+            continue
+        entry = dict(item)
+        for key in ("amount_cents", "balance_cents"):
+            if key in entry and type(entry[key]) is not int:
+                entry[key] = None
+        cleaned.append(entry)
+    return cleaned
+
+
+def _share_list(value):
+    """核对组的跨账套分摊数组只保留可识别的账套对象。"""
+    if not isinstance(value, list):
+        return []
+    cleaned = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        if "book_id" not in item or not _iso_scalar(item["book_id"]):
+            continue
+        entry = dict(item)
+        if "amount_cents" in entry and type(entry["amount_cents"]) is not int:
+            entry["amount_cents"] = None
+        cleaned.append(entry)
+    return cleaned
+
+
+def _recon_payload(row):
+    """核对记录载荷统一按对象读；历史非对象脏数据按空对象。"""
+    return object_of(row.get("payload")) if isinstance(row, dict) else {}
+
+
+def _recon_group_of(group):
+    """把核对组对象整理成页面与核对可安全消费的形状。"""
+    payload = object_of(group)
+    cleaned = dict(payload)
+    if "bank" in cleaned:
+        value = cleaned["bank"]
+        cleaned["bank"] = [item for item in value
+                           if isinstance(item, str) and item] \
+            if isinstance(value, list) else []
+    if "entries" in cleaned:
+        value = cleaned["entries"]
+        cleaned["entries"] = [item for item in value
+                              if type(item) is int] \
+            if isinstance(value, list) else []
+    for field in ("bank_snapshot", "entry_snapshot"):
+        if field in cleaned:
+            cleaned[field] = _snapshot_list(cleaned[field])
+    if "books" in cleaned:
+        cleaned["books"] = _share_list(cleaned["books"])
+    for field in ("amount_cents", "entry_amount_cents", "diff_cents",
+                  "book_id", "root_id"):
+        if field in cleaned and type(cleaned[field]) is not int:
+            cleaned[field] = None
+    return cleaned
+
+
+def _recon_group(row):
+    """HISTORY / 组快照读取入口：顶层非对象与已知脏数组统一收口。"""
+    return _recon_group_of(_recon_payload(row))
+
+
+def _owner_override(row):
+    """有效的人工归属记录；交易编号或账套编号形状不对时忽略。"""
+    payload = _recon_payload(row)
+    tx_id = payload.get("tx_id")
+    if not isinstance(tx_id, str) or not tx_id:
+        return None
+    if type(payload.get("book_id")) is not int:
+        return None
+    return tx_id, payload
+
+
 def _signed_balance(row):
     value = _decimal(row.get("balance"))
     if value is None:
@@ -1890,7 +1978,9 @@ def _evaluate_recon_groups(ctx, card_id, active, tx_map, live_entries):
     kept, dissolved_keys, dissolves, refreshes = [], set(), [], []
     for header, history, group in active:
         key = header["group_key"]
-        group = dict(group)
+        group = _recon_group_of(group)
+        if group.get("root_id") is None:
+            group["root_id"] = header["id"]
         group_books = {item["book_id"] for item in _group_books(group) if isinstance(item, dict)}
         if group.get("book_id") is not None:
             group_books.add(group["book_id"])
@@ -1959,7 +2049,7 @@ def _live_entries_for_groups(ctx, members, book_ids, groups, fallback_entries=No
     """
     entry_ids, voucher_ids = [], []
     for group in groups:
-        for snap in group.get("entry_snapshot") or []:
+        for snap in _recon_group_of(group).get("entry_snapshot") or []:
             if not isinstance(snap, dict):
                 continue
             if type(snap.get("id")) is int:
@@ -1995,6 +2085,7 @@ def _group_books(group):
     那时一条核对组只能落一本账，反推出来的就是那一本、全额，与当年
     写下的完全一致 —— 不迁移、不改写历史，读的时候补齐即可。
     """
+    group = _recon_group_of(group)
     books = group.get("books")
     if isinstance(books, list) and books:
         return books
@@ -2049,7 +2140,8 @@ def _group_view(group, active=True):
     一次往返一秒多），改用这一份直接打补丁；所以这里的字段必须
     和工作台里的完全一致，否则页面上的核对状态会和工作台对不上。
     """
-    return {**group, "id": group["root_id"], "active": active}
+    cleaned = _recon_group_of(group)
+    return {**cleaned, "id": cleaned.get("root_id"), "active": active}
 
 
 def _target_book_hint(payload):
@@ -2353,7 +2445,9 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
                                       where={"card_id": int(card_id), "kind": "OWNER"})
             overrides = {}
             for row in sorted(owner_rows, key=lambda r: r["id"]):
-                overrides[row["payload"]["tx_id"]] = row["payload"]
+                override = _owner_override(row)
+                if override is not None:
+                    overrides[override[0]] = override[1]
             for tx in model["transactions"]:
                 chosen = overrides.get(tx["id"])
                 if chosen:
@@ -2369,7 +2463,9 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
             records = _recon_rows(ctx, card_id, books)
         overrides = {}
         for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
-            overrides[row["payload"]["tx_id"]] = row["payload"]
+            override = _owner_override(row)
+            if override is not None:
+                overrides[override[0]] = override[1]
         for tx in model["transactions"]:
             chosen = overrides.get(tx["id"])
             if chosen:
@@ -2382,7 +2478,7 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
         for row in records:
             if row["kind"] != "HISTORY" or row["group_key"] not in headers:
                 continue
-            active_rows.append((headers[row["group_key"]], row, dict(row["payload"])))
+            active_rows.append((headers[row["group_key"]], row, _recon_group(row)))
         updated_active, dissolved = {}, set()
         if active_rows and with_ledger:
             live_entries = _live_entries_for_groups(
@@ -2408,7 +2504,9 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
             if active and group_key in updated_active:
                 group = dict(updated_active[group_key])
             else:
-                group = dict(row["payload"])
+                group = _recon_group(row)
+                if group.get("root_id") is None and group_key in headers:
+                    group["root_id"] = headers[group_key]["id"]
             group.update(id=group.get("root_id"), active=active)
             group["books"] = _group_books(group)
             history.append(group)
@@ -2952,6 +3050,7 @@ def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
 
     picked = []
     for group in model.get("groups") or []:
+        group = _recon_group_of(group)
         bank, vouchers = bank_rows(group), voucher_rows(group)
         if wanted_tx and not any(row["id"] == wanted_tx for row in bank):
             continue
@@ -3541,12 +3640,26 @@ def delete_member(card_id: DbPathId, member_id: DbPathId,
         book_id = int(item["book_id"])
         # 组里可能**跨账套**（2.2.0 起）：这本账只要出现在任一生效组的
         # ``books`` 里，删掉成员都会让那组的分录快照失真 —— 一并挡住。
-        if any(r["kind"] == "GROUP" and (
-                r["book_id"] == book_id
-                or book_id in [share.get("book_id")
-                               for share in (r.get("payload") or {}).get("books") or []])
-               for r in _recon_rows(ctx, card_id, books)):
-            _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
+        for record in _recon_rows(ctx, card_id, books):
+            if record["kind"] != "GROUP":
+                continue
+            if record["book_id"] == book_id:
+                _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                # 载荷损坏时无法确认这一组是否还跨到了待删成员账套，
+                # 宁可保守挡住，也不能直接放行后留下失真的核对关系。
+                _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
+            shares = payload.get("books")
+            if shares is None:
+                continue
+            if not isinstance(shares, list):
+                _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
+            for share in shares:
+                if not isinstance(share, dict):
+                    _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
+                if share.get("book_id") == book_id:
+                    _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)
         ctx.data.delete(MEMBER_TABLE, item["id"], book_id=book_id)
         ctx.audit_write("member_removed")
         return {"deleted": True}
@@ -5381,7 +5494,7 @@ def voucher_links(card_id: DbPathId, month: str = None, book_id: DbQueryId = Non
             headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
             active_hist = [r for r in records if r["kind"] == "HISTORY" and r.get("group_key") in headers]
             bank_row_count, _raw_min, _raw_max = bank_span_fn(int(card_id))
-            need_bank = any(r["payload"].get("bank_snapshot") for r in active_hist)
+            need_bank = any(_recon_group(r).get("bank_snapshot") for r in active_hist)
             transactions = []
             tx_map = {}
             if need_bank and bank_row_count > 0:
@@ -5398,7 +5511,9 @@ def voucher_links(card_id: DbPathId, month: str = None, book_id: DbQueryId = Non
                 bank_model = build_model(bank_snap, int(card_id), allow_empty_bank=True, include_extras=False)
                 overrides = {}
                 for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
-                    overrides[row["payload"]["tx_id"]] = row["payload"]
+                    override = _owner_override(row)
+                    if override is not None:
+                        overrides[override[0]] = override[1]
                 for tx in bank_model["transactions"]:
                     chosen = overrides.get(tx["id"])
                     if chosen:
@@ -5407,7 +5522,7 @@ def voucher_links(card_id: DbPathId, month: str = None, book_id: DbQueryId = Non
                         tx["owner_override"] = chosen
                 transactions = bank_model["transactions"]
                 tx_map = {tx["id"]: tx for tx in transactions}
-            active_rows = [(headers[row["group_key"]], row, dict(row["payload"]))
+            active_rows = [(headers[row["group_key"]], row, _recon_group(row))
                            for row in active_hist]
             live_entries = _live_entries_for_groups(
                 ctx, members, book_ids,
@@ -5418,7 +5533,7 @@ def voucher_links(card_id: DbPathId, month: str = None, book_id: DbQueryId = Non
             groups = []
             for _key, group in kept:
                 group = dict(group)
-                group.update(id=group["root_id"], active=True)
+                group.update(id=group.get("root_id"), active=True)
                 group["books"] = _group_books(group)
                 groups.append(group)
             light_model = {
@@ -5855,6 +5970,7 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                   if int(g.get("id")) == group_id), None)
     if not group:
         _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
+    group = _recon_group_of(group)
     gap = group.get("diff_cents")
     if not isinstance(gap, int) or gap == 0:
         _fail("这个核对组没有待补的差额，不需要补流水。")
@@ -5925,13 +6041,15 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
         history = hist_rows[0] if hist_rows else None
     if not header or not history:
         _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
-    updated = {**history["payload"],
+    updated = {**_recon_group(history),
                "direction": new_direction,
                "bank": list(group.get("bank") or []) + list(tx_ids),
                "bank_snapshot": list(group.get("bank_snapshot") or [])
                + [_bank_signature(t) for t in bank],
                "amount_cents": amount, "entry_amount_cents": entry_amount,
                "diff_cents": diff}
+    if type(updated.get("root_id")) is not int:
+        updated["root_id"] = header["id"]
     updated["books"] = _group_books(updated)
     claims = []
     for tx in bank:
@@ -6155,7 +6273,7 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         delete_headers.append((int(header["id"]), int(header["book_id"])))
         hist = history_by_key.get(header.get("group_key"))
         if hist:
-            archived_groups.append({**dict(hist["payload"]), "id": gid, "active": False})
+            archived_groups.append({**_recon_group(hist), "id": gid, "active": False})
 
     key = str(uuid4())
     root_id = -int(key.replace("-", "")[:13], 16)
@@ -6236,7 +6354,7 @@ def update_reconciliation(card_id: DbPathId, group_id: DbGroupId, payload: dict,
         history = found_hist[0] if found_hist else None
     if not history:
         _fail("此核对组已撤销或不存在。", 409)
-    existing = dict(history["payload"] or {})
+    existing = _recon_group(history)
     group_book_ids = {
         int(b.get("book_id"))
         for b in (existing.get("books") or [])
@@ -6252,7 +6370,8 @@ def update_reconciliation(card_id: DbPathId, group_id: DbGroupId, payload: dict,
     if any(bid not in writable_books for bid in group_book_ids):
         _fail("没有这本账的写权限。", 403)
     updated = {**existing, "note": note}
-    updated.setdefault("root_id", int(group_id))
+    if type(updated.get("root_id")) is not int:
+        updated["root_id"] = int(group_id)
     updated["books"] = _group_books(updated)
     ctx.data.update(
         RECON_TABLE, history["id"], {"payload": updated},
@@ -6286,7 +6405,7 @@ def revoke(card_id: DbPathId, group_id: DbGroupId, ctx: Ctx = Depends(ctx_dep)):
     ctx.audit_write("sharedcard_group_revoked")
     revoked = None
     if history:
-        revoked = {**dict(history["payload"]), "id": int(group_id), "active": False}
+        revoked = {**_recon_group(history), "id": int(group_id), "active": False}
     return {"ok": True, "group": revoked}
 
 def export_view(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
