@@ -1,6 +1,8 @@
 """共享卡快照中的极端金额文本不能拖垮工作台与账簿投影。"""
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 from app.sharedcard import service
@@ -14,6 +16,38 @@ def test_cents_rejects_unrepresentable_snapshot_values(broken):
 def test_cents_keeps_normal_cent_values():
     assert service.cents("12.34") == 1234
     assert service.cents("-0.05") == -5
+
+
+@pytest.mark.parametrize("broken", [
+    "1e999999",
+    "1e999999999999999999",
+    Decimal("1e999999999999999999"),
+])
+def test_money_rejects_unbounded_values(broken):
+    assert service._money(broken) == ""
+
+
+def test_money_rejects_excessive_integer():
+    assert service._money(10 ** 5000) == ""
+
+
+def test_row_signature_tolerates_unbounded_snapshot_amount():
+    signature = service._row_signature({
+        "tx_date": "2026-01-01",
+        "tx_time": "08:00:00",
+        "direction": "IN",
+        "amount": "1e999999999999999999",
+        "balance": "0.00",
+        "summary": "",
+        "purpose": "",
+        "cp_name": "测试单位",
+        "cp_account": "",
+        "extra": {},
+        "problems": [],
+    })
+
+    assert signature[3] == ""
+    assert signature[4] == "0.00"
 
 
 def test_build_model_tolerates_dirty_snapshot_amount():

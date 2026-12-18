@@ -154,13 +154,16 @@ def _money(value) -> str:
     **不用 float**：银行流水是钱的记录，对账要拿金额**相等**去判「是不是同一
     笔钱」，浮点在 0.1 + 0.2 这种地方会露馅。
     """
+    value = _decimal(value)
     if value is None:
         return ""
-    if not isinstance(value, Decimal):
-        value = _decimal(value)
-        if value is None:
-            return ""
     return money_str(value)
+
+
+#: 共享卡可读取金额的相对量级上限。``cents()`` 把元乘 100 后限制在 1e30 分，
+#: 这里保持同一分界；极端的有限指数即使能构造 Decimal，也不能进入格式化，
+#: 否则 ``1e999999999999999999`` 会尝试展开成巨大字符串。
+MAX_AMOUNT = Decimal("1e28")
 
 
 def _decimal(value):
@@ -168,22 +171,24 @@ def _decimal(value):
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value if value.is_finite() else None
-    if isinstance(value, (int, float)):
+        result = value
+    elif isinstance(value, (int, float)):
         try:
             result = Decimal(str(value))
-        except InvalidOperation:
+        except (DecimalException, ValueError, OverflowError):
             return None
-        return result if result.is_finite() else None
-    raw = _text(value).replace(",", "").replace("，", "")
-    raw = raw.replace("¥", "").replace("￥", "").replace("元", "").strip()
-    if not raw:
+    else:
+        try:
+            raw = _text(value).replace(",", "").replace("，", "")
+            raw = raw.replace("¥", "").replace("￥", "").replace("元", "").strip()
+            if not raw:
+                return None
+            result = Decimal(raw)
+        except (DecimalException, ValueError, OverflowError):
+            return None
+    if not result.is_finite() or result > MAX_AMOUNT or result < -MAX_AMOUNT:
         return None
-    try:
-        result = Decimal(raw)
-    except InvalidOperation:
-        return None
-    return result if result.is_finite() else None
+    return result
 
 
 def _fail(message, status=422):
