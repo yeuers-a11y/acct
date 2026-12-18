@@ -56,6 +56,16 @@ def test_流水初筛只取配对所需列且结果不变(
     assert "voucher.remark" not in lowered
 
 
+def test_流水初筛在最大日期仍按窗口查询(db, book, admin_user):
+    result = capabilities.entry_match(
+        db, admin_user, book.id, ["1002"],
+        [{"id": 1, "tx_date": "9999-12-31", "amount": "100.00",
+          "direction": "IN"}],
+    )
+
+    assert result == {"pairs": [], "unmatched_row_ids": [1]}
+
+
 def test_能力层科目读取只投影输出字段(db, book, admin_user):
     result, statements = _sql_during(
         lambda: capabilities.subject_read(db, admin_user, book.id))

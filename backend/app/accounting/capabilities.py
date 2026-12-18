@@ -706,8 +706,7 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
     （含两端），给了就不再看流水行的日期；``primary_days`` / ``review_days``
     是两个窗口天数。**尺子还是宿主这把**，变的只是**窗口**。
     """
-    from datetime import timedelta
-
+    from app.bankstatement.caliber import shift_date_clamped
     from app.bankstatement.allocate import (
         PRIMARY_WINDOW_DAYS,
         REVIEW_WINDOW_DAYS,
@@ -771,8 +770,8 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
         return {"pairs": [], "unmatched_row_ids": [side.id for side in sides]}
 
     # ---- 窗口：默认按流水行的日期前后各留 30 天（老口径） -----------------
-    lo = min(dated) - timedelta(days=REVIEW_WINDOW_DAYS)
-    hi = max(dated) + timedelta(days=REVIEW_WINDOW_DAYS)
+    lo = shift_date_clamped(min(dated), -REVIEW_WINDOW_DAYS)
+    hi = shift_date_clamped(max(dated), REVIEW_WINDOW_DAYS)
     if (date_from is None) != (date_to is None):
         raise HTTPException(400, "扫描区间的起止日期要一起给")
     if date_from is not None:
