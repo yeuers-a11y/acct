@@ -5223,6 +5223,18 @@ def test_共享卡路由越界编号在请求层拒绝(shared, client, auth, loa
             method, url, resp.json())
 
 
+def test_共享卡流水分页偏移量越界在请求层拒绝(shared, client, auth, loaded):
+    """OFFSET 也要受数据库整数上界保护，不能把 22003 漏成 500。"""
+    resp = client.get(
+        shared + f"/statements/{loaded['stmt_id']}/rows",
+        headers=auth,
+        params={"offset": 2_147_483_648},
+    )
+
+    assert resp.status_code == 422, resp.text[:300]
+    assert isinstance(resp.json().get("detail"), list)
+
+
 def test_共享卡建立关联分录编号越界或类型不对在查库前拒绝(
         shared, client, auth, loaded):
     """POST voucher-links 的 entries 会先查分录所属账套，入口必须先收拢。"""

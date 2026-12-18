@@ -70,6 +70,9 @@ from app.sharedcard.fields import object_of, text_list_of
 #: 参数「无默认值」的形状，``build_body_payload_wrapper`` 仍能正常分发 POST 请求体。
 DbPathId = Annotated[int, Path(ge=1, le=DB_INT_MAX)]
 DbQueryId = Annotated[int | None, Query(ge=1, le=DB_INT_MAX)]
+#: 流水行分页偏移量允许 0（以及既有负数夹成 0 的兼容口径），但不能超过
+#: PostgreSQL INTEGER；越界值若带到 ``OFFSET`` 会以数据库 22003 落成 500。
+DbPageOffset = Annotated[int, Query(le=DB_INT_MAX)]
 #: 核对组主键由 UUID 派生，是负数 / 正数皆可的 PostgreSQL BIGINT。
 #: 不能套 int32，但超出有符号 64 位同样会让查询触发 22003。
 DB_BIGINT_MIN = -(1 << 63)
@@ -4121,7 +4124,7 @@ def statement_detail(stmt_id: DbPathId, ctx: Ctx = Depends(ctx_dep)):
         "per_book": list(per_book.values()),
     }
 
-def statement_rows(stmt_id: DbPathId, offset: int = 0, limit: int = 50,
+def statement_rows(stmt_id: DbPathId, offset: DbPageOffset = 0, limit: int = 50,
                    ctx: Ctx = Depends(ctx_dep)):
     """流水行（一页），每行带上它的归属。
 
