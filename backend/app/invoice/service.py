@@ -296,7 +296,14 @@ def _remap_to_year(db: Session, book_id: int, year: int,
 
 
 def _ensure_leaf_subjects(db: Session, book_id: int, ids: list[int | None], label: str) -> dict[int, Subject]:
-    wanted = {int(value) for value in ids if value is not None}
+    wanted: set[int] = set()
+    for value in ids:
+        if value is None:
+            continue
+        subject_id = _dirty_subject_id(value)
+        if subject_id is None:
+            raise ValueError(f"{label}包含无效的科目编号")
+        wanted.add(subject_id)
     if not wanted:
         return {}
     rows = db.scalars(select(Subject).where(Subject.book_id == book_id, Subject.id.in_(wanted))).all()
@@ -688,7 +695,9 @@ def _subject_ids_in(override: dict[str, Any]) -> list[int | None]:
         override.get("tax_subject_id"),
         override.get("settlement_subject_id"),
     ]
-    ids.extend((override.get("line_subjects") or {}).values())
+    lines = override.get("line_subjects")
+    if isinstance(lines, dict):
+        ids.extend(lines.values())
     return ids
 
 
@@ -802,10 +811,16 @@ def _override(record: InvoiceRecord, overrides: dict[str, dict],
     """
     persisted = saved if saved is not None else _persisted_overrides(record)
     incoming = overrides.get(str(record.id)) or {}
+    incoming_lines = incoming.get("line_subjects")
+    if incoming_lines is not None and not isinstance(incoming_lines, dict):
+        raise ValueError("逐项覆盖项（line_subjects）必须是对象")
+    persisted_lines = persisted.get("line_subjects")
+    if not isinstance(persisted_lines, dict):
+        persisted_lines = {}
     merged = {**persisted, **incoming}
     lines = {
-        **(persisted.get("line_subjects") or {}),
-        **(incoming.get("line_subjects") or {}),
+        **persisted_lines,
+        **(incoming_lines or {}),
     }
     if lines:
         merged["line_subjects"] = lines

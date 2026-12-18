@@ -10,6 +10,8 @@ from __future__ import annotations
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
+
 from app.invoice import service
 from app.models import InvoiceBatch, InvoiceRecord
 
@@ -108,6 +110,26 @@ def test_落库覆盖项的脏科目编号自动剔除(db, book, subjects):
     saved = service._saved_overrides_by_record(db, book.id, [record])
 
     assert saved[1] == {"line_subjects": {"9": chosen}}
+
+
+@pytest.mark.parametrize(
+    "bad_override",
+    [
+        {"tax_subject_id": float("inf")},
+        {"settlement_subject_id": 10**30},
+        {"line_subjects": {"0": "²"}},
+        {"line_subjects": "不是对象"},
+    ],
+)
+def test_损坏的传入覆盖项明确拒绝而不是变成内部异常(
+        db, book, subjects, bad_override):
+    _config(db, book, subjects)
+    batch, record = _batch_with(db, book, [
+        {"name": "油", "display_name": "油", "amount": "10.00", "tax": "0.60"},
+    ])
+
+    with pytest.raises(ValueError):
+        service.preview_batch(db, batch, {str(record.id): bad_override})
 
 
 def test_排除明细行后按剩余金额记账而不是票面全额(db, book, subjects):
