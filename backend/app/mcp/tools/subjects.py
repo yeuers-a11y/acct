@@ -5,6 +5,7 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 from sqlalchemy import and_, exists as sa_exists, func, or_, select
 
+from app.core.deps import DB_INT_MAX
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
@@ -172,7 +173,10 @@ def find_subjects(
     code_prefix: Annotated[LooseText, Field(description="编码前缀（未设 only_leaf 时父级优先）")] = None,
     path_prefix: Annotated[LooseText, Field(description="完整路径前缀/分支（分隔符 › / > —）")] = None,
     parent_code: Annotated[LooseText, Field(description="只查该父编码的直接下级")] = None,
-    max_level: Annotated[Optional[int], Field(description="最大级次（≥1）")] = None,
+    max_level: Annotated[Optional[int], Field(
+        ge=1, le=DB_INT_MAX,
+        description="最大级次（从 1 起，不超出数据库整数范围）",
+    )] = None,
     category: Annotated[Optional[str], Field(
         description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT 或中文（资产/负债/权益/成本/损益）",
     )] = None,
@@ -197,8 +201,10 @@ def find_subjects(
     clean_path_prefix = normalize_subject_path(path_prefix) or None
     alt_prefix = alt_path_prefix(path_prefix)
     alt_prefix_cf = alt_prefix.casefold() if alt_prefix else None
-    if max_level is not None and int(max_level) < 1:
-        raise McpBadRequest(f"max_level 必须是 ≥ 1 的整数，收到 {max_level!r}")
+    if max_level is not None and not 1 <= int(max_level) <= DB_INT_MAX:
+        raise McpBadRequest(
+            f"max_level 必须是 1 到 {DB_INT_MAX} 之间的整数，收到 {max_level!r}"
+        )
     kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
     kw_clauses, kw_decomposed = decompose_search_clauses(kw_tokens)
     kw_variants_cf = [tuple(v.casefold() for v in c.variants) for c in kw_clauses]
