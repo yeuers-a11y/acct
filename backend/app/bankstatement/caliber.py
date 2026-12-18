@@ -27,6 +27,9 @@
 """
 from __future__ import annotations
 
+from datetime import date
+
+
 #: 流水对账认的「钱放的地方」：**1002 银行存款**（含它的明细科目）。
 #:
 #: **不含 1001 库存现金、不含 1012 其他货币资金** —— 理由见本模块的说明。
@@ -43,6 +46,13 @@ BANK_ACCOUNT_PREFIXES = ("1002",)
 #: 内部转账的判定必须用这个宽口径：用窄口径的话，取现（借 1001 / 贷 1002）
 #: 会被判成「1002 那边对不上流水」—— 凭空多出一堆假存疑。
 OWN_MONEY_SUBJECT_PREFIXES = ("1001", "1002", "1012")
+
+
+def shift_date_clamped(day: date, days: int) -> date:
+    """平移日期；越过日历上下界时夹到 ``date.min`` / ``date.max``。"""
+    ordinal = day.toordinal() + days
+    return date.fromordinal(max(date.min.toordinal(),
+                                min(ordinal, date.max.toordinal())))
 
 
 def account_subject_code(subject, statement) -> str:

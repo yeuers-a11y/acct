@@ -21,7 +21,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from typing import Any, Iterable, NamedTuple, Optional
 
@@ -29,7 +29,7 @@ from sqlalchemy import Integer, and_, column, func, or_, select, update, values
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate
-from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES, shift_date_clamped
 from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, Voucher
 from app.models.bankstatement import (
     DIRECTION_IN,
@@ -378,8 +378,10 @@ def reclassify_candidates(db: Session, book_id: int, statement: BankStatement,
              and row.amount > 0 and row.direction in (DIRECTION_IN, DIRECTION_OUT)]
     if not dated:
         return {}
-    lo = min(row.tx_date for row in dated) - timedelta(days=extended_window_days)
-    hi = max(row.tx_date for row in dated) + timedelta(days=extended_window_days)
+    lo = shift_date_clamped(
+        min(row.tx_date for row in dated), -extended_window_days)
+    hi = shift_date_clamped(
+        max(row.tx_date for row in dated), extended_window_days)
     entries = _cash_entries(db, book_id, lo, hi)
 
     # 按「金额 + 现金侧方向」分桶：一次查询出全部候选，逐行在桶里取。

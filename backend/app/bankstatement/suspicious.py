@@ -37,14 +37,14 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, NamedTuple, Optional
 
 from sqlalchemy import and_, any_, or_, select
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate, service
-from app.bankstatement.caliber import OWN_MONEY_SUBJECT_PREFIXES
+from app.bankstatement.caliber import OWN_MONEY_SUBJECT_PREFIXES, shift_date_clamped
 from app.models import BankStatement, BankStatementRow, Entry, Subject, Voucher
 
 #: **邻期窗口**：期间之外这么多天以内的分录，本页**不判定**、但要报个数 ——
@@ -265,7 +265,10 @@ class _ClueIndex:
 
         near: list[tuple[int, _StatementRow]] = []
         for offset in range(-3, 4):
-            day = voucher_date + timedelta(days=offset)
+            ordinal = voucher_date.toordinal() + offset
+            if not date.min.toordinal() <= ordinal <= date.max.toordinal():
+                continue
+            day = date.fromordinal(ordinal)
             for position, row, row_amount_key in self._by_date.get(day, ()):
                 if row_amount_key != amount_key:
                     near.append((position, row))
@@ -431,8 +434,8 @@ def _one_statement(
     real = [pair for pair in candidates if pair[1].id not in internal_ids]
 
     near_uncounted = 0
-    lo = statement.period_start - timedelta(days=NEAR_PERIOD_DAYS)
-    hi = statement.period_end + timedelta(days=NEAR_PERIOD_DAYS)
+    lo = shift_date_clamped(statement.period_start, -NEAR_PERIOD_DAYS)
+    hi = shift_date_clamped(statement.period_end, NEAR_PERIOD_DAYS)
     if code_entries is not None:
         near = [
             (e, v) for e, v in code_entries
@@ -538,8 +541,8 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
         for d in (
             lo_pair,
             hi_pair,
-            st.period_start - timedelta(days=NEAR_PERIOD_DAYS),
-            st.period_end + timedelta(days=NEAR_PERIOD_DAYS),
+            shift_date_clamped(st.period_start, -NEAR_PERIOD_DAYS),
+            shift_date_clamped(st.period_end, NEAR_PERIOD_DAYS),
         ):
             if d is not None:
                 if min_date is None or d < min_date:
@@ -661,8 +664,8 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
             else:
                 candidates.append((entry, voucher))
                 all_cand_vids.add(int(voucher.id))
-        lo_near = st.period_start - timedelta(days=NEAR_PERIOD_DAYS)
-        hi_near = st.period_end + timedelta(days=NEAR_PERIOD_DAYS)
+        lo_near = shift_date_clamped(st.period_start, -NEAR_PERIOD_DAYS)
+        hi_near = shift_date_clamped(st.period_end, NEAR_PERIOD_DAYS)
         near_uncounted = 0
         if acc is not None:
             for entry, voucher in code_ents:
