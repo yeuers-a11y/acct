@@ -201,6 +201,18 @@ def window_days(value: Optional[int], default: int, what: str) -> int:
     return int(value)
 
 
+def _optional_year(value: Any) -> Optional[int]:
+    """能力入口的年度：缺省表示当前年度，显式值必须能安全转成整数。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise HTTPException(400, "会计年度无效")
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "会计年度无效") from None
+
+
 # --------------------------------------------------------------------------
 # 账套与用户
 # --------------------------------------------------------------------------
@@ -430,7 +442,7 @@ def subject_read(db, user, book_id: int, year: int | None = None, *, rows=None) 
 
     book = _book(db, user, book_id)
     if rows is None:
-        resolved = resolve_year(db, book, year)
+        resolved = resolve_year(db, book, _optional_year(year))
         rows = db.execute(
             select(
                 Subject.id,
@@ -456,7 +468,7 @@ def subject_read_codes(db, user, book_id: int, year: int | None,
     from app.models.accounting import Subject
 
     book = _book(db, user, book_id)
-    resolved = resolve_year(db, book, year)
+    resolved = resolve_year(db, book, _optional_year(year))
     wanted = sorted({str(code) for code in codes if code})
     if not wanted:
         return []

@@ -117,6 +117,20 @@ def test_能力层科目读取只投影输出字段(db, book, admin_user):
     assert "subject.ext_attrs" not in coded_sql
 
 
+@pytest.mark.parametrize("bad_year", [float("inf"), float("nan"), "不是年度", True])
+def test_能力层科目读取拒绝无效年度(db, book, admin_user, bad_year):
+    from fastapi import HTTPException
+
+    for read in (
+        lambda: capabilities.subject_read(db, admin_user, book.id, bad_year),
+        lambda: capabilities.subject_read_codes(
+            db, admin_user, book.id, bad_year, ["1002"]),
+    ):
+        with pytest.raises(HTTPException) as caught:
+            read()
+        assert caught.value.status_code == 400
+
+
 def test_能力层期间读取只投影期间摘要字段(db, book, admin_user):
     periods, statements = _sql_during(
         lambda: capabilities.period_list(db, admin_user, book.id))
