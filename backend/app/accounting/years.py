@@ -30,6 +30,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.accounting.subject_fields import ext_attrs_of
 from app.accounting.util import constraint_name
 from app.models import Book, BookYear, Period, PeriodOpening, Subject
 
@@ -267,7 +268,7 @@ def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
                 fx_calc=s.fx_calc,
                 sort_no=s.sort_no,
                 active=s.active,
-                ext_attrs=dict(s.ext_attrs or {}),
+                ext_attrs=ext_attrs_of(s.ext_attrs),
             )
             db.add(new)
             by_code[s.code] = new
