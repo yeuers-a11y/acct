@@ -39,6 +39,12 @@ from sqlalchemy.orm import Session, selectinload
 from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.accounting.proposal_fields import (int_or_none, object_count_of,
+                                             object_list_of, object_of,
+                                             operation_views_of,
+                                             optional_object_of,
+                                             proposal_payload_problem,
+                                             text_list_of)
 from app.accounting.util import amount_text, constraint_name, find_period, money
 from app.accounting.vouchers import (create_voucher,
                                      delete_vouchers_after_checks,
@@ -1160,19 +1166,23 @@ def _proposal_periods(row: McpProposal) -> list[dict]:
     新格式在 ``dependencies.scope.periods``；旧格式只有 ``dependencies.period``
     或行上的 ``period_id`` —— 三种都要能读，旧提案 30 分钟内仍可能被确认。
     """
-    deps = row.dependencies or {}
-    periods = (deps.get("scope") or {}).get("periods") or []
+    deps = object_of(row.dependencies)
+    periods = object_list_of(object_of(deps.get("scope")).get("periods"))
     if periods:
-        return [dict(p) for p in periods]
+        return periods
     # 格式 2（账务变更提案）的依赖里 periods 是 id → 依赖 的 dict
     # （见 ``mcp_actions._freeze``），形状与本文件的列表不同。
     raw = deps.get("periods")
     if isinstance(raw, dict) and raw:
-        return [dict(v) for v in sorted(raw.values(),
-                                        key=lambda p: p.get("ord", 0))]
-    period = deps.get("period") or {}
+        available = [dict(v) for v in raw.values() if isinstance(v, dict)]
+        if available:
+            return sorted(
+                available,
+                key=lambda item: int_or_none(item.get("ord")) or 0,
+            )
+    period = object_of(deps.get("period"))
     if period:
-        return [dict(period)]
+        return [period]
     if row.period_id is not None:
         return [{"id": int(row.period_id), "code": row.period_code}]
     return []
@@ -1213,6 +1223,9 @@ def _status_and_blocker(db: Session, row: McpProposal, *, role: Optional[str],
         return status, "来源令牌已失效或已关闭提案能力，请重新提交提案"
     if not role_ok:
         return status, "当前账号在该账套已没有写权限"
+    problem = proposal_payload_problem(row)
+    if problem:
+        return status, problem
     return status, (_freshness_problem(db, row) if deep else None)
 
 
@@ -1247,7 +1260,10 @@ def summarize(db: Session, rows: list[McpProposal], *,
             "book_name": book.name if book else "",
             "company_name": book.company_name if book else "",
             "period_code": row.period_code,
-            "periods": [p.get("code") for p in _proposal_periods(row) if p.get("code")],
+            "periods": [
+                p.get("code") for p in _proposal_periods(row)
+                if isinstance(p.get("code"), str) and p.get("code")
+            ],
             "action_family": (row.action_family if int(row.format_version or 0) >= 2
                               else "VOUCHER_EDIT"),
             "status": status,
@@ -1259,8 +1275,8 @@ def summarize(db: Session, rows: list[McpProposal], *,
             "created_at": _iso(row.created_at),
             "expires_at": _iso(row.expires_at),
             "reason": row.reason,
-            "operation_count": len(row.operations or []),
-            "error": row.error,
+            "operation_count": object_count_of(row.operations),
+            "error": optional_object_of(row.error),
         })
     return items
 
@@ -1291,26 +1307,22 @@ def _serialize_loaded(
         password_reason = "凭证内容一改，账上的数就跟着变"
         action_family = "VOUCHER_EDIT"
 
-    total_operations = len(row.operations or [])
+    total_operations = object_count_of(row.operations)
     if operations_limit == 0:
         operations = []
     else:
         if is_format2:
             operations = mcp_actions.serialize_operations(row)
         else:
-            operations = [{
-                "action": op.get("action"),
-                "voucher_id": op.get("voucher_id"),
-                "before": op.get("before"),
-                "after": op.get("after"),
-                "impact": None,
-            } for op in (row.operations or [])]
+            operations = operation_views_of(row.operations)
         if operations_limit is not None and total_operations > operations_limit:
             operations = operations[:operations_limit]
-    total_results = len(row.result or [])
-    result_rows = (row.result or [])[:operations_limit] \
-        if operations_limit is not None else (row.result or [])
-    order_warnings = list((row.dependencies or {}).get("order_warnings") or [])
+    all_results = object_list_of(row.result)
+    total_results = len(all_results)
+    result_rows = all_results[:operations_limit] \
+        if operations_limit is not None else all_results
+    order_warnings = text_list_of(
+        object_of(row.dependencies).get("order_warnings"))
 
     out = {
         "id": row.id,
@@ -1318,7 +1330,10 @@ def _serialize_loaded(
         "book_name": book.name if book else "",
         "company_name": book.company_name if book else "",
         "period_code": row.period_code,
-        "periods": [p.get("code") for p in _proposal_periods(row) if p.get("code")],
+        "periods": [
+            p.get("code") for p in _proposal_periods(row)
+            if isinstance(p.get("code"), str) and p.get("code")
+        ],
         "format_version": int(row.format_version or 1),
         "action_family": action_family,
         "requires_password": requires_password,
@@ -1338,7 +1353,7 @@ def _serialize_loaded(
         "operations_truncated": total_operations - len(operations),
         "result": result_rows,
         "result_truncated": total_results - len(result_rows),
-        "error": row.error,
+        "error": optional_object_of(row.error),
     }
     if include_similar:
         out["similar_proposals"] = _similar_proposals(db, row, now)
@@ -1625,6 +1640,9 @@ def _lock_dependencies(
         db: Session, row: McpProposal,
 ) -> tuple[Optional[dict[int, Subject]], dict[int, Voucher], dict[int, Period]]:
     """系统一致锁序：发票批次 → 期间 → 按固定顺序的凭证 → 科目依赖。"""
+    problem = proposal_payload_problem(row)
+    if problem:
+        raise ProposalStale(problem)
     if int(row.format_version or 0) >= 2:
         from app.accounting import mcp_actions
 
@@ -1635,8 +1653,10 @@ def _lock_dependencies(
     # 才锁批次，两边交叉就会互相等待，被数据库判死锁中止其中一边。
     from app.invoice.release import lock_batches_for_vouchers
 
+    operations = object_list_of(row.operations)
+    dependencies = object_of(row.dependencies)
     lock_batches_for_vouchers(db, sorted({
-        int(op["voucher_id"]) for op in (row.operations or [])
+        int(op["voucher_id"]) for op in operations
         if op.get("voucher_id") is not None}))
     # 提案可能横跨多期：按账套内先后锁住**每一个**涉及的期间。
     period_ids = sorted({int(p["id"]) for p in _proposal_periods(row)
@@ -1652,11 +1672,11 @@ def _lock_dependencies(
             ).all()
         }
     voucher_ids = sorted({
-        int(op["voucher_id"]) for op in (row.operations or [])
+        int(op["voucher_id"]) for op in operations
         if op.get("voucher_id") is not None})
     vouchers = (
         lock_vouchers_for_update(db, voucher_ids) if voucher_ids else {})
-    subject_ids = sorted(int(k) for k in (row.dependencies or {}).get("subjects", {}))
+    subject_ids = sorted(int(k) for k in object_of(dependencies.get("subjects")))
     return _subject_map(db, subject_ids, share_lock=True), vouchers, periods_by_id
 
 
@@ -1668,6 +1688,9 @@ def _freshness_problem(
     preloaded_vouchers: Optional[dict[int, Voucher]] = None,
 ) -> Optional[str]:
     """按**当前库**核冻结依赖。返回不可确认的原因，没问题返回 ``None``。"""
+    problem = proposal_payload_problem(row)
+    if problem:
+        return problem
     if int(row.format_version or 0) >= 2:
         from app.accounting import mcp_actions
 
@@ -1680,8 +1703,8 @@ def _freshness_problem(
         if period.locked:
             return f"{period.code} 已结账，不能按原预览保存"
 
-    dependencies = row.dependencies or {}
-    frozen_subjects = dependencies.get("subjects") or {}
+    dependencies = object_of(row.dependencies)
+    frozen_subjects = object_of(dependencies.get("subjects"))
     subject_ids = sorted(int(k) for k in frozen_subjects)
     subjects = (
         preloaded_subjects
@@ -1699,7 +1722,7 @@ def _freshness_problem(
                 or bool(subject.is_leaf) != bool(frozen.get("is_leaf"))):
             return f"科目 {frozen.get('code')} 已变化或已停用"
 
-    operations = row.operations or []
+    operations = object_list_of(row.operations)
     target_ids = [int(op["voucher_id"]) for op in operations
                   if op.get("action") in ("update_voucher", "delete_voucher")
                   and op.get("voucher_id") is not None]
@@ -1833,6 +1856,9 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
     if is_read_only(link.role):
         raise ProposalStale("当前账号在该账套已没有写权限")
 
+    problem = proposal_payload_problem(row)
+    if problem:
+        raise ProposalStale(problem)
     locked_subjects, locked_vouchers, locked_periods = _lock_dependencies(db, row)
     problem = _freshness_problem(
         db, row, preloaded_subjects=locked_subjects,
@@ -1864,7 +1890,8 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
             if locked_subjects is not None
             else _subject_map(
                 db,
-                sorted(int(k) for k in (row.dependencies or {}).get("subjects", {})),
+                sorted(int(k) for k in object_of(
+                    object_of(row.dependencies).get("subjects"))),
             )
         )
 

@@ -40,6 +40,10 @@ from app.accounting import periods as svc_periods
 from app.accounting import subjects as svc_subjects
 from app.accounting import vouchers as svc_vouchers
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.accounting.proposal_fields import (CORRUPT_PROPOSAL_MESSAGE,
+                                             object_list_of, object_of,
+                                             operation_views_of,
+                                             proposal_payload_problem)
 from app.core.business_time import business_today
 from app.accounting.mcp_proposals import (
     MAX_OPERATIONS, PROPOSAL_TTL_MINUTES, ProposalConflict, ProposalError,
@@ -985,14 +989,21 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
     user = db.get(SysUser, principal.user_id)
     if user is None:
         raise ProposalForbidden("令牌绑定的用户已不存在")
+    actions = [
+        op.get("action") for op in object_list_of(row.operations)
+    ]
     failure = {
         "id": row.id,
         "book_id": row.book_id,
         "action_family": row.action_family,
-        "actions": [op.get("action") for op in row.operations or []],
+        "actions": actions,
         "reason": row.reason or "",
     }
     try:
+        problem = proposal_payload_problem(row)
+        if problem:
+            raise ProposalStale(
+                f"{problem}。这次改动**没有执行**，账上一个数都没变。")
         lock_dependencies(db, row)
         problem = freshness_problem(db, row)
         if problem:
@@ -1032,7 +1043,7 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
                 "proposal_id": row.id,
                 "source_token_id": row.source_token_id,
                 "action_family": row.action_family,
-                "actions": [op["action"] for op in row.operations or []],
+                "actions": actions,
                 "results": results,
             },
         )
@@ -1093,11 +1104,16 @@ def lock_dependencies(db: Session, row: McpProposal) -> None:
     """
     from app.invoice.release import lock_batches_for_vouchers
 
-    deps = row.dependencies or {}
+    problem = proposal_payload_problem(row)
+    if problem:
+        raise ProposalStale(problem)
+    deps = object_of(row.dependencies)
+    voucher_deps = object_of(deps.get("vouchers"))
     lock_batches_for_vouchers(
-        db, sorted(int(k) for k in (deps.get("vouchers") or {})))
+        db, sorted(int(k) for k in voucher_deps))
+    period_deps = object_of(deps.get("periods"))
     period_rows = sorted(
-        ((int(v.get("ord", 0)), int(k)) for k, v in (deps.get("periods") or {}).items()),
+        ((int(v.get("ord", 0)), int(k)) for k, v in period_deps.items()),
         key=lambda item: item[0])
     period_ids = [pid for _ord, pid in period_rows]
     if period_ids:
@@ -1108,7 +1124,7 @@ def lock_dependencies(db: Session, row: McpProposal) -> None:
             .with_for_update()
             .execution_options(populate_existing=True)).all())
 
-    voucher_ids = sorted(int(k) for k in (deps.get("vouchers") or {}))
+    voucher_ids = sorted(int(k) for k in voucher_deps)
     if voucher_ids:
         # 与期间一样：锁完把 ORM 对象刷成库里的现状。只加锁不刷新的话，
         # 重验（``_freeze`` 再跑一遍）读到的还是 identity map 里的旧状态。
@@ -1129,12 +1145,15 @@ def _delete_core(ops: list[dict]) -> list[dict]:
     return [
         {
             "action": op.get("action"),
-            "vouchers": (op.get("before") or {}).get("vouchers"),
-            "deleted_voucher_ids": (op.get("after") or {}).get("deleted_voucher_ids"),
-            "released_invoice_record_ids": (op.get("after") or {}).get("released_invoice_record_ids"),
-            "released_bank_statement_row_ids": (op.get("after") or {}).get("released_bank_statement_row_ids"),
+            "vouchers": object_of(op.get("before")).get("vouchers"),
+            "deleted_voucher_ids": object_of(
+                op.get("after")).get("deleted_voucher_ids"),
+            "released_invoice_record_ids": object_of(
+                op.get("after")).get("released_invoice_record_ids"),
+            "released_bank_statement_row_ids": object_of(
+                op.get("after")).get("released_bank_statement_row_ids"),
         }
-        for op in ops
+        for op in object_list_of(ops)
     ]
 
 
@@ -1145,11 +1164,13 @@ def _subject_deps_core(deps: dict, ops: list[dict]) -> dict:
     - ``recode_subject`` 另关心 ``can_change_code`` / ``has_posted_entries`` / ``has_nonzero_opening``；
     - ``delete_subject`` 另关心 ``delete_blockers``（引用张数变化对改名无关）。
     """
-    actions = {op.get("action") for op in ops}
+    deps = object_of(deps)
+    actions = {op.get("action") for op in object_list_of(ops)}
     need_code_guard = bool(actions & {"recode_subject", "delete_subject"})
     need_delete_blockers = "delete_subject" in actions
     out = {}
-    for sid, info in (deps.get("subjects") or {}).items():
+    for sid, info in object_of(deps.get("subjects")).items():
+        info = object_of(info)
         item = {
             "snapshot": info.get("snapshot"),
             "has_balance": bool(info.get("has_balance")),
@@ -1167,7 +1188,12 @@ def _subject_deps_core(deps: dict, ops: list[dict]) -> dict:
 
 def freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
     """按当前库重算冻结载荷；按动作族比对实质依赖与密码策略，避免无关变动误伤 STALE。"""
-    request = (row.dependencies or {}).get("request")
+    problem = proposal_payload_problem(row)
+    if problem:
+        return problem
+    dependencies = object_of(row.dependencies)
+    operations = object_list_of(row.operations)
+    request = dependencies.get("request")
     if not request:
         return "提案缺少规范化请求，无法重验"
     try:
@@ -1184,18 +1210,20 @@ def freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
 
     family = row.action_family
     if family == "VOUCHER_DELETE":
-        if _delete_core(frozen.operations) != _delete_core(row.operations or []):
+        if _delete_core(frozen.operations) != _delete_core(operations):
             return "待删凭证内容或关联占用已变化，请重新提交"
         return None
     if family == "SUBJECT":
-        if (frozen.operations != (row.operations or [])
+        if (frozen.operations != operations
                 or _subject_deps_core(frozen.dependencies, frozen.operations)
-                != _subject_deps_core(row.dependencies or {}, row.operations or [])):
+                != _subject_deps_core(dependencies, operations)):
             return "科目状态、余额属性或引用已变化，请重新提交"
         return None
 
     if frozen.preview_digest != row.preview_digest:
         return "预览依赖已变化（余额、引用、状态、期间或当前月份），请重新提交"
+    if operations != frozen.operations:
+        return CORRUPT_PROPOSAL_MESSAGE
     return None
 
 
@@ -1249,7 +1277,7 @@ def _expected_carry_vouchers(expected: list[dict]) -> list[dict]:
 def execute_frozen(db: Session, row: McpProposal, user: SysUser) -> list[dict]:
     """在调用方已锁、已重验的事务里执行冻结动作并逐项回读。"""
     results: list[dict] = []
-    for op in row.operations or []:
+    for op in object_list_of(row.operations):
         action = op.get("action")
         if action == "delete_voucher":
             results.append(_exec_delete_voucher(db, row, user, op))
@@ -1503,13 +1531,7 @@ def _exec_unclose(db: Session, row: McpProposal, user: SysUser, op: dict) -> dic
 
 
 def serialize_operations(row: McpProposal) -> list[dict]:
-    return [{
-        "action": op.get("action"),
-        "voucher_id": op.get("voucher_id"),
-        "before": op.get("before"),
-        "after": op.get("after"),
-        "impact": op.get("impact"),
-    } for op in (row.operations or [])]
+    return operation_views_of(row.operations)
 
 
 __all__ = [
