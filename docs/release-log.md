@@ -10,6 +10,121 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-24 · 生产机 43.138.178.174（备份告警写出失败原因）`7793f9726ee7`
+
+**上的是什么**：宿主整包，HEAD `7793f9726ee76846836cd65e82589cc2b7b2739a`（线上被替换的是 `3ca8c91a2b08`）。
+2 个文件、+48/−5：`backend/app/scheduler/service.py`、`backend/tests/test_scheduler.py`。
+**无 schema 迁移**（`0092_sharedcard_alloc_row_index (head)` 保持不变，迁移为空操作），
+`requirements.lock` 与 `deploy/` 未变（`deploy.sh` 仍为 `14a1eaed335a`），前端源码未改。
+
+**这一趟要解决的事**：2026-12-17~24 账套 7 的离站备份连续 8 天失败，告警邮件每天只有
+「备份失败 1 项（泉州星悦荟…）；清理异常：无」——真正的原因（`ExportRefused: 数据库仍
+引用原件 invoices/batch_2.pdf…`）只躺在 `sys_backup_run.message` 里，8 天没人定位到。
+
+- 调度器的失败消息现在带上失败项的 `message`：`…；失败原因：<原因>`。
+- 只取前 3 项；每项原因截到 `BACKUP_ALERT_DETAIL_MAX = 300` 字；整段原因再按
+  `BACKUP_ALERT_DETAIL_BUDGET = 700` 字收口 —— 保证不把邮件正文 1000 字的上限撑爆
+  （撑爆会把后面的「发生时间」一起截掉，等于又回到「看不出为什么」）。
+- 只有 1 项失败时不再重复账套名（抬头已经写了）。
+- 新增 3 条回归用例：原因要出现、超长要截断且不挤掉后面几项、整段不超过 1000 字。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **6068 passed / 26 skipped** | 退出码 0，286.89s；不加 `-k` / `-m` |
+| 前端 `node --test` | **515 pass / 0 fail** | 本轮未改前端，用于全量回归 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 生产静态构建（入口 `index-CJsgwp4D.js` 与上一版相同） |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本回归 |
+| `tools/archdoc-regroup.py` | **无差异** | 11658 行 / 44 章 / 9 组 |
+| `tools/check-artifact-clean.py` | **通过** | 后端 492 / deploy 52 / 前端 390 个成员，无 AppleDouble / `.DS_Store` / 缓存 |
+| 目标机 `sha256sum -c SHA256SUMS` | **3 个 OK** | |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-7793f9726ee7.log` |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-7793f9726ee7/`），五个文件投放
+`/root/cwq-release-7793f9726ee7/artifact/`，目标机校验和通过后由发布脚本取用。
+`APP_DIR=/www/wwwroot/acct.xins.live`、`BACKUP_DIR=/www/wwwroot/acct.xins.live/backups`、
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`，`setsid` 脱离 SSH 会话。
+
+- 备份现网到 `.releases/20261224-203622`；依赖不变，venv 未改写。
+- 迁移为空操作，schema 保持 `0092_sharedcard_alloc_row_index (head)`；启动预检通过。
+- 静态资源上传 OSS：180 个已存在全部跳过（0 上传）；边缘缓存校正 180 个带 ACAO，0 个异常。
+- 前端 `dist -> releases/dist-7793f9726ee7-20261224-203622`；重启后 `/api/health` 应答正常。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | `active` |
+| `/api/health`（本机） | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `7793f9726ee7` |
+| 线上代码里有新逻辑 | `service.py:42/45` 两个常量、`:376` 总预算收口、`:382` 「失败原因」 |
+| 备份任务状态 | 上一轮 28/28 成功；下一次定时 2026-12-25 03:47 |
+
+### 已知问题 / 待办
+
+- 告警文案的改动**没有在真机上真的触发过一次失败告警**（生产此刻是绿的）——
+  正确性由 3 条新用例覆盖；下次真有失败时才能看到实际邮件长什么样。
+- 既有的 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence` 间歇失败仍在账上，与本轮无关。
+- **事故那条记录保留在下面**：这次发布是它的后续修复（数据已在上一条处置完，这一条只改告警文案）。
+
+---
+
+## 2026-12-24 · 生产事故：账套备份连续 8 天失败（`invoice_batch.id=2` 空壳批次卡住整本账）
+
+**不是发布，是事故**：现网跑的是 `3ca8c91`，**没有发任何新版本，也没有改一行代码**。
+
+**现象**：用户报「账套备份运行失败」的告警邮件。翻 `sys_scheduled_task_run`：
+`system:oss_backup` 自 **2026-12-17 03:47** 起连续 **8 天 FAILED**，每天同一句
+`备份失败 1 项（泉州星悦荟商业管理有限公司 / 泉州星悦荟商业管理有限公司）；清理异常：无`。
+整轮 26 个目标里其余 25 个每天都成功（12-24 那轮 28 个目标、27 个成功），只有账套 7 一次都没传上去。
+
+**根因**：账套 7 有一条 2026-10-24 留下的历史批次 `invoice_batch.id=2`
+（`status=PENDING`、`file_path=batch_2.pdf`、`message=凭证已删除，可以重新生成`），
+它**既没有发票记录（`invoice_record` 0 行）、磁盘上也没有 `batch_2.pdf`**。
+2026-12-16 上线的「底层设计审查整改」把备份原件收集从「找不到就跳过」改成
+「库里仍引用、盘上没有就 `ExportRefused`」，于是这条空壳批次把整本账的备份卡死。
+
+空壳是怎么来的（**有证据的部分**）：2026-10-24 09:57 用户导入这张票生成凭证 5465，
+09:59 又把它删了（`audit_log` 6713 / 6714）。今天 `invoice_record` 里**一行都没有**
+`batch_id=2` 的记录，全表最小 id 是 25（批次 6，10-24 11:04）——也就是说批次 2 的
+发票记录在 10-24 11:04 之前就已经不在了。批次行本身留着，状态 `PENDING`、`message`
+恰是 `release.py` / 迁移 `0047` 在「一张凭证都不剩」时写的那句
+「凭证已删除，可以重新生成」，`updated_at` 停在 **2026-11-17 17:11:57**；
+那一次更新没有留下审计行，**具体是谁改的查不出来了**。原件 `batch_2.pdf` 同样不在
+磁盘上，且 11-24 第一份带原件清单的 OSS 快照里就已经没有它 —— 丢失发生在更早。
+
+**当场怎么修的**：走**正规服务层** `invoice.service.discard_batch`（不是手写 SQL），
+以账套 7 的经办账号 `15620213211` 把批次 2 作废。动作与用户点「作废批次」完全一致：
+批次 → `DISCARDED`、`file_path` 清空、`message=已作废`，并在 `audit_log` 留下
+`DISCARD_INVOICES / invoice_batch / 2`（审计 id 73154）。**没有改任何账务数据** ——
+凭证、分录、发票记录、其它批次一个字都没动。
+
+**修完的证据（生产实测）**：
+
+| 检查 | 结果 |
+|---|---|
+| `files.collect(book 7)` | 通过，80 个原件（12 个发票 PDF + 68 个对账单） |
+| 手动补跑一轮 `run_backup` | **28/28 成功、0 失败、清理异常无**；账套 7 记「42 张表 / 18792 行 / 原件 80 个（新传 47）」 |
+| 新快照对象 | `backup/weekly/book-7/20261224-194728-51a0bde5e5a8.json.gz`，758,069 字节，`application/json`，manifest 80 项、`batch_2.pdf` 已不在其中 |
+| `audit_log` | `BACKUP_RUN` 记「OSS 备份 28/28 成功，清理 50 份过期产物」 |
+| 保留策略 | 月度档 28 份（每本账各 1）**一份没少**；被清的 50 份全是超过 30 天的 daily |
+
+**顺带发现的两件事（未改代码，记在账上）**：
+
+1. **告警邮件没写失败原因**。`_run_system` 抛的 RuntimeError 只有「备份失败 1 项（账套名）；
+   清理异常：无」——`sys_backup_run.message` 里那句 `ExportRefused: 数据库仍引用原件
+   invoices/batch_2.pdf…` 是排障唯一线索，却不在邮件里。8 天里没人定位到，一半原因在这。
+   建议把失败项的第一条 `message` 摘要拼进告警正文（`tests/test_scheduler.py` 里
+   `test_备份失败的告警要指名道姓` 只管账套名，没管原因）。
+2. **我自己的探测在 OSS 上留过垃圾对象**。为查 11 月旧快照，对已被 30 天保留期删掉的
+   key 发过 `get_object`；桶开了**镜像回源**，OSS 把源站的 SPA `index.html`（630 字节）
+   写了回去，共 14 个假 `.json.gz`。已逐个 `delete_object` 清掉（只删 size==630 且
+   `last_modified` 是今天的那批），清理后 `backup/` 下 630 字节对象只剩 11-23 遗留的
+   `backup/` 与 `backup/__probe_nonexistent_20261123__` 两个。
+
 ## 2026-12-24 · 生产机 43.138.178.174（发票导入：重复票自动去重，不再阻塞整批）`3ca8c91`
 
 **上的是什么**：宿主整包，HEAD `3ca8c91a2b087defda6d3073a93ba749f8971abb`（线上被替换的是 `b789c2f50100`）。
