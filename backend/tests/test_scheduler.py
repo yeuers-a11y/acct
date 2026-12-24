@@ -301,6 +301,83 @@ def test_备份失败的告警要指名道姓(scheduler_db, monkeypatch):
         f"告警消息里没有账套名：{excinfo.value}"
 
 
+def test_备份失败的告警要写出失败原因(scheduler_db, monkeypatch):
+    """**光有账套名还不够，要写出为什么。**
+
+    2026-12-17~24 那 8 天，告警每天只有「备份失败 1 项（泉州星悦荟…）；
+    清理异常：无」——真正的原因（`ExportRefused: 数据库仍引用原件
+    invoices/batch_2.pdf，但磁盘上已经没有这个文件…`）只躺在
+    `sys_backup_run.message` 里，没有一个人定位到。原因必须跟着账套名
+    一起进告警。
+    """
+    原因 = ("ExportRefused: 数据库仍引用原件 invoices/batch_2.pdf，但磁盘上"
+          "已经没有这个文件。拒绝把缺证据的快照标成成功。")
+    monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
+        failed=[SimpleNamespace(
+            book_label="泉州星悦荟商业管理有限公司 / 星悦荟", message=原因)],
+        prune_error=None))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        service._run_system("oss_backup")
+
+    消息 = str(excinfo.value)
+    assert "batch_2.pdf" in 消息, f"告警消息里没有失败原因：{消息}"
+    assert "ExportRefused" in 消息, f"告警消息里没有失败原因：{消息}"
+
+
+def test_备份告警的原因太长会截断且不挤掉后面几项(scheduler_db, monkeypatch):
+    """原因很长时每项收口到 ``BACKUP_ALERT_DETAIL_MAX``，而不是把邮件撑爆。
+
+    邮件正文对整段 ``message`` 只留 1000 字（``_backup_content``）；一条
+    traceback 几千字贴进去，后面几项与「发生时间」会被一起截掉 ——
+    那正是 2026-12-17 那封邮件「只有一个账套名、看不出为什么」的同类。
+    """
+    超长 = "ExportRefused: " + "原" * 2000
+    monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
+        failed=[SimpleNamespace(book_label="甲账套 / 甲", message=超长),
+                SimpleNamespace(book_label="乙账套 / 乙", message="AccessKey 无效")],
+        prune_error=None))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        service._run_system("oss_backup")
+
+    消息 = str(excinfo.value)
+    assert "甲账套" in 消息 and "乙账套" in 消息, 消息
+    assert "AccessKey 无效" in 消息, f"第一项把第二项挤掉了：{消息}"
+    # 每项的原因各自收口到上限（含省略号）
+    assert 消息.count("原") <= service.BACKUP_ALERT_DETAIL_MAX, \
+        f"单条原因没有截断：{len(消息)}"
+
+
+def test_备份告警整体不超过邮件正文上限(scheduler_db, monkeypatch):
+    """3 项失败、每项原因都顶格时，整段 ``message`` 仍要落在 1000 字以内。
+
+    ``app.notify.events._backup_content`` 对整段 ``message`` 只留 1000 字。
+    抬头 + 账套名 + 3 × 300 字原因会超过它，于是尾部被静默截掉 ——
+    那就又回到「看不出为什么」。整段预算 ``BACKUP_ALERT_DETAIL_BUDGET``
+    要保证抬头、原因与后面的「发生时间」都还看得见。
+    """
+    from app.notify import events as notify_events
+
+    def _run() -> str:
+        try:
+            service._run_system("oss_backup")
+        except RuntimeError as exc:
+            return str(exc)
+        raise AssertionError("没有抛失败")
+
+    monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
+        failed=[SimpleNamespace(book_label=f"{'甲' * 60} / 账套{i}", message="原" * 300)
+                for i in range(3)],
+        prune_error=None))
+
+    消息 = _run()
+    assert len(消息) <= 1000, f"整段超过邮件正文上限：{len(消息)}"
+    _subject, body = notify_events._backup_content("账套备份（每日 OSS）", 消息)
+    assert "失败原因" in body and "原" in body, f"正文里没有失败原因：{body}"
+    assert "发生时间" in body, f"「发生时间」被挤掉了：{body}"
+
+
 def test_打印资源预热没在用CDN或没配OSS时跳过(scheduler_db, monkeypatch):
     """两条「跳过」都是**必须**的，不是可选优化。
 

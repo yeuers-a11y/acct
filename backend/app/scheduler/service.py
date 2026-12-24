@@ -35,6 +35,14 @@ LEASE_RENEW_SECONDS = 60
 #: 每进程的连接池是 4 + 3 = 7（``DB_POOL_SIZE`` / ``DB_POOL_MAX_OVERFLOW``），
 #: 调度与接口共用；4 条 claim 已经占了池子的 4/7，再大就是自己把池子抢干。
 MAX_PARALLEL_CLAIMS = 4
+#: 告警消息里每个失败项的「原因」最长留多少个字符。
+#: 邮件正文对整段 ``message`` 只留 1000 字（见 ``app.notify.events._backup_content``），
+#: 一项的原因要是贴一整条 traceback，后面几项与「发生时间」会被一起挤掉。
+BACKUP_ALERT_DETAIL_MAX = 300
+#: 失败原因那一段的**总**预算（账套名 + 原因，几项加起来）。
+#: 抬头（「备份失败 N 项（…）；清理异常：…；失败原因：」）本身约 100 字，
+#: 1000 − 100 留 900；取 700 给抬头与省略号留足余量。
+BACKUP_ALERT_DETAIL_BUDGET = 700
 TICK_PRUNE_BATCH_SIZE = 2000
 #: 运行记录的保留期**不在这里** —— 它和其余日志类表的保留期一起放在
 #: ``app/maintenance.py``，那才是「全系统留多久」的唯一真相。
@@ -331,17 +339,47 @@ def _run_system(name, *, idempotency_key="", lease=None):
                 raise
             failures = len(result.failed)
             if failures or result.prune_error:
-                # **告警邮件里要指名道姓。** 「备份失败 1 项」这句话没有可操作性：
-                # 收件人得自己去翻 26 条运行记录才知道是哪本账。而失败的往往
-                # 就是**一本**（一个账套的原件没传上去），把它写进消息里，
-                # 排障从「打开工单」变成「看一眼邮件」。
+                # **告警邮件里要指名道姓，还要写出为什么。**
+                # 「备份失败 1 项」这句话没有可操作性：收件人得自己去翻 26 条
+                # 运行记录才知道是哪本账。而失败的往往就是**一本**（一个账套的
+                # 原件没传上去），把它写进消息里，排障从「打开工单」变成
+                # 「看一眼邮件」。
+                #
+                # **2026-12-17~24 那次证明了光有账套名还不够**：邮件里只有
+                # 「备份失败 1 项（泉州星悦荟…）；清理异常：无」，真正的原因
+                # （`ExportRefused: 数据库仍引用原件 invoices/batch_2.pdf…`）
+                # 只躺在 `sys_backup_run.message` 里 —— 连续 8 天、每天一封，
+                # 没有一个人定位到。原因必须跟着账套名一起进邮件。
+                #
+                # 只取前 3 项、每项截断：`run.message` 允许 4000 字，全塞进
+                # 邮件会被 `_backup_content` 的 1000 字上限截掉尾部（连
+                # 「发生时间」都看不到）。所以这里先自己收口。
                 failed_labels = "、".join(r.book_label for r in result.failed[:3])
                 if failures > 3:
                     failed_labels += " 等"
+
+                def _detail(run) -> str:
+                    reason = (getattr(run, "message", "") or "未知原因").strip()
+                    if len(reason) > BACKUP_ALERT_DETAIL_MAX:
+                        reason = reason[:BACKUP_ALERT_DETAIL_MAX] + "…"
+                    # 只有一项时抬头已经写了账套名，不再重复一遍 ——
+                    # 「（某账套）；失败原因：某账套：…」读起来像复读。
+                    return reason if failures == 1 else f"{run.book_label}：{reason}"
+
+                failed_details = "；".join(_detail(r) for r in result.failed[:3])
+                if failures > 3:
+                    failed_details += "；…"
+                # **整段也要收口。** 账套名本身可以很长（公司名 + 账套名，
+                # 两个都 100 字是常态），3 项 × (账套名 + 300 字原因) 轻松
+                # 超过邮件正文的 1000 字 —— 那就又回到「尾部被静默截掉、
+                # 看不出为什么」。所以在这里按总预算截，并明确留一个省略号。
+                if len(failed_details) > BACKUP_ALERT_DETAIL_BUDGET:
+                    failed_details = failed_details[:BACKUP_ALERT_DETAIL_BUDGET] + "…"
                 raise RuntimeError(
                     f"备份失败 {failures} 项"
                     + (f"（{failed_labels}）" if failed_labels else "")
-                    + f"；清理异常：{result.prune_error or '无'}")
+                    + f"；清理异常：{result.prune_error or '无'}"
+                    + (f"；失败原因：{failed_details}" if failed_details else ""))
             stopped = getattr(result, "stopped", 0)
             if stopped:
                 # **提前停止不是成功**：还有目标没备份。记成失败，让运行记录
