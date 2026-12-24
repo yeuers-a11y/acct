@@ -10,6 +10,76 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-24 · 生产机 43.138.178.174（发票导入：重复票自动去重，不再阻塞整批）`3ca8c91`
+
+**上的是什么**：宿主整包，HEAD `3ca8c91a2b087defda6d3073a93ba749f8971abb`（线上被替换的是 `b789c2f50100`）。
+8 个文件、+175/−141：`backend/app/invoice/service.py`、`backend/app/invoice/text_parser.py`、前端
+`frontend/src/views/voucher/invoice_upload.js`、4 个后端测试文件、`ARCHITECTURE.md`。
+**无 schema 迁移**（`0092_sharedcard_alloc_row_index (head)` 保持不变，迁移为空操作），
+`requirements.lock` 与 `deploy/` 未变（`deploy.sh` 仍为 `14a1eaed335a`）。
+
+**这一趟要解决的事**：生产导入发票时，只要一批里出现一张重复票（同批重号、跨文件重号、
+或号码已存在于未作废批次），整批就会被拒、其他新票一起失败。现在改成**按发票号码自动去重**：
+
+- 同一份 PDF 里有多张发票、或同一张票印了两遍：分页合并后按号码逐条判，重复的那条跳过，
+  其他新票照常落记录并进入预览；分页票仍先由 `merge_invoice_pages` 合成一张再按号码去重。
+- 号码已在 `PENDING` / `COMMITTED` 批次里：只跳过这一张；已作废的批次不算已有，可重传。
+- 落库时每条记录包在 `SAVEPOINT` 里，并发撞 `uq_invoice_record_book_no` 只跳过撞上的那一条，
+  不再把整个事务标失败，同批其他新票继续导入。
+- `batch.message` 写清「已自动去重 N 张重复发票」并点名号码与刚上传的文件；
+  `batch.total` 只统计实际留下的记录，全部重复时批次是 `PENDING / 0 张`（正常可追踪、可作废），
+  不是 `FAILED`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| GitHub Actions CI（run `51553426293`） | **6 / 6 全绿** | docs / 后端全量 / docker / 发布脚本 / 前端 / 构建可部署产物 |
+| 后端全量 pytest（CI） | **6070 passed / 21 skipped** | 不加 `-k` / `-m`，护栏与用例数下限闸门均通过；另有闸门自测 10 passed |
+| 前端 `node --test`（CI） | **515 passed / 0 failed** | 测试文件发现数闸门与静态自检通过；`vite build` 通过 |
+| `deploy/tests/test_deploy.sh`（CI） | **365 passed / 0 failed** | nginx 配置校验 82 passed / 0 failed |
+| `docker build` + 镜像内断言（CI） | **通过** | 镜像可构建且迁移文件在镜像里 |
+| 目标机 `sha256sum --check` | **3 个 OK** | 本地与目标机各校验一次 |
+| 部署脚本与产物同版 | **通过** | 产物内 `deploy.sh` sha256 `14a1eaed335a…`，与现网一致 |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-3ca8c91a2b08.log`，退出码文件 `/root/deploy-3ca8c91a2b08.exit` |
+
+### 投放与发布
+
+产物来自 CI `build-artifacts`（run `51553426293`），5 个文件投放
+`/root/cwq-release-3ca8c91a2b08/artifact/`；发布脚本 `setsid` 脱离 SSH 会话执行，
+`APP_DIR=/www/wwwroot/acct.xins.live`、`BACKUP_DIR=/www/wwwroot/acct.xins.live/backups`、
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`。
+
+- 备份现网到 `.releases/20261224-173957`（数据库 dump `287942` 行 / 93.8 MB）；依赖不变，venv 未改写。
+- 迁移为空操作，schema 保持 `0092_sharedcard_alloc_row_index (head)`；启动预检通过。
+- 静态资源上传 OSS：180 个已存在全部跳过（0 上传）；边缘缓存校正 180 个带 ACAO，0 个异常。
+- 前端 `dist -> releases/dist-3ca8c91a2b08-20261224-173957`；重启后 `/api/health` 应答正常。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | `active`；`NRestarts=0`，`ActiveState=active`，`SubState=running` |
+| `/api/health`（本机与 `https://acct.xins.live`） | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `3ca8c91a2b08`（源站与公网一致；`apiBase=/api`，`assetBase=https://cdn.xins.live/`） |
+| `frontend/dist` 指向 | `releases/dist-3ca8c91a2b08-20261224-173957` |
+| Alembic 当前版本 | `0092_sharedcard_alloc_row_index (head)` |
+| 站点首页 `https://acct.xins.live/` | HTTP 200 |
+| 入口 `index-CJsgwp4D.js` | 源站与 CDN sha256 一致（`5f3c2481…fd5ae0`，与上一版相同） |
+| `POST /api/books/1/invoices/batches`（未带登录） | `401`（源站可达、未授权请求被拒） |
+| 线上代码里有新逻辑 | `service.py:2021 _dedupe_note`、`service.py:2028 已自动去重` |
+| 重启后 `api.err.log` 中 error / traceback | **0 行** |
+| 重启后 `journalctl -u cwq-api -p warning` | 无条目 |
+
+### 已知问题 / 待办
+
+- 生产只做了只读探针与服务健康检查，没有在生产账套里用真实 PDF 走一遍上传；去重逻辑的正确性
+  由 CI 全量用例覆盖（跨文件重复、同一 PDF 内重复、已入账号码、全部重复、待确认批次重复、
+  并发撞号后同批新票继续导入）。
+- 既有告警未动：`api.err.log` 里 03:47 的 `system:oss_backup` 调度失败是历史条目，与本轮无关。
+
+---
+
 ## 2026-12-18 · 生产机 43.138.178.174（MCP 参数归一、零命中线索与提案笔误容忍）`b789c2f`
 
 **上的是什么**：宿主整包，HEAD `b789c2f50100f8745bd86ea03a3bb8b9f842662d`（线上被替换的是 `42db9a994078`）。
