@@ -353,18 +353,12 @@ def test_规则接口的数据库异常同样脱敏(client, auth, configured, st
 # --------------------------------------------------------------------- P1-3
 
 
-def test_并发上传同一份发票给的是人话不是SQL(client, auth, configured, store, monkeypatch):
-    """判重被并发绕过时，唯一约束违约要翻成「发票已存在」。
-
-    原来这条路径上那句专门写好的中文提示（service.py 的「发票已存在，不能
-    重复导入：…（来自哪个文件）」）走不到 —— 走的是数据库异常那条路，于是
-    用户看到的是一坨 SQL，而且**约束名**也一起回给了客户端。
-    """
+def test_并发上传同一份发票自动去重且不泄露SQL(
+        client, auth, configured, store, monkeypatch):
+    """判重被并发绕过、写入撞唯一约束时，只跳过这一张并继续整批。"""
     assert _upload_one(client, configured, auth, "第一次.pdf") > 0
 
-    # 模拟「预检被并发绕过」：**第一次**判重查询返回空，于是写入会撞唯一约束。
-    # 之后（回滚之后那次复查）必须走真的判重 —— 否则连「是哪一张重复」都
-    # 说不出来，用户只看到一句干巴巴的「重复上传」。
+    # 模拟「预检被并发绕过」：判重查询返回空，于是写入会真正撞上唯一约束。
     original_check = service._existing_invoice_numbers
     calls = {"n": 0}
 
@@ -378,41 +372,43 @@ def test_并发上传同一份发票给的是人话不是SQL(client, auth, confi
 
     second = _post_files(client, configured, auth, [("第二次.pdf", _pdf_bytes("inv_a.pdf"))])
     assert second.status_code == 201, second.text
-    failed = _wait_uploaded(client, configured, auth, second.json()["id"])
-    assert failed["status"] == "FAILED", failed
-    detail = failed["message"]
-    assert "发票已存在" in detail, detail
+    parsed = _wait_uploaded(client, configured, auth, second.json()["id"])
+    assert parsed["status"] == "PENDING", parsed
+    assert parsed["total"] == 0, "撞库的重复发票不应留下记录"
+    assert parsed["invoices"] == []
+    detail = parsed["message"]
+    assert "已自动去重 1 张重复发票" in detail, detail
     assert FAKE_INVOICE_NO in detail, "要点名是哪一张重复了"
     for fragment in ("[SQL:", "INSERT INTO", "[parameters:", "uq_invoice_record_book_no",
                      "psycopg", "constraint"):
         assert fragment not in detail, detail
 
 
-def test_解析失败的并发上传留下可追踪的失败批次(client, auth, configured, store, monkeypatch):
-    """异步上传已经把批次和文件落到盘上；判重失败只能标 FAILED，不能装没发生过。"""
+def test_并发撞号后同一批里的新发票仍能导入(client, auth, configured, store, monkeypatch):
+    """一张并发撞号不能让同批其他新票陪葬 —— 后续记录继续写入。"""
     assert _upload_one(client, configured, auth, "第一次.pdf") > 0
-    original_check = service._existing_invoice_numbers
-    calls = {"n": 0}
-
     def flaky_check(db, book_id, numbers):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return set()
-        return original_check(db, book_id, numbers)
+        return set()
 
     monkeypatch.setattr(service, "_existing_invoice_numbers", flaky_check)
 
-    second = _post_files(client, configured, auth, [("第二次.pdf", _pdf_bytes("inv_a.pdf"))])
+    second = _post_files(client, configured, auth, [
+        ("重复.pdf", _pdf_bytes("inv_a.pdf")),
+        ("新的.pdf", _pdf_bytes("inv_b.pdf")),
+    ])
     assert second.status_code == 201, second.text
-    failed = _wait_uploaded(client, configured, auth, second.json()["id"])
-    assert failed["status"] == "FAILED"
-    assert "发票已存在" in failed["message"]
+    parsed = _wait_uploaded(client, configured, auth, second.json()["id"])
+    assert parsed["status"] == "PENDING", parsed
+    assert parsed["total"] == 1
+    assert [row["invoice_no"] for row in parsed["invoices"]] == [
+        "24417000000022222222"]
+    assert "已自动去重 1 张重复发票" in parsed["message"]
 
     batches = client.get(f"/api/books/{configured.id}/invoices/batches", headers=auth).json()
     assert len(batches) == 2, batches
-    assert {row["status"] for row in batches} == {"PENDING", "FAILED"}
+    assert {row["status"] for row in batches} == {"PENDING"}
     stored = list(store.glob("*.pdf")) if store.exists() else []
-    assert len(stored) == 1, f"失败上传的原件没有清掉：{stored}"
+    assert len(stored) == 2, f"成功的批次都应保留原件：{stored}"
 
 
 # ------------------------------------------------------------------ 账上核对

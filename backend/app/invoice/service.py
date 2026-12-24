@@ -60,19 +60,6 @@ class BatchConflict(ValueError):
     """
 
 
-class _DuplicateInvoice(Exception):
-    """内部信号：同一张发票被并发传了两遍（撞了唯一约束）。
-
-    它**不**直接给用户看 —— 用户该看到的是「发票已存在，不能重复导入：
-    号码（来自哪个文件）」，而那要等事务回滚之后才能查得出来。
-    """
-
-    def __init__(self, pages: list[int], numbers: list[str]):
-        super().__init__("duplicate invoice")
-        self.pages = pages
-        self.numbers = numbers
-
-
 #: 发票号码在账套内唯一的那个约束。并发上传同一份发票时撞的是它。
 #:
 #: 约束名**只用来判断**「这是不是重复上传」，**绝不进响应** ——
@@ -2019,7 +2006,7 @@ def _source_of_page(spans: list[tuple[str, int, int]], page_index: int) -> str:
 
 def _duplicate_detail(spans: list[tuple[str, int, int]], pages: list[int],
                       numbers: list[str], wanted: list[str]) -> str:
-    """判重报错里带上「号码（来自哪几个文件）」。
+    """重复发票说明里带上「号码（来自哪几个文件）」。
 
     批量上传时重复可能跨文件，只给号码的话用户要在几十个文件里自己找是哪
     两张。点名的是**刚传上来的**这份清单里的文件 —— 用户手里只有这批。
@@ -2031,13 +2018,25 @@ def _duplicate_detail(spans: list[tuple[str, int, int]], pages: list[int],
     return "、".join(detail)
 
 
+def _dedupe_note(spans: list[tuple[str, int, int]], pages: list[int],
+                 numbers: list[str], skipped: list[tuple[int, str]]) -> str:
+    """把这次自动跳过的重复发票说清楚，而不是悄悄少几张。"""
+    if not skipped:
+        return ""
+    wanted = sorted({number for _, number in skipped if number})
+    detail = _duplicate_detail(spans, pages, numbers, wanted)
+    note = f"已自动去重 {len(skipped)} 张重复发票"
+    return f"{note}：{detail}" if detail else note
+
+
 def _existing_invoice_numbers(db: Session, book_id: int, numbers: set[str]) -> set[str]:
     """这个账套里已经存在的发票号码（已作废的批次不算）。
 
-    只认「还会变成凭证」的那些：已确认的（PENDING 还没确认，COMMITTED 已生成）
-    都要挡住重复上传，已**作废**的批次不算 —— 用户点「作废批次」的意思就是
-    「这批不要」，转头上传同一份 PDF 却一直被拦，等于这个功能没法用
-    （commit_batch 那边的判重同样只看 COMMITTED，两边口径必须一致）。
+    只认「还会变成凭证」的那些：待确认的（PENDING）和已确认的（COMMITTED）
+    都算已有，已**作废**的批次不算 —— 用户点「作废批次」的意思就是
+    「这批不要」，转头上传同一份 PDF 不该继续被当成重复。
+    上传导入时命中这些号码只会跳过对应发票，不再阻塞整批；commit_batch 仍会
+    在确认时再看一次已入账号码，防止并发下重复生成凭证。
     """
     if not numbers:
         return set()
@@ -2122,11 +2121,6 @@ def _create_batch(db: Session, book_id: int, user: SysUser,
         saved_path = batch.file_path
         _parse_staged(db, batch, spans)
         db.commit()
-    except _DuplicateInvoice as dup:
-        db.rollback()
-        if saved_path:
-            storage.delete(saved_path)
-        raise _duplicate_error(db, book_id, spans, dup) from dup
     except Exception:
         db.rollback()
         if saved_path:
@@ -2243,30 +2237,26 @@ def _parse_staged(db: Session, batch: InvoiceBatch,
         for invoice in invoices
     ]
     page_of_invoice = [invoice.page_index for invoice in invoices]
-    duplicate_in_file = sorted({
-        number for number in invoice_numbers
-        if number and invoice_numbers.count(number) > 1
-    })
-    if duplicate_in_file:
-        raise ValueError("本次上传中有重复发票号码，无法导入："
-                         + _duplicate_detail(spans, page_of_invoice,
-                                             invoice_numbers, duplicate_in_file))
-    # 判重（口径见 _existing_invoice_numbers）。这是**无锁的先读后写**，
-    # 并发下必然有洞 —— 洞被踩到时靠下面那条唯一约束兜住。
+    # 一次查完本账套已存在的号码。这是无锁的先读后写：并发上传可能同时
+    # 通过这里，所以下面逐条写入时仍用 SAVEPOINT 接住唯一约束。
     existing_numbers = _existing_invoice_numbers(
         db, book_id, {number for number in invoice_numbers if number})
-    if existing_numbers:
-        raise ValueError("发票已存在，不能重复导入："
-                         + _duplicate_detail(spans, page_of_invoice,
-                                             invoice_numbers, sorted(existing_numbers)))
-
+    seen_numbers: set[str] = set()
+    skipped_duplicates: list[tuple[int, str]] = []
     records: list[InvoiceRecord] = []
     for invoice, invoice_no in zip(invoices, invoice_numbers):
+        # 同一份 PDF 可能有多张发票，也可能把同一张票印了两遍；已经存在或
+        # 本次已经留下过同号记录的，只跳过这一张，后面的新票继续导入。
+        if invoice_no and (invoice_no in existing_numbers or invoice_no in seen_numbers):
+            skipped_duplicates.append((invoice.page_index, invoice_no))
+            continue
+        if invoice_no:
+            seen_numbers.add(invoice_no)
         payload = {**invoice_dict(invoice),
                    "source_file": _source_of_page(spans, invoice.page_index)}
         meta = payload.get("meta") or {}
         record = InvoiceRecord(
-            batch=batch,
+            batch_id=batch.id,
             book_id=book_id,
             page_index=invoice.page_index,
             invoice_no=invoice_no or None,
@@ -2275,35 +2265,35 @@ def _parse_staged(db: Session, batch: InvoiceBatch,
             parse_warning=payload.get("parse_warning", ""),
             payload=payload,
         )
-        db.add(record)
+        try:
+            # ``add`` 必须放进 SAVEPOINT：否则并发撞号时整个事务会先被
+            # PostgreSQL 标成失败，后面那些不重复的发票也就落不进去了。
+            with db.begin_nested():
+                db.add(record)
+                db.flush()
+        except IntegrityError as exc:
+            if constraint_name(exc) != INVOICE_NO_UNIQUE_CONSTRAINT:
+                raise
+            # 保存点回滚后，失败对象不应留在 session 里；清掉它再继续。
+            if record in db:
+                db.expunge(record)
+            skipped_duplicates.append((invoice.page_index, invoice_no))
+            continue
         records.append(record)
-    try:
-        db.flush()
-    except IntegrityError as exc:
-        if constraint_name(exc) != INVOICE_NO_UNIQUE_CONSTRAINT:
-            raise
-        raise _DuplicateInvoice(page_of_invoice, invoice_numbers) from exc
 
-    batch.total = len(records) if records else len(invoices)
+    dedupe_note = _dedupe_note(
+        spans, page_of_invoice, invoice_numbers, skipped_duplicates)
+    if dedupe_note:
+        batch.message = "；".join(
+            part for part in (batch.message, dedupe_note) if part)
+
+    # ``total`` 只数本批实际留下的记录：重复项没有 InvoiceRecord，不能让它
+    # 既不计入任何状态又出现在总数里。全部重复时这里就是 0，批次仍可正常
+    # 打开/作废，不会变成「解析失败」。
+    batch.total = len(records)
     batch.ocr_used = ocr_used
     # 解析只写暂存记录；预览完成后再把批次交还给用户确认。
     batch.status = "PENDING"
-
-
-def _duplicate_error(db: Session, book_id: int,
-                     spans: list[tuple[str, int, int]],
-                     dup: _DuplicateInvoice) -> ValueError:
-    """回滚后再查一次，把并发重复上传翻成能点出号码与文件的人话。"""
-    try:
-        existing = _existing_invoice_numbers(
-            db, book_id, {number for number in dup.numbers if number})
-    except Exception:  # noqa: BLE001 - 查不到就退回一句不带细节的提示
-        existing = set()
-    if existing:
-        return ValueError("发票已存在，不能重复导入："
-                          + _duplicate_detail(spans, dup.pages, dup.numbers,
-                                              sorted(existing)))
-    return ValueError("发票已存在，不能重复导入（这份文件与已上传的发票重复）")
 
 
 def _mark_batch_failed(db: Session, batch_id: int, message: str) -> None:
@@ -2355,10 +2345,6 @@ def process_batch(batch_id: int) -> None:
                     # 旧的 PARSING。
                     db.flush()
                     preview_batch(db, batch)
-                except _DuplicateInvoice as dup:
-                    db.rollback()
-                    _mark_batch_failed(db, batch_id, str(_duplicate_error(
-                        db, book_id, spans, dup)))
                 except (ValueError, RuntimeError) as exc:
                     db.rollback()
                     logger.warning("发票批次后台解析失败 batch=%s: %s", batch_id, exc)

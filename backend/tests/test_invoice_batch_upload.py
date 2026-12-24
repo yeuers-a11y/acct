@@ -258,31 +258,75 @@ def test_单文件上传原样落盘不被重写(db, store, configured, admin_us
     assert batch.filename == "单张.pdf"
 
 
-def test_同一批里号码重复要点名来自哪些文件(db, store, configured, admin_user):
-    with pytest.raises(ValueError) as err:
-        service.create_batch(db, configured.id, admin_user, [
-            ("扫描件.pdf", _pdf_bytes("inv_a.pdf")),
-            ("扫描件-副本.pdf", _pdf_bytes("inv_a.pdf")),
-        ])
-    message = str(err.value)
-    assert "24417000000011111111" in message
-    assert "扫描件.pdf" in message and "扫描件-副本.pdf" in message, "只给号码等于让用户在几十个文件里自己找"
-    db.rollback()
-    assert not store.exists() or not list(store.glob("*.pdf")), "失败批次不许留下原件"
+def test_同一批里号码重复自动去重且保留其他发票(db, store, configured, admin_user):
+    """同一批出现重复票号时，跳过重复项，其他不重复的发票照常落库。"""
+    batch = service.create_batch(db, configured.id, admin_user, [
+        ("扫描件.pdf", _pdf_bytes("inv_a.pdf")),
+        ("扫描件-副本.pdf", _pdf_bytes("inv_a.pdf")),
+        ("新的.pdf", _pdf_bytes("inv_b.pdf")),
+    ])
+
+    assert batch.status == "PENDING"
+    assert batch.total == 2, "重复的一张不应占记录，新的那张要留下来"
+    assert [row.invoice_no for row in batch.invoices] == [
+        "24417000000011111111", "24417000000022222222"]
+    assert "已自动去重 1 张重复发票" in batch.message
+    assert "24417000000011111111" in batch.message
+    assert "扫描件.pdf" in batch.message and "扫描件-副本.pdf" in batch.message, \
+        "要能看出重复来自刚上传的哪些文件"
+    preview = service.preview_batch(db, batch)
+    assert preview["error_count"] == 0, preview["invoices"][0]["errors"]
 
 
-def test_已导入的号码跨文件被拒(db, store, configured, admin_user):
+def test_同一份PDF里重复票号也自动去重(db, store, configured, admin_user):
+    """一个 PDF 里混着重复票和新票：只去掉重复的那张，不阻塞整批。"""
+    merged = _merge([
+        _pdf_bytes("inv_a.pdf"),
+        _pdf_bytes("inv_a.pdf"),
+        _pdf_bytes("inv_b.pdf"),
+    ])
+    batch = service.create_batch(db, configured.id, admin_user, [("多票重复.pdf", merged)])
+
+    assert batch.total == 2
+    assert [row.invoice_no for row in batch.invoices] == [
+        "24417000000011111111", "24417000000022222222"]
+    assert "已自动去重 1 张重复发票" in batch.message
+    assert "多票重复.pdf" in batch.message
+    assert service.preview_batch(db, batch)["ready_count"] == 2
+
+
+def test_已导入的号码跨文件自动去重(db, store, configured, admin_user):
     first = service.create_batch(db, configured.id, admin_user, [("第一次.pdf", _pdf_bytes("inv_a.pdf"))])
     service.preview_batch(db, first)
     service.commit_batch(db, first, admin_user)
-    with pytest.raises(ValueError) as err:
-        service.create_batch(db, configured.id, admin_user, [
-            ("第二次.pdf", _pdf_bytes("inv_a.pdf")), ("新的.pdf", _pdf_bytes("inv_b.pdf")),
-        ])
-    message = str(err.value)
-    assert "第二次.pdf" in message, "要点名是刚传上来的哪份文件重复了 —— 用户手里只有这批文件"
-    assert "第一次.pdf" not in message, "已经导入过的那批不在他眼前，点名它没有可操作性"
-    db.rollback()
+    again = service.create_batch(db, configured.id, admin_user, [
+        ("第二次.pdf", _pdf_bytes("inv_a.pdf")), ("新的.pdf", _pdf_bytes("inv_b.pdf")),
+    ])
+
+    assert again.status == "PENDING"
+    assert again.total == 1, "已存在的票被跳过，新票仍应成功导入"
+    assert [row.invoice_no for row in again.invoices] == ["24417000000022222222"]
+    assert "已自动去重 1 张重复发票" in again.message
+    assert "第二次.pdf" in again.message, "要点名是刚传上来的哪份文件重复了 —— 用户手里只有这批文件"
+    assert "第一次.pdf" not in again.message, "已经导入过的那批不在他眼前，点名它没有可操作性"
+    assert service.preview_batch(db, again)["ready_count"] == 1
+
+
+def test_整批都是重复发票时批次仍正常可追踪(db, store, configured, admin_user):
+    """全部重复时批次应正常结束为 PENDING / 0 张，而不是 FAILED 或卡死。"""
+    first = service.create_batch(db, configured.id, admin_user, [("第一次.pdf", _pdf_bytes("inv_a.pdf"))])
+    service.preview_batch(db, first)
+    service.commit_batch(db, first, admin_user)
+
+    again = service.create_batch(db, configured.id, admin_user, [
+        ("全部重复.pdf", _pdf_bytes("inv_a.pdf")),
+    ])
+    assert again.status == "PENDING"
+    assert again.total == 0
+    assert "已自动去重 1 张重复发票" in again.message
+    preview = service.preview_batch(db, again)
+    assert preview["ready_count"] == 0 and preview["error_count"] == 0
+    assert preview["invoices"] == []
 
 
 def test_损坏的PDF整批失败并点名(db, store, configured, admin_user):
@@ -358,13 +402,18 @@ def test_作废时提交失败不删记录与原件(
     assert kept is not None and kept.status == "PENDING"
 
 
-def test_待确认的批次仍然挡住重复上传(db, store, configured, admin_user):
-    """还没确认的批次要挡住 —— 否则同一份发票会被传两遍、生成两张凭证。"""
+def test_待确认的批次已存在的发票不会重复落库(db, store, configured, admin_user):
+    """待确认批次里的票号也算已有，但重复上传只跳过这一张，不再拒绝整批。"""
     first = service.create_batch(db, configured.id, admin_user, [("待确认.pdf", _pdf_bytes("inv_a.pdf"))])
     assert first.status == "PENDING"
-    with pytest.raises(ValueError, match="发票已存在"):
-        service.create_batch(db, configured.id, admin_user, [("又传一遍.pdf", _pdf_bytes("inv_a.pdf"))])
-    db.rollback()
+    again = service.create_batch(db, configured.id, admin_user, [
+        ("又传一遍.pdf", _pdf_bytes("inv_a.pdf")),
+    ])
+    assert again.status == "PENDING"
+    assert again.total == 0, "待确认批次里的号码不应再生成第二条记录"
+    assert "已自动去重 1 张重复发票" in again.message
+    assert db.scalar(select(func.count(InvoiceRecord.id)).where(
+        InvoiceRecord.invoice_no == "24417000000011111111")) == 1
 
 
 # ------------------------------------------------------------------ 接口层

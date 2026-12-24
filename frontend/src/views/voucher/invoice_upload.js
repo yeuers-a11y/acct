@@ -29,7 +29,7 @@ export const isPdfName = (name) => /\.pdf$/i.test(String(name || ''))
  * 界面上要显示出来，不无声消失。
  *
  * 去重按「名字 + 字节数 + 修改时间」：同一个文件夹拖两次、或多选之后又补选
- * 一次，同一份文件不该在列表里出现两行、传两遍（传两遍会被当成重复发票拦下）。
+ * 一次，同一份文件不该在列表里出现两行、传两遍（传两遍虽然会被后端按票号自动去重，但没必要多传一次）。
  */
 export function partitionFiles(list) {
   const pdfs = []
