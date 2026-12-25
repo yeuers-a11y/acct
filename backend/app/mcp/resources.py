@@ -75,7 +75,7 @@ CALIBER_GUIDE_MD = """\
 
 * **`propose_voucher_changes`（新增/改/删未记账凭证）**：生成待人工复核提案（`status=PENDING` + `review_url`），须用户在前端核验密码确认才落库；确认后凭证默认未锁定状态，且不会触发任何实际资金付款。
 * **`propose_accounting_changes`（记账/反记账/整理/结转/结账/科目维护/删凭证）**：由服务端密码策略决定当场执行（`status=APPLIED`, `executed_directly=true`）还是生成待审提案（`status=PENDING`, `review_url`）。拿到 `executed_directly=true` 直接告知已执行；拿到 `PENDING` 明确告知业务数据未改动并给 `review_url`。
-* **幂等键（`idempotency_key`）**：网络重试复用同一键防重复落库；若提案已过期/失效/驳回，同键重试仍返回死提案，重新提交必须换一把新键。
+* **幂等键（`idempotency_key`）**：网络重试复用同一键防重复落库；若提案已过期/失效/驳回，同键重试仍返回死提案，重新提交必须换一把新键。若同一把键配了另一份内容不同的请求，服务端会自动按新内容换一把新键并返回新提案（`rekeyed_from` 与 `notes` 给出新键和旧提案状态），不要再用旧键重试。
 * **`modify_report`**：直接落库无二次审批；改前先读 `get_report_design` 获取行/列号与 `structure_digest`（填入 `expected_digests` 防并发覆盖）；内置模板首次修改会自动写时复制为账套副本（`forked=true`）。
 * **`update_book_notes`**：直接更新账套长期口径备忘（≤1000 字），不动账务数据；先读原值合并后写回并传 `expected_previous`。
 * **`manage_invoice_voucher_links(action="link"|"unlink")`**：把未入账发票关联到已存在的手工/导入凭证，或取消关联；当场落库、不需要二次审批，不改凭证分录与金额。关联后发票按已入账对待、不再参与自动生成凭证；系统按发票生成的凭证与结转损益凭证不能再关联，按发票生成的凭证也不能单独取消关联（应改删凭证）。先用 `global_search(scopes=["invoices"])` 拿 `invoice_id` 与当前关联状态、用 `search_vouchers` 拿 `voucher_id`，核对金额/摘要后再调用。

@@ -107,7 +107,7 @@ class McpProposal(Base, TimestampMixin):
         Text, default="", nullable=False, server_default="")
 
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
-    #: 规范化请求的 SHA-256（不含 idempotency_key 本身）。同键不同载荷据此报冲突。
+    #: 规范化请求的 SHA-256（不含 idempotency_key 本身）。同键不同载荷据此触发自动换键兜底。
     request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     format_version: Mapped[int] = mapped_column(
         Integer, default=PROPOSAL_FORMAT_VERSION, nullable=False,

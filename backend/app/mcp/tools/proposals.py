@@ -188,7 +188,9 @@ _ACTION_DELETE = "delete_voucher"
 #: 幂等键的入参注解。**类型是「字符串或数字」，可选（省略时由服务端自动生成）。**
 IdempotencyKey = Annotated[Optional[Union[str, int]], Field(
     description="可选幂等键（同请求重试传同一把键防重落；失效后须换新键）。"
-                "省略时按内容自动去重：10 分钟内同内容重提拿回同一张提案")]
+                "省略时按内容自动去重：10 分钟内同内容重提拿回同一张提案。"
+                "若同一把键配了另一份内容不同的请求，服务端会自动按新内容换一把新键并"
+                "返回新提案（notes 给出新键与旧提案状态），不要再用旧键重试")]
 
 #: 省略幂等键时「同内容算同一次请求」的时间窗。
 #:
@@ -247,7 +249,8 @@ _DESC_PROPOSE = (
     "返回时**尚未**保存任何业务数据，须本人复核密码确认；确认后保存为**未锁定**状态（不触发实际付款）。"
     "entries 每条 {subject_id(末级), direction(DEBIT/CREDIT), amount(两位小数字符串或数字), summary, aux_ref?}；"
     "修改时 remark 不给就**沿用原值**，update/delete 须带 voucher_id + expected_version；已锁定 POSTED 凭证须先反记账解锁。"
-    "同请求重试用同一 idempotency_key，失效后换新键。"
+    "同请求重试用同一 idempotency_key，失效后换新键；同一把键配了另一份内容不同的请求时，"
+    "服务端自动按新内容换一把新键并新建提案（notes 给出新键与旧提案状态），不要再用旧键重试。"
 )
 
 _DESC_GET = (
@@ -276,6 +279,54 @@ def _accounting_api():
     return mcp_actions
 
 
+def _rekey_notes(proposal: dict) -> list[str]:
+    """同键异内容被服务端自动换键时，第一条就告诉 agent 该用哪把键。
+
+    **为什么必须写在最前面、还要点名旧键和新键。** 笨 agent 卡死的根因是
+    它一直拿旧键重试；只回一张新提案、不告诉它「旧键已属于另一份内容」，
+    它下一次仍会传旧键。这里把旧提案当前状态也带上，agent 才能如实告诉
+    用户旧提案还活着没有。
+    """
+    info = proposal.get("rekeyed_from") or {}
+    if not info:
+        return []
+    old_key = str(info.get("idempotency_key") or "")
+    new_key = str(info.get("new_idempotency_key")
+                  or proposal.get("idempotency_key") or "")
+    old_pid = str(info.get("proposal_id") or "")
+    old_status = str(info.get("status") or "未知")
+    status = str(proposal.get("status") or "")
+    executed_directly = bool(proposal.get("executed_directly"))
+    if info.get("created_new_proposal"):
+        if executed_directly:
+            action = f"已按本次内容自动换用新键「{new_key}」并直接执行落库"
+        else:
+            action = f"已按本次内容自动换用新键「{new_key}」并生成下面这张新提案"
+    else:
+        if executed_directly:
+            action = (f"已按本次内容自动换用新键「{new_key}」，返回的是这份内容"
+                      "此前已直接执行的回执（没有重复执行）")
+        else:
+            action = (f"已按本次内容自动换用新键「{new_key}」，返回的是这份内容"
+                      "对应的提案（没有重复新建）")
+    # 拿回来的提案本身已经失效/被驳回/不可确认时，不能再叫 agent「后续重试请用新键」，
+    # 否则会与紧跟着那条「请更换一个新的 idempotency_key」直接打架。
+    usable = status == "APPLIED" or (
+        status == "PENDING" and proposal.get("can_confirm") is not False)
+    if usable:
+        guidance = (f"**不要再用旧键「{old_key}」重试**；"
+                    f"后续重试本次请求请用新键「{new_key}」（同键同内容会返回同一份结果）。")
+    else:
+        guidance = (f"**不要再用旧键「{old_key}」重试**；"
+                    f"这份内容对应的提案（键「{new_key}」）当前状态为 {status or '不可用'}，"
+                    "如需重新提交请更换一把全新的 idempotency_key。")
+    return [
+        f"⚠ 你传入的 idempotency_key「{old_key}」此前已用于另一份**内容不同**的提案"
+        f"（提案 {old_pid}，当前状态 {old_status}；旧提案没有被修改或续期）。"
+        f"{action}。{guidance}",
+    ]
+
+
 def _notes(proposal: dict) -> list[str]:
     """出参里的话。**核心是三件不能被误读的事。**
 
@@ -284,6 +335,7 @@ def _notes(proposal: dict) -> list[str]:
     3. 重试要用**同一个**幂等键（已过期/驳回/失效则必须换新键重提）。
     """
     status = str(proposal.get("status") or "")
+    rekeyed = bool(proposal.get("rekeyed_from"))
     if status == "PENDING":
         if proposal.get("can_confirm") is False and proposal.get("blocked_reason"):
             notes = [
@@ -322,7 +374,10 @@ def _notes(proposal: dict) -> list[str]:
     # 两条都读了，不知道该用哪个键。实测同键重试一张过期提案，拿回来的仍是
     # 那张 EXPIRED 的老提案（status=EXPIRED、can_confirm=false）——
     # 照着「用同一个键」重试一百次也还是这张死提案。
-    if status == "PENDING":
+    #
+    # 自动换键过的提案也不追加这句：这里的「同一个键」指的是**旧键**，而
+    # 旧键属于另一份内容；该用哪把键由 ``_rekey_notes`` 点名（新键）。
+    if status == "PENDING" and not rekeyed:
         notes.append(
             "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
             "换键会被当成另一批业务（会真的落两次）。")
@@ -337,7 +392,7 @@ def _notes(proposal: dict) -> list[str]:
         notes.append(
             f"执行回执共 {len(proposal.get('result') or []) + omitted_rows} 条，"
             f"这里只内联前 {len(proposal.get('result') or [])} 条。")
-    return notes
+    return _rekey_notes(proposal) + notes
 
 
 # --------------------------------------------------------------------- 账务动作写法归一
@@ -522,19 +577,26 @@ _DESC_ACCOUNTING = (
     "carry_forward_profit / close_period / unclose_period。"
     "结局由服务端按密码策略决定（requires_password）：免验证动作当场**直接执行**并落库（status=APPLIED，无 review_url）；"
     "需验证动作（删凭证、有余额科目改名、超 2 个月整理）仅生成待审提案（status=PENDING + review_url，业务未变）。"
-    "同请求重试传同一 idempotency_key。"
+    "同请求重试传同一 idempotency_key；同一把键配了另一份内容不同的请求时，服务端自动按新内容换一把新键并"
+    "新建提案（notes 给出新键与旧提案状态），不要再用旧键重试。"
 )
 
 
 def _notes_accounting(proposal: dict) -> list[str]:
     status = str(proposal.get("status") or "")
+    rekeyed = bool(proposal.get("rekeyed_from"))
     if proposal.get("executed_directly"):
-        return [
+        notes = [
             "这次改动**已经直接执行并落库**：该动作按服务端规则免身份验证，"
             "**没有等用户确认，也没有审核链接**。result 里是逐动作的实际回执。",
-            "同一个请求重试请用同一个 idempotency_key（拿到的是同一份回执，"
-            "不会执行第二次）。",
         ]
+        # 自动换键过的提案由 ``_rekey_notes`` 点名「用新键」；这里再说
+        # 「用同一个 idempotency_key」会被读成旧键，两条打架。
+        if not rekeyed:
+            notes.append(
+                "同一个请求重试请用同一个 idempotency_key（拿到的是同一份回执，"
+                "不会执行第二次）。")
+        return _rekey_notes(proposal) + notes
     if status == "PENDING":
         if proposal.get("can_confirm") is False and proposal.get("blocked_reason"):
             notes = [
@@ -561,9 +623,9 @@ def _notes_accounting(proposal: dict) -> list[str]:
         ]
     # **只有这张提案还能用的时候，才说「用同一个键重试」**（理由与
     # :func:`_notes` 同一份）：无条件追加会与上面刚说过的「换新键」直接打架。
-    if status == "PENDING":
+    if status == "PENDING" and not rekeyed:
         notes.append("同一个请求重试请用同一个 idempotency_key。")
-    return notes
+    return _rekey_notes(proposal) + notes
 
 
 def _notes_for(proposal: dict) -> list[str]:

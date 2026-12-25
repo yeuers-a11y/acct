@@ -159,6 +159,24 @@ class ProposalConflict(ProposalError):
     code = "conflict"
 
 
+class _RekeyNeeded(Exception):
+    """内部信号：同一把幂等键被另一份内容占用，要按本次内容派生新键重来。
+
+    **不是给调用方看的错误。** 入口（``create_proposal`` /
+    ``create_accounting_proposal``）捕获它后换键重试；只有连续重试仍撞键
+    才退回 :class:`ProposalConflict`。刻意不继承 ``ProposalError`` ——
+    否则会被外层 ``except ProposalError`` 当成业务拒绝直接回给 agent，
+    兜底就失效了。
+    """
+
+    def __init__(self, *, old_proposal_id: Optional[str], old_key: str,
+                 new_key: str):
+        super().__init__(new_key)
+        self.old_proposal_id = old_proposal_id
+        self.old_key = old_key
+        self.new_key = new_key
+
+
 class ProposalStale(ProposalConflict):
     """依赖变了（凭证/科目/期间/权限）：终态 STALE，必须重提。"""
 
@@ -1344,6 +1362,9 @@ def _serialize_loaded(
         "book_id": row.book_id,
         "book_name": book.name if book else "",
         "company_name": book.company_name if book else "",
+        # 这张提案实际占用的幂等键：同键同内容重试会回到本张；同键异内容被
+        # 服务端自动换键时，agent 靠它拿到「以后该用哪把键」。
+        "idempotency_key": row.idempotency_key,
         "period_code": row.period_code,
         "periods": [
             p.get("code") for p in _proposal_periods(row)
@@ -1469,18 +1490,122 @@ def _as_mcp_error(exc: ProposalError) -> McpError:
     return McpBadRequest(exc.message)
 
 
+#: 同键异内容时，服务端按内容派生替代键的尾巴。
+#:
+#: 前缀仍用 ``auto-<摘要前40位>-``：这样「省略幂等键」的 10 分钟自动去重
+#: （``mcp/tools/proposals.py::_auto_idempotency_key``）能认出它是同内容
+#: 派生出来的键，不会因为调用方式不同（一次带旧键、一次省略键）再落一张。
+_REKEY_KEY_TAG = "rekey"
+_REKEY_KEY_MAX_TRIES = 100
+
+
+def rekey_for_conflict(
+    db: Session, *, token_id: int, digest: str,
+) -> tuple[str, Optional[McpProposal]]:
+    """同键异内容时替调用方挑一把可用的新键：``(新键, 已有同内容提案或 None)``。
+
+    **为什么要替调用方兜底。** agent 常把同一把 ``idempotency_key`` 带在
+    「改了内容的重提」上；服务端若只回一句「请换一个键」，笨 agent 会拿旧键
+    原地重试到轮次耗尽。提案只是待审快照（要人工确认才动业务数据），所以
+    「同键异内容」本质是**一次新请求**，服务端按内容派一把新键即可。
+
+    新键**只由内容摘要决定**（不含时间戳/随机数）：同样的「旧键 + 新内容」
+    再重试一次，派出的仍是同一把键，命中同一张提案 —— 不会每重试一次就多
+    落一张。若同内容已经存在任何提案（哪怕当初用的是别的键），直接沿用
+    它的键：同一份内容只该有一份在途提案，不能造出两张一样的。
+
+    旧键所属的提案**不会被修改、续期或删除** —— 它仍按自己的状态走。
+    """
+    same = db.scalar(select(McpProposal).where(
+        McpProposal.source_token_id == token_id,
+        McpProposal.request_digest == digest,
+    ).order_by(McpProposal.created_at.desc(), McpProposal.id.desc()).limit(1))
+    if same is not None:
+        return same.idempotency_key, same
+    base = f"auto-{digest[:40]}-{_REKEY_KEY_TAG}"
+    candidate = base
+    for n in range(2, _REKEY_KEY_MAX_TRIES + 1):
+        taken = db.scalar(select(McpProposal.id).where(
+            McpProposal.source_token_id == token_id,
+            McpProposal.idempotency_key == candidate))
+        if taken is None:
+            return candidate, None
+        candidate = f"{base}-{n}"
+    # 极端情况：连续 99 把派生键都被人显式占用了。随机尾巴保证不撞唯一约束。
+    return f"{base}-{secrets.token_hex(4)}", None
+
+
+def _attach_rekey_info(
+    db: Session, proposal: dict, rekeyed_from: Optional[dict], *,
+    created_new: bool,
+) -> dict:
+    """把「旧键已用于另一份内容、服务端已换键」写进出参。
+
+    **没有这一段，agent 只会看到一张新提案**，不知道旧键已被占用，仍可能
+    拿旧键重试并误以为拿到的是原来那张。``rekeyed_from.status`` 给的是旧
+    提案**此刻**的状态（PENDING 也可能已经过期成 EXPIRED），让 agent 能
+    如实告诉用户旧提案还活着没有。
+    """
+    if not rekeyed_from:
+        return proposal
+    old = (db.get(McpProposal, rekeyed_from["proposal_id"])
+           if rekeyed_from.get("proposal_id") else None)
+    old_status = None
+    old_can_confirm = None
+    if old is not None:
+        view = serialize(db, old, validate=False, operations_limit=0,
+                         include_similar=False)
+        old_status = view.get("status")
+        old_can_confirm = view.get("can_confirm")
+    proposal["rekeyed_from"] = {
+        "idempotency_key": rekeyed_from.get("idempotency_key") or "",
+        "proposal_id": rekeyed_from.get("proposal_id"),
+        "status": old_status,
+        "can_confirm": old_can_confirm,
+        "new_idempotency_key": proposal.get("idempotency_key") or "",
+        "created_new_proposal": bool(created_new),
+    }
+    return proposal
+
+
+def _run_with_rekey(create, payload, *, max_attempts: int = 3):
+    """带「同键异内容自动换键」重试的创建入口包装。
+
+    ``create(payload, rekeyed_from=...)`` 撞上 :class:`_RekeyNeeded` 时，
+    换成按内容派生的新键再跑一遍。``rekeyed_from`` 始终记**调用方最初传的
+    那把键**（后面几轮换出来的键只是内部过程，不该再拿去告诉 agent）。
+    """
+    rekeyed_from = None
+    for _ in range(max_attempts):
+        try:
+            return create(payload, rekeyed_from=rekeyed_from)
+        except _RekeyNeeded as signal:
+            if rekeyed_from is None:
+                rekeyed_from = {
+                    "proposal_id": signal.old_proposal_id,
+                    "idempotency_key": signal.old_key,
+                }
+            payload = payload.model_copy(
+                update={"idempotency_key": signal.new_key})
+    raise ProposalConflict("提案幂等键连续冲突，请稍后重试")
+
+
 def create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> dict:
     """MCP 入口：校验并**提交一份待审提案元数据**，不碰业务数据。
 
     独立 Session / 独立事务（不借用 ``tool_context`` 的只读会话）。
     """
     try:
-        return _create_proposal(principal, payload)
+        return _run_with_rekey(
+            lambda p, rekeyed_from: _create_proposal(
+                principal, p, rekeyed_from=rekeyed_from),
+            payload)
     except ProposalError as exc:
         raise _as_mcp_error(exc) from exc
 
 
-def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> dict:
+def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn, *,
+                     rekeyed_from: Optional[dict] = None) -> dict:
     if settings.mcp_proposals_kill_switch:
         raise ProposalForbidden("MCP 受控写入已被紧急关闭")
     if not settings.mcp_write_proposals_enabled:
@@ -1510,11 +1635,28 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             McpProposal.source_token_id == principal.token_id,
             McpProposal.idempotency_key == payload.idempotency_key))
         if existing is not None:
-            if existing.request_digest != request_digest:
-                raise ProposalConflict(
-                    "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing, validate=True,
-                             operations_limit=MAX_INLINE_OPERATIONS)
+            if existing.request_digest == request_digest:
+                out = serialize(db, existing, validate=True,
+                                operations_limit=MAX_INLINE_OPERATIONS)
+                return _attach_rekey_info(db, out, rekeyed_from,
+                                          created_new=False)
+            # **同键异内容**：不硬拒（硬拒会让笨 agent 拿旧键原地重试到轮次
+            # 耗尽），按本次内容派生一把新键。旧提案原样不动。
+            new_key, same = rekey_for_conflict(
+                db, token_id=principal.token_id, digest=request_digest)
+            if same is not None:
+                # 这份内容已经有一张提案（当初用的可能是别的键）：直接回它，
+                # 不能再造一张同内容的。
+                out = serialize(db, same, validate=True,
+                                operations_limit=MAX_INLINE_OPERATIONS)
+                return _attach_rekey_info(
+                    db, out, rekeyed_from or {
+                        "proposal_id": existing.id,
+                        "idempotency_key": existing.idempotency_key,
+                    }, created_new=False)
+            raise _RekeyNeeded(
+                old_proposal_id=existing.id,
+                old_key=existing.idempotency_key, new_key=new_key)
 
         operations, dependencies, preview_digest, scope = _freeze(
             db, book_id=payload.book_id, payload=payload)
@@ -1567,13 +1709,28 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
                 McpProposal.idempotency_key == payload.idempotency_key))
             if existing is None:
                 raise ProposalConflict("提案写入冲突，请用原幂等键重试")
-            if existing.request_digest != request_digest:
-                raise ProposalConflict(
-                    "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing, validate=True,
-                             operations_limit=MAX_INLINE_OPERATIONS)
+            if existing.request_digest == request_digest:
+                out = serialize(db, existing, validate=True,
+                                operations_limit=MAX_INLINE_OPERATIONS)
+                return _attach_rekey_info(db, out, rekeyed_from,
+                                          created_new=False)
+            # 并发：同键被另一份内容抢先占用 —— 同样按内容派生新键重来。
+            new_key, same = rekey_for_conflict(
+                db, token_id=principal.token_id, digest=request_digest)
+            if same is not None:
+                out = serialize(db, same, validate=True,
+                                operations_limit=MAX_INLINE_OPERATIONS)
+                return _attach_rekey_info(
+                    db, out, rekeyed_from or {
+                        "proposal_id": existing.id,
+                        "idempotency_key": existing.idempotency_key,
+                    }, created_new=False)
+            raise _RekeyNeeded(
+                old_proposal_id=existing.id,
+                old_key=existing.idempotency_key, new_key=new_key)
         db.refresh(row)
-        return serialize(db, row, operations_limit=MAX_INLINE_OPERATIONS)
+        out = serialize(db, row, operations_limit=MAX_INLINE_OPERATIONS)
+        return _attach_rekey_info(db, out, rekeyed_from, created_new=True)
     finally:
         db.close()
 

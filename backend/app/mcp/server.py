@@ -70,7 +70,7 @@ _WRITE_PROPOSAL_LINES = {
     "propose_voucher_changes": '  - `propose_voucher_changes`（新增/改/删未记账凭证）一律生成待审提案（`status=PENDING` + `review_url`），人工复核确认后落库，保存的凭证默认为未锁定状态，且不触发实际付款；',
     "propose_accounting_changes": '  - `propose_accounting_changes`（记账/反记账/整理/结转/结账/科目维护/删凭证）由服务端密码策略决定当场执行（`status=APPLIED`, `executed_directly=true`）或生成待审提案（`PENDING` + `review_url`）；`get_change_proposal` 查状态与回执；',
 }
-_WRITE_IDEMPOTENCY_LINE = '  - 网络重试复用同一 `idempotency_key` 防重复落库；提案过期/失效/驳回后同键重试拿回的仍是那张死提案，重提必须换一把新键。'
+_WRITE_IDEMPOTENCY_LINE = '  - 网络重试复用同一 `idempotency_key` 防重复落库；提案过期/失效/驳回后同键重试拿回的仍是那张死提案，重提必须换一把新键。若同一把键配了另一份内容不同的请求，服务端会自动按新内容换一把新键并新建提案（回执 `rekeyed_from` 与 `notes` 给出新键和旧提案状态），不要再用旧键重试。'
 
 #: 直接落库的三个工具各自的一段（顺序即输出顺序）。
 _DIRECT_WRITE_PARTS = {

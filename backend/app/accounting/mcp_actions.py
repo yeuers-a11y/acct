@@ -49,7 +49,8 @@ from app.core.business_time import business_today
 from app.accounting.mcp_proposals import (
     MAX_OPERATIONS, PROPOSAL_TTL_MINUTES, ProposalConflict, ProposalError,
     ProposalForbidden, ProposalInvalid, ProposalNotFound, ProposalStale,
-    _as_mcp_error, _is_proposal_key_conflict, _now, _review_base, serialize,
+    _RekeyNeeded, _as_mcp_error, _attach_rekey_info, _is_proposal_key_conflict,
+    _now, _review_base, _run_with_rekey, rekey_for_conflict, serialize,
 )
 from app.accounting.util import find_period, input_text
 from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
@@ -859,14 +860,24 @@ def create_accounting_proposal(principal, payload: "AccountingProposalIn") -> di
 
     **免身份验证的动作在这里直接落库**（不产出待审提案，也就没有审核链接）；
     需要身份验证的动作产出一张待审提案，由本人复核密码确认后才落库。
+
+    「同一把键配了另一份内容」不再硬拒：按本次内容派生新键重来（与凭证提案
+    同一个兜底，见 ``mcp_proposals.rekey_for_conflict``）。旧键的提案不被
+    修改或续期。
     """
     try:
-        return _create_accounting_proposal(principal, payload)
+        return _run_with_rekey(
+            lambda p, rekeyed_from: _create_accounting_proposal(
+                principal, p, rekeyed_from=rekeyed_from),
+            payload)
     except ProposalError as exc:
         raise _as_mcp_error(exc) from exc
 
 
-def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> dict:
+def _create_accounting_proposal(
+    principal, payload: "AccountingProposalIn", *,
+    rekeyed_from: Optional[dict] = None,
+) -> dict:
     from app.mcp import auth as mcp_auth
 
     if settings.mcp_proposals_kill_switch:
@@ -895,9 +906,23 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
             McpProposal.source_token_id == principal.token_id,
             McpProposal.idempotency_key == payload.idempotency_key))
         if existing is not None:
-            if existing.request_digest != digest:
-                raise ProposalConflict("该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing, validate=True)
+            if existing.request_digest == digest:
+                out = serialize(db, existing, validate=True)
+                return _attach_rekey_info(db, out, rekeyed_from,
+                                          created_new=False)
+            # **同键异内容**：按本次内容派生新键重来，不叫 agent「换键重试」。
+            new_key, same = rekey_for_conflict(
+                db, token_id=principal.token_id, digest=digest)
+            if same is not None:
+                out = serialize(db, same, validate=True)
+                return _attach_rekey_info(
+                    db, out, rekeyed_from or {
+                        "proposal_id": existing.id,
+                        "idempotency_key": existing.idempotency_key,
+                    }, created_new=False)
+            raise _RekeyNeeded(
+                old_proposal_id=existing.id,
+                old_key=existing.idempotency_key, new_key=new_key)
 
         frozen = _freeze(db, book_id=payload.book_id, payload=payload)
         row = McpProposal(
@@ -921,16 +946,23 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
             status=STATUS_PENDING,
             expires_at=_now() + timedelta(minutes=PROPOSAL_TTL_MINUTES),
         )
-        db.add(row)
 
         if not frozen.requires_password:
             # 免身份验证：**直接执行**，不等本人确认，也没有审核链接。
-            return _execute_directly(db, principal, row)
+            # 刻意不提前 ``db.add(row)``：提前加入会话会在加锁/执行期的
+            # SELECT 时触发 autoflush，并发撞上 ``uq_mcp_proposal_token_key``
+            # 就会绕开 ``_commit_or_conflict`` 直接变成未处理的 500。
+            out = _execute_directly(db, principal, row)
+            # 并发同键同内容时交回的是**先落地那份**的回执（id 不是本次的
+            # row），那不是本次新建的提案。
+            return _attach_rekey_info(
+                db, out, rekeyed_from, created_new=(out.get("id") == row.id))
 
         # **要给人看审核链接了才查基址** —— 没配 MCP_REVIEW_BASE_URL 的
         # 服务器照样能直接改账，只是不产出待审提案。
         _review_base()   # 配置缺失/不可信时提前拒绝，不留一张点不开的提案
 
+        db.add(row)
         log(
             db, action="MCP_PROPOSE", entity="mcp_proposal", entity_id=row.id,
             user=SimpleNamespace(id=principal.user_id,
@@ -950,9 +982,11 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
         )
         conflict = _commit_or_conflict(db, principal, payload.idempotency_key, digest)
         if conflict is not None:
-            return serialize(db, conflict, validate=True)
+            out = serialize(db, conflict, validate=True)
+            return _attach_rekey_info(db, out, rekeyed_from, created_new=False)
         db.refresh(row)
-        return serialize(db, row)
+        out = serialize(db, row)
+        return _attach_rekey_info(db, out, rekeyed_from, created_new=True)
     finally:
         db.close()
 
@@ -976,7 +1010,13 @@ def _commit_or_conflict(db: Session, principal, idempotency_key: str,
         if existing is None:
             raise ProposalConflict("提案写入冲突，请用原幂等键重试")
         if existing.request_digest != digest:
-            raise ProposalConflict("该幂等键已用于另一份内容不同的提案，请换一个键")
+            # 并发：同键被另一份内容抢先占用 —— 与顺序到达时同一套兜底，
+            # 按本次内容派生新键重来（事务已回滚，这次执行没有落地）。
+            new_key, _same = rekey_for_conflict(
+                db, token_id=principal.token_id, digest=digest)
+            raise _RekeyNeeded(
+                old_proposal_id=existing.id,
+                old_key=existing.idempotency_key, new_key=new_key)
         return existing
     return None
 
@@ -1052,6 +1092,7 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
         # 没有人确认过 —— 确认人留空，别在履历里写一个不存在的人。
         row.confirmed_by = None
         row.confirmed_user_id = None
+        db.add(row)
         log(
             db, action="MCP_EXECUTE", entity="mcp_proposal", entity_id=row.id,
             user=user, book_id=row.book_id,
@@ -1071,6 +1112,11 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
                                       row.request_digest)
         if conflict is not None:
             return serialize(db, conflict)
+    except _RekeyNeeded:
+        # 并发撞键（同键被另一份内容占用）不是执行失败：本次事务已回滚、
+        # 账上一个数都没变，入口会换键重来。别记成 MCP_EXECUTE_FAILED，
+        # 否则审计里会凭空多出一条「执行失败」。
+        raise
     except Exception as exc:
         try:
             db.rollback()

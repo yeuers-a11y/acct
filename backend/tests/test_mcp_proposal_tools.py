@@ -13,7 +13,7 @@
 其余几条钉的是方案 §5.1/§7.3 的硬要求：
 
 * 令牌没有提案能力 / 全局开关关着 ⇒ **结构化拒绝**，不落提案；
-* 同一幂等键重试 ⇒ **同一张**提案（不是第二张）；同键不同载荷 ⇒ 冲突；
+* 同一幂等键重试 ⇒ **同一张**提案（不是第二张）；同键不同载荷 ⇒ 自动换键新建提案；
 * 操作里出现多余字段 ⇒ 拒绝（严格模型）；
 * 别人的提案查不到（``not_found``）；
 * 凭证日期跨出声明期间 ⇒ 拒绝。
@@ -331,10 +331,16 @@ def test_纯数字幂等键也能用(client, book, subjects, proposal_token):
     assert second["proposal"]["id"] == pid
 
 
-def test_同幂等键不同载荷报冲突(client, book, subjects, proposal_token):
-    """同键不同载荷 ⇒ 冲突（不能悄悄返回旧的那张，也不能新建一张）。"""
+def test_同幂等键不同载荷自动换键新建提案(client, book, subjects, proposal_token):
+    """同键不同载荷 ⇒ 按新内容自动换键新建一张（2026-12-25 起不再硬拒）。
+
+    从前这里报冲突、叫 agent「换一个键」；笨 agent 不换键会原地重试到轮次
+    耗尽。现在服务端替它换键，并在回执里点名旧键、新键与旧提案状态 ——
+    既不能悄悄返回旧的那张，也不能每重试一次就多落一张。
+    """
     body = _payload(book, subjects)
-    call_tool(client, proposal_token, "propose_voucher_changes", body)
+    _, first = call_tool(client, proposal_token, "propose_voucher_changes", body)
+    old_id = first["proposal"]["id"]
 
     changed = dict(body)
     changed["operations"] = [{
@@ -349,7 +355,13 @@ def test_同幂等键不同载荷报冲突(client, book, subjects, proposal_toke
     status, payload = call_tool(client, proposal_token,
                                 "propose_voucher_changes", changed)
     assert status == 200, status
-    assert _error(payload)["code"] in ("bad_request", "constraint_violation"), payload
+    assert not (payload or {}).get("error"), payload
+    assert payload["proposal"]["id"] != old_id, "同键异内容仍拿回了旧提案"
+    new_key = payload["proposal"]["idempotency_key"]
+    assert new_key != body["idempotency_key"]
+    head = payload["notes"][0]
+    assert body["idempotency_key"] in head and new_key in head, head
+    assert "不要再用旧键" in head, head
 
 
 def test_多余字段被拒绝(client, book, subjects, proposal_token):

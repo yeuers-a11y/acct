@@ -36,6 +36,15 @@ class ProposalView(_Row):
     """
 
     id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
+    idempotency_key: str = Field(
+        default="", description="这张提案占用的幂等键：同键同内容重试会回到本张；"
+                                 "同键异内容时服务端会自动换一把新键（见 rekeyed_from）")
+    rekeyed_from: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="仅在「你传的幂等键已用于另一份内容不同的提案、服务端已自动换键」时出现："
+                    "{idempotency_key(你传的旧键), proposal_id(旧提案号), status(旧提案当前状态), "
+                    "can_confirm, new_idempotency_key(以后重试请用的新键), created_new_proposal}。"
+                    "不要再拿旧键重试")
     book_id: int = Field(default=0, description="账套 id")
     book_name: str = Field(default="", description="账套名")
     company_name: str = Field(
@@ -94,6 +103,8 @@ class ProposalView(_Row):
         data = handler(self)
         if not data.get("order_warnings"):
             data.pop("order_warnings", None)
+        if data.get("rekeyed_from") is None:
+            data.pop("rekeyed_from", None)
         return data
 
 class ProposalSummary(_Row):

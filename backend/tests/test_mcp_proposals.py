@@ -831,16 +831,30 @@ def test_same_key_same_payload_is_idempotent(db, book, subjects, admin_user):
     assert len(_rows(db, McpProposal)) == 1
 
 
-def test_same_key_different_payload_conflicts(db, book, subjects, admin_user):
+def test_same_key_different_payload_auto_rekeys(db, book, subjects, admin_user):
+    """同键不同载荷自 2026-12-25 起不再硬拒，而是按新内容自动换键新建提案。"""
     token = _token(db, admin_user)
     principal = _principal(token, admin_user)
-    _proposal(db, principal, _payload(book, subjects, key="same-key"))
+    first = _proposal(db, principal, _payload(book, subjects, key="same-key"))
 
     changed = _payload(book, subjects, key="same-key", operations=[
         _create_op(subjects, debit="200.00", credit="200.00")])
-    with pytest.raises(McpBadRequest):
-        _proposal(db, principal, changed)
-    assert len(_rows(db, McpProposal)) == 1
+    second = _proposal(db, principal, changed)
+
+    assert second["id"] != first["id"]
+    assert second["idempotency_key"] != "same-key"
+    info = second.get("rekeyed_from")
+    assert info and info["idempotency_key"] == "same-key", info
+    assert info["proposal_id"] == first["id"], info
+    assert info["new_idempotency_key"] == second["idempotency_key"], info
+    assert info["created_new_proposal"] is True, info
+    assert len(_rows(db, McpProposal)) == 2
+
+    # 仍拿旧键 + 新内容重试：命中同一张新提案，不重复落第三张。
+    third = _proposal(db, principal, changed)
+    assert third["id"] == second["id"]
+    assert third["rekeyed_from"]["created_new_proposal"] is False
+    assert len(_rows(db, McpProposal)) == 2
 
 
 # --------------------------------------------------------------------- 执行
