@@ -33,7 +33,7 @@ from app.mcp.tools.base import (AGENT_ANSWER_GUIDE, ANSWER_GUIDE_HOST,
                                 ANSWER_GUIDE_SEP, add_readonly_tool)
 
 
-#: MCP v2 工具清单（15 只读 + 5 写入 = 20 工具；与 ``test_mcp_guardrails.py`` 一致）。
+#: MCP v2 工具清单（15 只读 + 6 写入 = 21 工具；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
     "global_search",
     "list_books", "get_book_overview", "find_subjects", "search_vouchers",
@@ -41,7 +41,7 @@ EXPECTED_TOOLS = {
     "get_fund_line", "get_shared_card_links",
     "income_expense_trend", "render_report", "get_report_design",
     "get_change_proposal", "read_artifact", "batch_query",
-    "update_book_notes", "manage_shared_card_links",
+    "update_book_notes", "manage_shared_card_links", "manage_invoice_voucher_links",
     "modify_report", "propose_voucher_changes", "propose_accounting_changes",
 }
 
@@ -71,6 +71,15 @@ REPORT_REQUIRED = {
     "get_report_design": ["结构", "structure_digest"],
     "modify_report": ["不需要二次审批", "get_report_design", "formulas_shifted",
                       "不幂等", "按 0 处理", "references_dropped"],
+}
+
+#: 发票关联凭证工具的说明里**必须出现**的几件事：当场落库不需要二次审批、
+#: 不改凭证分录、系统生成/结转凭证不能关联、先核对金额/摘要。
+INVOICE_LINK_REQUIRED = {
+    "manage_invoice_voucher_links": [
+        "不需要二次审批", "不改凭证分录", "source=INVOICE", "结转损益",
+        "voucher_id", "不自动校验金额",
+    ],
 }
 
 #: 有效说明的字数下限。
@@ -276,6 +285,16 @@ def test_报表工具的说明说清了直接落库与先读结构(tools):
             assert keyword in text, (
                 f"报表工具 {tool_name} 的说明里没有「{keyword}」—— "
                 f"agent 会说错话或改错表。当前说明：{text}")
+
+
+def test_发票关联凭证工具的说明说清了直接落库与边界(tools):
+    """丢了这几句，agent 会说「等你确认」，或把系统生成凭证当成可关联对象。"""
+    descriptions = {t.name: _effective(t.description or "") for t in tools}
+    for tool_name, keywords in INVOICE_LINK_REQUIRED.items():
+        text = descriptions[tool_name]
+        for keyword in keywords:
+            assert keyword in text, (
+                f"工具 {tool_name} 的说明里没有「{keyword}」—— 当前说明：{text}")
 
 
 def test_服务说明不再声称没有任何写能力(tools):

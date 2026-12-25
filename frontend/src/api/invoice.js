@@ -121,6 +121,19 @@ export const getOriginal = (bookId, recordId) =>
   http.get(`/books/${bookId}/invoices/records/${recordId}/original`, { skipCache: true }).then(r => r.data)
 
 /**
+ * 把一张未入账的发票关联到已存在的凭证（手工录的凭证，不是按发票生成的）。
+ * 关联后这张发票按已入账对待，不再生成新凭证。
+ */
+export const linkRecordVoucher = (bookId, recordId, voucherId) =>
+  http.post(`/books/${bookId}/invoices/records/${recordId}/voucher`,
+    { voucher_id: voucherId }).then(r => r.data)
+
+/** 取消发票与已有凭证的关联，把它放回「可生成」。 */
+export const unlinkRecordVoucher = (bookId, recordId) =>
+  http.delete(`/books/${bookId}/invoices/records/${recordId}/voucher`).then(r => r.data)
+
+
+/**
  * 导出这一批**还没入账**的发票明细（未入账、异常、可能重复记账、已忽略）。
  *
  * 走带鉴权的下载：token 存在 localStorage、由 axios 拦截器注入请求头，

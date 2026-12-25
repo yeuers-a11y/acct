@@ -454,6 +454,8 @@ def _human_caliber(payload: dict[str, Any], tool: str) -> str:
         return "共享卡核对组"
     if tool == "manage_shared_card_links":
         return "共享卡核对操作"
+    if tool == "manage_invoice_voucher_links":
+        return "发票关联凭证操作"
     if tool == "income_expense_trend":
         return "收支趋势·不含结转"
     if tool == "render_report":

@@ -91,7 +91,7 @@ def test_服务说明里的工具数与注册表一致():
                           "mcp_sharedcard_writes_enabled": True,
                           "mcp_write_proposals_enabled": True,
                           "mcp_accounting_proposals_enabled": True},
-     frozenset({"modify_report"})),
+     frozenset({"modify_report", "manage_invoice_voucher_links"})),
 ])
 def test_写工具隐藏规则(monkeypatch, readonly_account, kill, hide, flags, expected):
     monkeypatch.setattr(settings, "mcp_proposals_kill_switch", kill)

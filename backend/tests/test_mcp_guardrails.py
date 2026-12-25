@@ -12,7 +12,7 @@
   写路径（用户 2026-11-19 定的）。它必须走服务层那一份实现（校验、审计
   快照、公式引用改写都只一份），不许自己另写一遍。
 
-**MCP 工具分类（共 20 个）**：
+**MCP 工具分类（共 21 个）**：
 
 * **查询与只读工具（15 个）**：只读、幂等；
 * **提案与回执工具（3 个）**：凭证提案写待审元数据；账务动作按服务端密码策略，
@@ -22,11 +22,13 @@
   **直接改业务数据**，注解标成「非只读 + 破坏性 + 不幂等」；
 * **共享卡对账关联工具（1 个）**：``manage_shared_card_links``（``action="link"|"unlink"``），
   写/删核对记录，不动凭证与账面数字；
-* **账套口径备忘工具（1 个）**：``update_book_notes`` 写 ``book.accounting_notes`` 元数据。
+* **账套口径备忘工具（1 个）**：``update_book_notes`` 写 ``book.accounting_notes`` 元数据；
+* **发票关联凭证工具（1 个）**：``manage_invoice_voucher_links``（``action="link"|"unlink"``），
+  写发票记录的关联关系，不动凭证分录与金额。
 
 四种形态的断言仍然保留：
 
-1. **白名单**：工具清单**恰好**是当前定义的 20 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是当前定义的 21 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
 2. **词汇**：**除写工具白名单外**，工具名里不出现业务写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
@@ -89,10 +91,19 @@ LINK_TOOLS = {"manage_shared_card_links"}
 #: 账套口径备忘工具：写的是 AI 自维护的 ``book.accounting_notes`` 元数据，不动账务数字。
 BOOK_NOTES_TOOLS = {"update_book_notes"}
 
-EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS | LINK_TOOLS | BOOK_NOTES_TOOLS
+#: 发票关联凭证工具：写发票记录的 voucher_id/状态，不动凭证分录与金额。
+INVOICE_LINK_TOOLS = {"manage_invoice_voucher_links"}
+
+EXPECTED_TOOLS = (
+    QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS | LINK_TOOLS
+    | BOOK_NOTES_TOOLS | INVOICE_LINK_TOOLS
+)
 
 #: **直接写业务数据/元数据**的工具。
-WRITE_TOOLS = {"modify_report", "manage_shared_card_links", "update_book_notes"}
+WRITE_TOOLS = {
+    "modify_report", "manage_shared_card_links", "update_book_notes",
+    "manage_invoice_voucher_links",
+}
 
 #: 业务写入动词。出现在**工具名**里就是写工具。
 #:
@@ -157,8 +168,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那二十个():
-    """工具清单**恰好**等于 15 只读 + 5 写入 = 20 个。
+def test_工具清单恰好是计划定的那二十一个():
+    """工具清单**恰好**等于 15 只读 + 6 写入 = 21 个。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。

@@ -57,6 +57,10 @@ class McpToken(Base, TimestampMixin):
     ``unlink_shared_card_vouchers``）：开关
     ``mcp_sharedcard_writes_enabled``、同一道 ``require_write_capability``；
     它写的是插件的核对记录，不是凭证、不动账上的数。
+
+    **发票关联已有凭证同理**（``manage_invoice_voucher_links``）：开关
+    ``mcp_invoice_writes_enabled``、同一道 ``require_write_capability``；
+    写的是发票记录的关联关系与状态，不动凭证分录与金额。
     """
 
     __tablename__ = "mcp_token"

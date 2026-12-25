@@ -482,7 +482,7 @@ def test_mcp_resources_and_templates_e2e(client, auth, db, admin_user):
 
 def test_v2_schema_and_instructions_budget():
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 20
+    assert len(tools) == 21
 
     inst_bytes = len(INSTRUCTIONS.encode("utf-8"))
     desc_bytes = sum(len((t.description or "").encode("utf-8")) for t in tools)

@@ -212,6 +212,27 @@ class ManageSharedCardLinksResult(McpResult):
         return data
 
 
+class InvoiceVoucherLinkResult(McpResult):
+    """``manage_invoice_voucher_links`` 统一出参（action=link|unlink）。"""
+
+    ok: bool = Field(default=True, description="操作是否成功写入（当场生效，无需二次确认）")
+    action: str = Field(description="执行的动作：link（关联已有凭证）或 unlink（取消关联）")
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    invoice_id: int = Field(description="发票记录 id")
+    invoice_no: str = Field(default="", description="发票号码")
+    invoice_status: str = Field(
+        description="操作后的发票状态：COMMITTED（已入账）或 READY（可生成）")
+    linked: bool = Field(description="操作后这张发票是否关联着凭证")
+    voucher_id: Optional[int] = Field(
+        default=None, description="涉及的凭证 id（link=关联到的凭证；unlink=被取消关联的凭证）")
+    voucher_no: str = Field(
+        default="", description="涉及的凭证号（link=关联到的凭证；unlink=被取消关联的凭证）")
+    voucher_date: str = Field(default="", description="涉及的凭证日期 YYYY-MM-DD")
+    voucher_source: str = Field(
+        default="", description="涉及的凭证来源：MANUAL / IMPORT / INVOICE / CARRY_FORWARD")
+
+
 class ArtifactSliceResult(McpResult):
     """``read_artifact`` 出参：让 AI Agent 直接分页、过滤、投影已落盘的大结果文件。"""
 

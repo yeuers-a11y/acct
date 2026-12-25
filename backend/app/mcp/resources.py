@@ -78,6 +78,7 @@ CALIBER_GUIDE_MD = """\
 * **幂等键（`idempotency_key`）**：网络重试复用同一键防重复落库；若提案已过期/失效/驳回，同键重试仍返回死提案，重新提交必须换一把新键。
 * **`modify_report`**：直接落库无二次审批；改前先读 `get_report_design` 获取行/列号与 `structure_digest`（填入 `expected_digests` 防并发覆盖）；内置模板首次修改会自动写时复制为账套副本（`forked=true`）。
 * **`update_book_notes`**：直接更新账套长期口径备忘（≤1000 字），不动账务数据；先读原值合并后写回并传 `expected_previous`。
+* **`manage_invoice_voucher_links(action="link"|"unlink")`**：把未入账发票关联到已存在的手工/导入凭证，或取消关联；当场落库、不需要二次审批，不改凭证分录与金额。关联后发票按已入账对待、不再参与自动生成凭证；系统按发票生成的凭证与结转损益凭证不能再关联，按发票生成的凭证也不能单独取消关联（应改删凭证）。先用 `global_search(scopes=["invoices"])` 拿 `invoice_id` 与当前关联状态、用 `search_vouchers` 拿 `voucher_id`，核对金额/摘要后再调用。
 
 ## 5. `coverage` 与大结果 `artifact`
 

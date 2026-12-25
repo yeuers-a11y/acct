@@ -793,6 +793,17 @@ class Settings(BaseSettings):
     # 紧急总开关 ``mcp_proposals_kill_switch`` 同样管这里。
     mcp_sharedcard_writes_enabled: bool = False
 
+    # 发票关联已有凭证（``manage_invoice_voucher_links``：把未入账发票关联到
+    # 已存在的手工/导入凭证，或取消关联）的功能开关。**默认关**，与其它写开关
+    # 分开：打开它只代表「能改发票与凭证的关联关系」，不会顺带打开改报表、
+    # 改账或共享卡核对关联的入口。
+    #
+    # 关联写的是 ``invoice_record.voucher_id`` 与状态，不动凭证分录与金额；
+    # 但关联后这张发票按已入账对待、不再参与发票生成凭证，仍是直接写业务数据、
+    # 不需要二次审批的路径，沿用「新写路径默认关闭、显式灰度」。
+    # 紧急总开关 ``mcp_proposals_kill_switch`` 同样管这里。
+    mcp_invoice_writes_enabled: bool = False
+
     # tools/list 是否按当前写入开关隐藏未开启的写工具（默认开，减少无关写工具 Schema 体积；
     # 全局只读账号无论此开关如何，都会在 tools/list 中自动隐藏写工具）。
     mcp_hide_disabled_tools: bool = True

@@ -199,7 +199,7 @@
               <template #default="{ row }"><el-tag size="small" :type="batchType(row.status)">{{ batchText(row.status) }}</el-tag></template>
             </el-table-column>
             <el-table-column prop="total" label="发票" width="75" align="center" />
-            <el-table-column prop="committed_count" label="已生成凭证" width="105" align="center" />
+            <el-table-column prop="committed_count" label="已入账" width="105" align="center" />
             <el-table-column prop="message" label="备注" min-width="220" show-overflow-tooltip />
           </el-table>
         </el-card>
@@ -545,6 +545,9 @@
                       去掉标签后按钮组自己右对齐，位置比原来更靠边。
                     -->
                     <el-form-item class="row-actions">
+                      <!-- 手工先记了账、后来才补传的发票：关联到已有凭证，不再生成重复凭证 -->
+                      <el-button size="small" :disabled="!store.canWrite || batchMutationBusy"
+                                 @click="openLink(row)">关联凭证</el-button>
                       <el-button size="small" :disabled="!store.canWrite || batchMutationBusy"
                                  :loading="ignoringId === row.id" @click="toggleIgnored(row)">忽略这张</el-button>
                       <!--
@@ -559,6 +562,20 @@
                       >重新解析</el-button>
                     </el-form-item>
                   </el-form>
+                </div>
+                <!-- 已入账的发票：说清楚挂的是哪张凭证；手工关联的可以取消关联 -->
+                <div v-if="isCommitted(row) && row.voucher_id" class="linked-voucher">
+                  <span>
+                    {{ row.voucher_source === 'INVOICE' ? '已生成凭证' : '已关联凭证' }}：
+                    <strong>{{ row.voucher_no || ('#' + row.voucher_id) }}</strong>
+                  </span>
+                  <el-button
+                    v-if="row.voucher_source !== 'INVOICE'"
+                    link type="danger" size="small"
+                    :loading="unlinkingId === row.id"
+                    :disabled="!store.canWrite || batchMutationBusy"
+                    @click="unlinkVoucher(row)"
+                  >取消关联</el-button>
                 </div>
                 <!--
                   结算科目的来源说明：命中了哪条流水、命中的是哪个账户，
@@ -791,6 +808,14 @@
       </template>
     </el-dialog>
 
+    <!-- 关联已有凭证（手工录的凭证）：批次页与检索页共用同一个弹窗 -->
+    <InvoiceVoucherLinkDialog
+      v-model="linkVisible"
+      :book-id="store.bookId"
+      :invoice="linkTarget"
+      @linked="onLinked"
+    />
+
     <!-- 新建科目复用科目表页那个弹窗：选上级、编码按规则接号、类别方向跟上级走 -->
     <SubjectFormDialog v-model="quickSubjectVisible" :tree="subjectTree" :year="subjectYear"
                        :preset-name="quickSubjectPreset" @saved="onQuickSubjectSaved" />
@@ -798,12 +823,14 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
 import * as invoiceApi from '@/api/invoice'
 import * as subjectApi from '@/api/subject'
 import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
+const InvoiceVoucherLinkDialog = defineAsyncComponent(
+  () => import('@/components/InvoiceVoucherLinkDialog.vue'))
 import {
   DEFAULT_UPLOAD_LIMITS, DUPLICATE_WARNING_LABEL, duplicateWarningCount, duplicateWarningMatches,
   duplicateWarningText, filesFromDataTransfer, humanBytes, invoiceStatusTag, invoiceStatusText,
@@ -849,6 +876,11 @@ const reparsingId = ref(null)
 const ignoringId = ref(null)
 // 正在保存「入账时间」的那一行。用来挡重复点击（一行只让改一次）。
 const savingDateId = ref(null)
+// 正在取消「发票—已有凭证」关联的那一行。
+const unlinkingId = ref(null)
+// 关联已有凭证弹窗
+const linkVisible = ref(false)
+const linkTarget = ref(null)
 const batchMutationBusy = computed(() => (
   committing.value
   || discarding.value
@@ -856,6 +888,7 @@ const batchMutationBusy = computed(() => (
   || ignoringId.value !== null
   || reparsingId.value !== null
   || savingDateId.value !== null
+  || unlinkingId.value !== null
 ))
 const savingRule = ref(false)
 const deletingRuleId = ref(null)
@@ -1261,6 +1294,57 @@ async function saveBookDate(row) {
     if (savingDateId.value === row.id) savingDateId.value = null
   }
 }
+// ---- 关联已有凭证 --------------------------------------------------------
+function openLink(row) {
+  if (!store.canWrite || batchMutationBusy.value) return
+  linkTarget.value = row
+  linkVisible.value = true
+}
+
+/** 关联成功后整批重新取一次：这一张变成已入账，批次的计数与按钮都要跟着变。 */
+async function onLinked(result) {
+  linkVisible.value = false
+  const bookId = store.bookId
+  const batchId = batch.value?.id
+  if (!bookId || !batchId) return
+  try {
+    const updated = await invoiceApi.getBatch(bookId, batchId)
+    if (store.bookId === bookId && batch.value?.id === batchId) mergeBatchPayload(updated)
+  } catch {
+    ElMessage.warning(`已关联到凭证 ${result.voucher_no}，但批次刷新失败；请刷新页面后查看最新状态`)
+  }
+}
+
+async function unlinkVoucher(row) {
+  if (!store.canWrite || batchMutationBusy.value || !batch.value?.id) return
+  try {
+    await ElMessageBox.confirm(
+      `取消后这张发票回到「可生成」，可以重新生成凭证。确认取消与凭证 ${row.voucher_no || ''} 的关联？`,
+      '取消关联',
+      { type: 'warning', confirmButtonText: '取消关联', cancelButtonText: '再想想' },
+    )
+  } catch {
+    return
+  }
+  const bookId = store.bookId
+  const batchId = batch.value.id
+  unlinkingId.value = row.id
+  let unlinked = false
+  try {
+    await invoiceApi.unlinkRecordVoucher(bookId, row.id)
+    unlinked = true
+    const updated = await invoiceApi.getBatch(bookId, batchId)
+    if (store.bookId !== bookId || batch.value?.id !== batchId) return
+    mergeBatchPayload(updated)
+    ElMessage.success('已取消关联，发票回到「可生成」')
+  } catch {
+    // 取消失败时请求拦截器已按后端 detail 弹过；成功但刷新失败要单独说
+    if (unlinked) ElMessage.warning('已取消关联，但批次刷新失败；请刷新页面后查看最新状态')
+  } finally {
+    if (unlinkingId.value === row.id) unlinkingId.value = null
+  }
+}
+
 function setInvoiceType(row, value) {
   if (batchMutationBusy.value) return
   ensureOverride(row).invoice_type = value
@@ -2224,6 +2308,8 @@ onBeforeUnmount(() => {
    发票的操作，不是跟「发票类型 / 税额 / 结算科目」并列的一项。 */
 .detail-toolbar :deep(.el-form-item.row-actions) { margin-left: auto; margin-right: 0; }
 .detail-toolbar :deep(.el-form-item.row-actions .el-form-item__content) { gap: 8px; }
+.linked-voucher { display: flex; align-items: center; gap: 10px; padding: 6px 0 8px; color: #475467; font-size: 12.5px; }
+.linked-voucher strong { color: #1f2329; font-variant-numeric: tabular-nums; }
 .invoice-errors { margin: 10px 0; padding: 8px 10px; border-left: 3px solid #d93025; background: #fff5f4; color: #b42318; font-size: 12px; line-height: 1.8; }
 .line-table { margin-top: 8px; }
 /* 被忽略的发票摊出来的票面明细。见上面的说明：为什么不用 el-table。 */

@@ -145,11 +145,11 @@ def test_opt04_profit_mismatch_uses_parent_topology(db, book, make_voucher):
 
 
 def test_opt05_list_tools_dynamic_filtering(monkeypatch, principal):
-    """OPT-05: 全局只读账号自动隐藏写工具；开启 mcp_hide_disabled_tools 按开关过滤；单测直调仍见 20 个。"""
-    # 1) 无 HTTP 请求上下文：保持全量 20 个（15 只读 + 5 写入）
-    assert len(asyncio.run(mcp_server.list_tools())) == 20
+    """OPT-05: 全局只读账号自动隐藏写工具；开启 mcp_hide_disabled_tools 按开关过滤；单测直调仍见 21 个。"""
+    # 1) 无 HTTP 请求上下文：保持全量 21 个（15 只读 + 6 写入）
+    assert len(asyncio.run(mcp_server.list_tools())) == 21
 
-    # 2) 全局只读账号：自动隐藏 5 个写工具
+    # 2) 全局只读账号：自动隐藏 6 个写工具
     tok = _CURRENT_REQUEST_CAP.set({"principal": principal, "is_readonly_all_books": True})
     try:
         ro_names = {t.name for t in asyncio.run(mcp_server.list_tools())}
@@ -165,6 +165,7 @@ def test_opt05_list_tools_dynamic_filtering(monkeypatch, principal):
     monkeypatch.setattr(settings, "mcp_accounting_proposals_enabled", False)
     monkeypatch.setattr(settings, "mcp_report_writes_enabled", False)
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
+    monkeypatch.setattr(settings, "mcp_invoice_writes_enabled", False)
     tok = _CURRENT_REQUEST_CAP.set({"principal": principal, "is_readonly_all_books": False})
     try:
         filtered_names = {t.name for t in asyncio.run(mcp_server.list_tools())}
@@ -175,6 +176,7 @@ def test_opt05_list_tools_dynamic_filtering(monkeypatch, principal):
     assert "propose_accounting_changes" not in filtered_names
     assert "modify_report" not in filtered_names
     assert "manage_shared_card_links" not in filtered_names
+    assert "manage_invoice_voucher_links" not in filtered_names
 
 
 def test_opt07_maybe_spill_columnar_and_fast_convergence(monkeypatch, tmp_path):

@@ -62,8 +62,13 @@ def lock_batches_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> None:
         ).all())
 
 
-def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int:
-    """把「由这些凭证生成出来的发票记录」放回可生成，返回放掉了几张。
+def release_records(
+    db: Session,
+    records: Iterable[InvoiceRecord],
+    *,
+    batch_message: str | None = None,
+) -> int:
+    """把给定的发票记录放回「可生成」，返回放掉了几张。
 
     放掉的动作有三件，缺一不可：
 
@@ -79,24 +84,11 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
     少了一张就该少一；一张都不剩时批次回到「待确认」—— 那一栏写着「已生成」，
     而实际上一个凭证都没了。
     """
-    ids = [int(v) for v in voucher_ids if v]
-    if not ids:
+    rows = list(records)
+    if not rows:
         return 0
-    records = db.scalars(
-        select(InvoiceRecord)
-        .options(load_only(
-            InvoiceRecord.id,
-            InvoiceRecord.batch_id,
-            InvoiceRecord.status,
-            InvoiceRecord.voucher_id,
-        ))
-        .where(InvoiceRecord.voucher_id.in_(ids))
-    ).all()
-    if not records:
-        return 0
-
     released_per_batch: dict[int, int] = {}
-    for record in records:
+    for record in rows:
         record.status = "READY"
         record.voucher_id = None
         released_per_batch[record.batch_id] = released_per_batch.get(record.batch_id, 0) + 1
@@ -110,7 +102,7 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
     # 可生成时若还占着那条流水，重算时反而认不回自己。
     from app.bankstatement import matching
 
-    matching.release_claims(db, [record.id for record in records])
+    matching.release_claims(db, [record.id for record in rows])
 
     batch_ids = list(released_per_batch)
     remaining_by_batch = dict(db.execute(
@@ -132,5 +124,27 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
         batch.committed_count = remaining
         if not remaining and batch.status == "COMMITTED":
             batch.status = "PENDING"
-            batch.message = "凭证已删除，可以重新生成"
-    return len(records)
+            batch.message = batch_message or "凭证已删除，可以重新生成"
+    return len(rows)
+
+
+def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int:
+    """把「由这些凭证生成出来的发票记录」放回可生成，返回放掉了几张。
+
+    凭证删除路径（``app.accounting.vouchers``）调用：先按凭证找到关联的发票
+    记录，再交给 :func:`release_records` 统一放回。
+    """
+    ids = [int(v) for v in voucher_ids if v]
+    if not ids:
+        return 0
+    records = db.scalars(
+        select(InvoiceRecord)
+        .options(load_only(
+            InvoiceRecord.id,
+            InvoiceRecord.batch_id,
+            InvoiceRecord.status,
+            InvoiceRecord.voucher_id,
+        ))
+        .where(InvoiceRecord.voucher_id.in_(ids))
+    ).all()
+    return release_records(db, records)

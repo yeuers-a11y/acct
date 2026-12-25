@@ -388,6 +388,12 @@ class InvoiceIgnoreIn(BaseModel):
     overrides: dict[str, dict] = Field(default_factory=dict)
 
 
+class InvoiceVoucherLinkIn(BaseModel):
+    """把一张发票关联到一张已存在的凭证。"""
+
+    voucher_id: DbId
+
+
 # ---- 流水对账 ----
 class BankStatementRowSubjectIn(BaseModel):
     """一行流水上的**一个**对方科目。

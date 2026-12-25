@@ -119,7 +119,8 @@ def _text(value: Any) -> str:
 
 
 def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
-               voucher_no: str, batch_filename: str) -> dict[str, Any]:
+               voucher_no: str, batch_filename: str,
+               voucher_source: str = "") -> dict[str, Any]:
     """一条检索结果。**只带检索页要显示的东西**。
 
     不复用 ``service.serialize_record``：那个是批次预览用的，一条里带着整份
@@ -158,6 +159,7 @@ def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
         "total_incl_tax": _text(meta.get("total_incl_tax")),
         "voucher_id": record.voucher_id,
         "voucher_no": voucher_no,
+        "voucher_source": voucher_source,
         "items": items,
     }
 
@@ -275,13 +277,16 @@ def search_records(
 
     # 凭证号与批次名一次取好：逐条查就是每页几百次数据库往返
     # （与 vouchers 那边「科目一次取好」同一个道理）。
-    vouchers: dict[int, str] = {}
+    vouchers: dict[int, tuple[str, str]] = {}
     voucher_ids = {row.voucher_id for row in records if row.voucher_id}
     if voucher_ids:
-        vouchers = dict(db.execute(
-            select(Voucher.id, Voucher.voucher_no)
-            .where(Voucher.id.in_(voucher_ids))
-        ).all())
+        vouchers = {
+            voucher_id: (voucher_no or "", source or "")
+            for voucher_id, voucher_no, source in db.execute(
+                select(Voucher.id, Voucher.voucher_no, Voucher.source)
+                .where(Voucher.id.in_(voucher_ids))
+            ).all()
+        }
     batch_ids = {row.batch_id for row in records}
     batch_names = dict(db.execute(
         select(InvoiceBatch.id, InvoiceBatch.filename)
@@ -294,8 +299,9 @@ def search_records(
         "page": page,
         "page_size": page_size,
         "items": [
-            _serialize(row, subjects, vouchers.get(row.voucher_id, ""),
-                       batch_names.get(row.batch_id, ""))
+            _serialize(row, subjects, vouchers.get(row.voucher_id, ("", ""))[0],
+                       batch_names.get(row.batch_id, ""),
+                       vouchers.get(row.voucher_id, ("", ""))[1])
             for row in records
         ],
     }

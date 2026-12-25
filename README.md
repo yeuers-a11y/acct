@@ -359,7 +359,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 导入与发票 | `IMPORT_MAX_BYTES`、`IMPORT_MAX_VOUCHERS`、`INVOICE_STORAGE_DIR`、`INVOICE_OCR_*` |
 | 通知与 MFA | `SMTP_*`、`NOTIFY_*`、`ADMIN_MFA_*` |
 | 备份 | `OSS_*`、`BACKUP_ENABLED`、`BACKUP_KEEP_DAILY_DAYS`、`BACKUP_KEEP_WEEKLY_DAYS` |
-| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_ACCOUNTING_PROPOSALS_ENABLED`、`MCP_REPORT_WRITES_ENABLED`、`MCP_REVIEW_BASE_URL` |
+| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_ACCOUNTING_PROPOSALS_ENABLED`、`MCP_REPORT_WRITES_ENABLED`、`MCP_SHAREDCARD_WRITES_ENABLED`、`MCP_INVOICE_WRITES_ENABLED`、`MCP_REVIEW_BASE_URL` |
 | 跨源（动静分离） | `CORS_ALLOW_ORIGINS`（**默认空 = 不开 CORS**；只有前端与 API 不同源时才配） |
 
 生产环境的配置校验是 **fail-closed**：缺关键项或仍在用默认密钥就拒绝启动。开发环境用 `APP_ENV=dev` 跳过。
@@ -378,7 +378,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | --- | --- |
 | 全局检索 | `global_search`（不指定 `book` / `year` 也能一次跨账套搜索账套名/别名、科目、凭证、银行流水、发票、资金源；支持多词空格分词 AND、纯数字自动按金额定位，默认跳过已收起账套；不计算跨账套合计） |
 | 账套与导航 | `list_books`（支持 `keyword` 模糊搜账套/公司名/别名/备忘，账套较多时自动摘要）、`get_book_overview`（一站式总览：合并上下文、期间/结转/待处理单据与 1002/共享卡资金源清单，支持 `include` 裁剪与 `year` 筛选）、`update_book_notes`（维护长期口径备忘）、`find_subjects`（`book` 可省略跨账套查科目，`include_balance=true` 一次带出期末余额） |
-| 凭证与账簿 | `search_vouchers`（支持 `any_keyword`、`match_abs_amount` 红字绝对值、`years`/`all_years` 显式跨年与 0 命中诊断）、`ledger_balance`（支持 `code_prefixes`、`books` 跨账套、`group_by_period=true` 自动折叠连续零发生段）、`query_ledger_detail`（自动分流：传 `subject_code`/`subject_id` 走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 走多科目月明细与父级小计） |
+| 凭证与账簿 | `search_vouchers`（支持 `any_keyword`、`match_abs_amount` 红字绝对值、`years`/`all_years` 显式跨年与 0 命中诊断）、`ledger_balance`（支持 `code_prefixes`、`books` 跨账套、`group_by_period=true` 自动折叠连续零发生段）、`query_ledger_detail`（自动分流：传 `subject_code`/`subject_id` 走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 走多科目月明细与父级小计）、`manage_invoice_voucher_links`（`action="link"|"unlink"` 把未入账发票关联到已有手工/导入凭证或取消关联，受 `MCP_INVOICE_WRITES_ENABLED` 控制） |
 | 银行与共享卡对账 | `get_fund_line`（普通 1002 银行账户与跨账套共享卡统一入口，支持 `book+subject_code` 免查 `source_id`，`side="bank"|"book"|"both"` 一次返回银行流水、账面分录或双侧原始差额对照）、`get_shared_card_links`（查询已确认人工核对组）、`manage_shared_card_links`（`action="link"|"unlink"` 建立/补流水/合并/撤销核对组，受 `MCP_SHAREDCARD_WRITES_ENABLED` 控制） |
 | 分析与报表 | `income_expense_trend`（支持 `books` 跨账套与同比分析）、`render_report`（支持 `books` 跨账套与严格质量闸）、`get_report_design`（读模板结构与 `structure_digest`）、`modify_report`（直接修改模板属性/行列/公式） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |

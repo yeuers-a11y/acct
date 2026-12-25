@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting.util import money
 from app.api.schemas import (DbId, InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
-                             InvoiceRuleIn, InvoiceRulePatch)
+                             InvoiceRuleIn, InvoiceRulePatch, InvoiceVoucherLinkIn)
 from app.core.accounting_years import ACCOUNTING_YEAR_MAX, ACCOUNTING_YEAR_MIN
 from app.core.config import settings
 from app.core.db import begin_repeatable_read, get_db
@@ -319,6 +319,44 @@ def get_invoice_original(record_id: DbId, request: Request, book: Book = Depends
     if not pages:
         raise HTTPException(404, "发票原件不存在")
     return {"record_id": record_id, "pages": pages}
+
+
+@router.post("/records/{record_id}/voucher")
+def link_invoice_voucher(record_id: DbId, payload: InvoiceVoucherLinkIn, request: Request,
+                         book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                         _link: UserBook = Depends(require_book_write),
+                         user: SysUser = Depends(get_current_user)):
+    """把一张未入账的发票关联到已存在的凭证（手工录的凭证，不是按发票生成的）。"""
+    try:
+        return service.link_record_to_voucher(db, book.id, record_id, payload.voucher_id, user)
+    except service.LinkTargetNotFound as exc:
+        db.rollback()
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+
+
+@router.delete("/records/{record_id}/voucher")
+def unlink_invoice_voucher(record_id: DbId, request: Request,
+                           book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                           _link: UserBook = Depends(require_book_write),
+                           user: SysUser = Depends(get_current_user)):
+    """取消发票与已有凭证的关联，把它放回「可生成」。"""
+    try:
+        return service.unlink_record_from_voucher(db, book.id, record_id, user)
+    except service.LinkTargetNotFound as exc:
+        db.rollback()
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
 
 
 @router.get("/batches")

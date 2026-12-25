@@ -37,6 +37,7 @@ from app.models import (
     InvoiceRule,
     Subject,
     SysUser,
+    Voucher,
 )
 
 logger = logging.getLogger("cwq")
@@ -57,6 +58,10 @@ class ConfigVersionConflict(ValueError):
     单独一个类型是为了让接口层能翻成 **409**（冲突）而不是 400：
     用户发来的内容本身没问题，只是它基于的那份配置已经过期了。
     """
+
+
+class LinkTargetNotFound(ValueError):
+    """关联对象（发票记录或凭证）不在本账套里 —— 接口层翻成 404。"""
 
 
 class BatchConflict(ValueError):
@@ -1985,6 +1990,19 @@ def serialize_records(db: Session, batch: InvoiceBatch, records: list[InvoiceRec
     发票张数无关）换来的是**每次打开都是当下那一刻的账**。
     """
     rows = [serialize_record(record, subjects) for record in records]
+    voucher_ids = {row["voucher_id"] for row in rows if row.get("voucher_id")}
+    vouchers: dict[int, Voucher] = {}
+    if voucher_ids:
+        vouchers = {
+            voucher.id: voucher
+            for voucher in db.scalars(
+                select(Voucher).where(Voucher.id.in_(voucher_ids))
+            ).all()
+        }
+    for row in rows:
+        voucher = vouchers.get(row.get("voucher_id"))
+        row["voucher_no"] = voucher.voucher_no if voucher else ""
+        row["voucher_source"] = voucher.source if voucher else ""
     warnings = duplicate_warnings(db, batch, records)
     for row in rows:
         row["duplicate_warning"] = warnings.get(row["id"])
@@ -2578,6 +2596,137 @@ def set_record_ignored(
     _repreview_record(db, batch, record, {str(record.id): row_override})
     db.commit()
     return _preview_payload(db, batch)
+
+
+def _locked_record_for_link(
+    db: Session, book_id: int, record_id: int,
+) -> tuple[InvoiceBatch, InvoiceRecord]:
+    """按「批次锁 → 记录」的固定顺序取记录，供手工关联/取消关联使用。"""
+    record = db.get(InvoiceRecord, record_id)
+    if record is None or record.book_id != book_id:
+        raise LinkTargetNotFound("发票记录不存在")
+    batch = _lock_batch(db, record.batch_id)
+    current = next((item for item in batch.invoices if item.id == record.id), None)
+    if current is None:
+        raise LinkTargetNotFound("这张发票不在这个批次里")
+    return batch, current
+
+
+def _sync_batch_committed(db: Session, batch: InvoiceBatch) -> None:
+    """关联/取消关联后重算批次的已入账张数与状态。"""
+    db.flush()
+    committed = db.scalar(
+        select(func.count(InvoiceRecord.id)).where(
+            InvoiceRecord.batch_id == batch.id,
+            InvoiceRecord.status == "COMMITTED",
+            InvoiceRecord.voucher_id.is_not(None),
+        )
+    ) or 0
+    batch.committed_count = committed
+    if committed and batch.status in ("PENDING", "REJECTED"):
+        batch.status = "COMMITTED"
+    elif not committed and batch.status == "COMMITTED":
+        batch.status = "PENDING"
+
+
+def link_record_to_voucher(
+    db: Session,
+    book_id: int,
+    record_id: int,
+    voucher_id: int,
+    user: SysUser,
+) -> dict[str, Any]:
+    """把一张未入账的发票关联到**已存在**的凭证上。
+
+    实际入账时可能先手工录了凭证、后补传发票；这张发票不该再生成一张
+    重复凭证，而应把已有凭证作为它的入账依据。关联后这张记录按
+    「已入账」对待（``status=COMMITTED`` 且 ``voucher_id`` 非空），
+    与生成凭证走同一条不变式；取消关联或删除凭证时回到「可生成」。
+    """
+    batch, record = _locked_record_for_link(db, book_id, record_id)
+    if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
+        raise ValueError(f"该批次已是「{batch.status}」状态，不能关联凭证")
+    if record.status == "IGNORED":
+        raise ValueError("这张发票已忽略，请先取消忽略再关联凭证")
+    if record.voucher_id is not None:
+        raise ValueError("这张发票已关联凭证，请先取消关联后再重新关联")
+    voucher = db.scalar(
+        select(Voucher)
+        .where(Voucher.id == voucher_id, Voucher.book_id == book_id)
+        .with_for_update()
+    )
+    if voucher is None:
+        raise LinkTargetNotFound("凭证不存在")
+    if voucher.source == "INVOICE":
+        raise ValueError("这张凭证由系统按发票生成，不能再关联其他发票")
+    if voucher.source == "CARRY_FORWARD":
+        raise ValueError("结转损益凭证不能关联发票")
+    record.status = "COMMITTED"
+    record.voucher_id = voucher.id
+    # 预览时可能替这张票认领过对账单流水；它现在走已有凭证入账，
+    # 流水不该继续被这张未生成凭证的发票占着。
+    from app.bankstatement import matching
+
+    matching.release_claims(db, [record.id])
+    _sync_batch_committed(db, batch)
+    log(
+        db,
+        action="LINK_INVOICE_VOUCHER",
+        entity="invoice_record",
+        entity_id=record.id,
+        user=user,
+        book_id=book_id,
+        detail=f"发票 {record.invoice_no or record.id} 关联到已有凭证 {voucher.voucher_no}",
+        after={"voucher_id": voucher.id, "voucher_no": voucher.voucher_no},
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "record_id": record.id,
+        "status": record.status,
+        "voucher_id": voucher.id,
+        "voucher_no": voucher.voucher_no,
+        "voucher_source": voucher.source,
+    }
+
+
+def unlink_record_from_voucher(
+    db: Session,
+    book_id: int,
+    record_id: int,
+    user: SysUser,
+) -> dict[str, Any]:
+    """取消一张发票与已有凭证的关联，把它放回「可生成」。"""
+    batch, record = _locked_record_for_link(db, book_id, record_id)
+    if record.voucher_id is None:
+        raise ValueError("这张发票没有关联凭证")
+    voucher = db.scalar(
+        select(Voucher)
+        .where(Voucher.id == record.voucher_id, Voucher.book_id == book_id)
+        .with_for_update()
+    )
+    if voucher is not None and voucher.source == "INVOICE":
+        raise ValueError(
+            "这张凭证由系统按发票生成，不能单独取消关联；"
+            "如要撤销，请删除该凭证（发票会自动回到可生成）"
+        )
+    voucher_no = voucher.voucher_no if voucher else ""
+    voucher_id = record.voucher_id
+    from app.invoice.release import release_records
+
+    release_records(db, [record], batch_message="发票已取消关联凭证")
+    log(
+        db,
+        action="UNLINK_INVOICE_VOUCHER",
+        entity="invoice_record",
+        entity_id=record.id,
+        user=user,
+        book_id=book_id,
+        detail=f"发票 {record.invoice_no or record.id} 取消关联凭证 {voucher_no}",
+        before={"voucher_id": voucher_id, "voucher_no": voucher_no},
+    )
+    db.commit()
+    return {"ok": True, "record_id": record.id, "status": record.status, "voucher_id": None}
 
 
 def _repreview_record(db: Session, batch: InvoiceBatch, record: InvoiceRecord,

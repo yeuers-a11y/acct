@@ -16,6 +16,12 @@ export const queryVouchers = (bookId, params) =>
   getLatest('voucher/list', `/books/${bookId}/vouchers`, params)
 export const getVoucher = (bookId, id) => http.get(`/books/${bookId}/vouchers/${id}`).then(r => r.data)
 /**
+ * 关联发票时挑凭证用的列表（独立一把 getLatest 槽位，不抢凭证列表页那趟）。
+ */
+export const queryVouchersForLink = (bookId, params) =>
+  getLatest('voucher/link-picker', `/books/${bookId}/vouchers`, params)
+
+/**
  * 新开一张时预填的凭证号 + 期间最后一张的日期。号码由后端发，和落库同源。
  *
  * **标了 ``silent``**（2026-10-28）：这是**写动作的预填值**，而写动作后端是按

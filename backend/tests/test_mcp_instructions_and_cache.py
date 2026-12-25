@@ -81,7 +81,8 @@ def test_缓存提示一律私有():
 
 def test_HTTP_握手与工具清单按令牌裁剪(client, auth, admin_user, monkeypatch):
     for flag in ("mcp_write_proposals_enabled", "mcp_accounting_proposals_enabled",
-                 "mcp_report_writes_enabled", "mcp_sharedcard_writes_enabled"):
+                 "mcp_report_writes_enabled", "mcp_sharedcard_writes_enabled",
+                 "mcp_invoice_writes_enabled"):
         monkeypatch.setattr(settings, flag, False)
     monkeypatch.setattr(settings, "mcp_proposals_kill_switch", False)
     token = issue(client, auth, admin_user.id, name="说明裁剪 agent")

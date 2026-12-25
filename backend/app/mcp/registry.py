@@ -75,6 +75,7 @@ TOOL_SPECS: dict[str, ToolSpec] = _specs(
     ToolSpec("get_fund_line", ToolKind.READ),
     ToolSpec("get_shared_card_links", ToolKind.READ),
     ToolSpec("manage_shared_card_links", ToolKind.WRITE, "mcp_sharedcard_writes_enabled"),
+    ToolSpec("manage_invoice_voucher_links", ToolKind.WRITE, "mcp_invoice_writes_enabled"),
     ToolSpec("income_expense_trend", ToolKind.READ),
     ToolSpec("render_report", ToolKind.READ),
     ToolSpec("get_report_design", ToolKind.READ),

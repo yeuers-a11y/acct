@@ -77,6 +77,7 @@ _DIRECT_WRITE_PARTS = {
     "modify_report": "`modify_report`（改前先调 `get_report_design` 并带 `expected_digests`；内置模板自动写时复制为本账套副本 `forked=true`）",
     "manage_shared_card_links": "`manage_shared_card_links(action=\"link\"|\"unlink\")`（写核对记录不动凭证，不等额须填 `note` 容缺原因）",
     "update_book_notes": "`update_book_notes`",
+    "manage_invoice_voucher_links": "`manage_invoice_voucher_links(action=\"link\"|\"unlink\")`（把未入账发票关联到已有凭证或取消关联，不改凭证分录；只认本账套手工/导入凭证）",
 }
 
 _NO_WRITE_SECTION = "* 本连接只读：没有可用的写入工具。用户要改账时，请其到系统网页里操作。"

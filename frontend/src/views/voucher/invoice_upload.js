@@ -217,7 +217,7 @@ export function duplicateWarningCount(rows) {
  * （同一个量只允许一个权威实现，见 ARCHITECTURE.md §4.5）。
  */
 export const invoiceStatusText = (v) =>
-  ({ READY: '可生成', REJECTED: '有问题', COMMITTED: '已生成',
+  ({ READY: '可生成', REJECTED: '有问题', COMMITTED: '已入账',
      IGNORED: '已忽略', DISCARDED: '已作废' }[v] || v)
 
 export const invoiceStatusTag = (v) =>

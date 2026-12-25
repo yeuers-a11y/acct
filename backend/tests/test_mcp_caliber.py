@@ -347,7 +347,7 @@ def test_工具清单的字段说明与只读注解完整():
     from app.mcp.tools.base import AGENT_ANSWER_GUIDE, ANSWER_GUIDE_HOST
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes"}
-    write_tools = {"modify_report", "manage_shared_card_links", "update_book_notes"}
+    write_tools = {"modify_report", "manage_shared_card_links", "update_book_notes", "manage_invoice_voucher_links"}
     destructive_tools = write_tools | {"propose_accounting_changes"}
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:

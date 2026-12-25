@@ -93,27 +93,43 @@
         <el-table-column label="类型" width="56" align="center">
           <template #default="{ row }">{{ typeText(row.invoice_type) }}</template>
         </el-table-column>
-        <el-table-column prop="counterparty" label="对方单位" width="160" show-overflow-tooltip />
+        <el-table-column prop="counterparty" label="对方单位" width="140" show-overflow-tooltip />
         <el-table-column label="价税合计" width="96" align="right">
           <template #default="{ row }">{{ row.total_incl_tax }}</template>
         </el-table-column>
         <el-table-column label="凭证号" width="72">
           <template #default="{ row }">{{ row.voucher_no || '未入账' }}</template>
         </el-table-column>
-        <el-table-column label="状态" width="76" align="center">
+        <el-table-column label="状态" width="68" align="center">
           <template #default="{ row }">
             <el-tag size="small" :type="statusTag(row.status)">{{ statusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="batch_filename" label="来源批次" min-width="96" show-overflow-tooltip />
+        <el-table-column prop="batch_filename" label="来源批次" min-width="80" show-overflow-tooltip />
         <!--
           「查看」= **看这张票长什么样**（用户 2026-11-01）。
           不是跳去批次页 —— 批次页给的是「这一批有多少张票」，看不出
           「我手里这张是不是它」。这里直接把原件摆出来。
         -->
-        <el-table-column label="操作" width="76" fixed="right">
+        <el-table-column label="操作" width="132" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" :loading="originalId === row.id" @click="showOriginal(row)">查看</el-button>
+            <!--
+              手工录了凭证、后来才传上来的发票：关联到那张已有凭证，
+              不再生成一张重复凭证。系统按发票生成的凭证不给「取消关联」，
+              撤销要走删凭证（删了发票自动回到可生成）。
+            -->
+            <el-button
+              v-if="!row.voucher_id && row.status !== 'IGNORED'"
+              link type="primary"
+              @click="openLink(row)"
+            >关联凭证</el-button>
+            <el-button
+              v-else-if="row.voucher_id && row.voucher_source !== 'INVOICE'"
+              link type="danger"
+              :loading="unlinkingId === row.id"
+              @click="unlinkVoucher(row)"
+            >取消关联</el-button>
           </template>
         </el-table-column>
         <template #empty><span class="muted">没有符合条件的发票</span></template>
@@ -137,6 +153,13 @@
       只给第一页的话，用户看到的半张票反而更看不懂。
       点图片放大（el-image 自带预览），多页之间也能翻。
     -->
+    <InvoiceVoucherLinkDialog
+      v-model="linkVisible"
+      :book-id="store.bookId"
+      :invoice="linkTarget"
+      @linked="onLinked"
+    />
+
     <el-dialog v-model="originalVisible" :title="originalTitle" width="900px" append-to-body>
       <div v-loading="originalLoading" class="original-body">
         <el-image
@@ -166,11 +189,15 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import * as invoiceApi from '@/api/invoice'
 import { invoiceStatusTag, invoiceStatusText } from './invoice_upload'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
+
+const InvoiceVoucherLinkDialog = defineAsyncComponent(
+  () => import('@/components/InvoiceVoucherLinkDialog.vue'))
 
 const store = useSessionStore()
 /**
@@ -262,6 +289,46 @@ async function showOriginal(row) {
       originalLoading.value = false
       originalId.value = null
     }
+  }
+}
+
+// ---- 关联已有凭证 --------------------------------------------------------
+const linkVisible = ref(false)
+const linkTarget = ref(null)
+const unlinkingId = ref(null)
+
+function openLink(row) {
+  linkTarget.value = row
+  linkVisible.value = true
+}
+
+async function onLinked() {
+  linkVisible.value = false
+  await load()
+}
+
+async function unlinkVoucher(row) {
+  if (unlinkingId.value !== null) return
+  try {
+    await ElMessageBox.confirm(
+      `取消后这张发票回到「可生成」，可以重新生成凭证。确认取消与凭证 ${row.voucher_no || ''} 的关联？`,
+      '取消关联',
+      { type: 'warning', confirmButtonText: '取消关联', cancelButtonText: '再想想' },
+    )
+  } catch {
+    return
+  }
+  const bookId = store.bookId
+  unlinkingId.value = row.id
+  try {
+    await invoiceApi.unlinkRecordVoucher(bookId, row.id)
+    if (store.bookId !== bookId) return
+    ElMessage.success('已取消关联，发票回到「可生成」')
+    await load()
+  } catch {
+    // 失败提示由请求拦截器按后端 detail 弹出
+  } finally {
+    if (unlinkingId.value === row.id) unlinkingId.value = null
   }
 }
 

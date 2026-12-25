@@ -72,6 +72,7 @@ def test_真实客户端能握手并拿到完整工具清单(token, book, monkey
     monkeypatch.setattr(settings, "mcp_accounting_proposals_enabled", True)
     monkeypatch.setattr(settings, "mcp_report_writes_enabled", True)
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    monkeypatch.setattr(settings, "mcp_invoice_writes_enabled", True)
 
     init, tools, call = _run_client(
         "http://testserver/api/mcp", token, {"book_id": book.id})
@@ -80,7 +81,7 @@ def test_真实客户端能握手并拿到完整工具清单(token, book, monkey
     assert init.server_info.name
     assert init.protocol_version
 
-    # 工具清单：MCP v2 共 20 工具（15 只读 + 5 写入），一个不多一个不少，每个都有参数 schema
+    # 工具清单：MCP v2 共 21 工具（15 只读 + 6 写入），一个不多一个不少，每个都有参数 schema
     names = {t.name for t in tools.tools}
     assert names == {
         "global_search",
@@ -89,7 +90,7 @@ def test_真实客户端能握手并拿到完整工具清单(token, book, monkey
         "get_fund_line", "get_shared_card_links",
         "income_expense_trend", "render_report", "get_report_design",
         "get_change_proposal", "read_artifact", "batch_query",
-        "update_book_notes", "manage_shared_card_links",
+        "update_book_notes", "manage_shared_card_links", "manage_invoice_voucher_links",
         "modify_report", "propose_voucher_changes", "propose_accounting_changes",
     }
     for tool in tools.tools:

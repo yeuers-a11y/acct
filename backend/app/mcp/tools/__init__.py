@@ -1,4 +1,4 @@
-"""MCP v2 工具包：按业务领域拆分的 12 个精炼模块（共 20 个工具：15 只读 + 5 写入）。
+"""MCP v2 工具包：按业务领域拆分的 13 个精炼模块（共 21 个工具：15 只读 + 6 写入）。
 
 模块划分：
 * ``search``        —— ``global_search``（跨账套全库寻踪）
@@ -9,6 +9,7 @@
 * ``ledger_detail`` —— ``query_ledger_detail``（单科目流水账 + 科目前缀月明细二合一）
 * ``fund_line``     —— ``get_fund_line``（银行侧 + 账面侧 + 双方对账统一入口）
 * ``sharedcard``    —— ``get_shared_card_links`` / ``manage_shared_card_links``
+* ``invoices``      —— ``manage_invoice_voucher_links``（把发票关联到已有凭证/取消关联）
 * ``analysis``      —— ``income_expense_trend`` / ``render_report``
 * ``reports``       —— ``get_report_design`` / ``modify_report``
 * ``proposals``     —— ``propose_voucher_changes`` / ``propose_accounting_changes`` / ``get_change_proposal``
@@ -22,6 +23,7 @@ from app.mcp.tools import (
     books,
     fund_line,
     infra,
+    invoices,
     ledger_detail,
     proposals,
     reports,
@@ -41,6 +43,7 @@ TOOL_MODULES = (
     ledger_detail,
     fund_line,
     sharedcard,
+    invoices,
     analysis,
     reports,
     proposals,
@@ -61,6 +64,7 @@ __all__ = [
     "books",
     "fund_line",
     "infra",
+    "invoices",
     "ledger_detail",
     "proposals",
     "register_all",
