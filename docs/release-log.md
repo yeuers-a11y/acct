@@ -10,6 +10,96 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-25 · 生产机 43.138.178.174（报表设计：公式编辑器 / 双栏样式 / 模板新建复制）`d42020ad78dc`
+
+**上的是什么**：CI 产物（GitHub Actions run `51742451732`，`master` 推送），HEAD
+`d42020ad78dc00f0fb8a5d08bf54abc2b9110235`（线上被替换的是 `7793f9726ee7`）。
+相对上一版的净变更是 7 个文件、+2294/−417：`66981d15` 的前端 5 个文件
+（`ReportView.vue`、`ReportList.vue`、`ReportTemplateDialog.vue`、
+`reportFormulaBuilder.js`、`report_formula_builder.test.mjs`）与
+`d42020ad` 的功能文档章节顺延；`913b7a22` 只是上一趟的发布流水。
+**后端源码、schema、`requirements.lock`、`deploy/` 均未变**（`deploy.sh` 仍为
+`14a1eaed335a`，迁移仍为空操作，停在 `0092_sharedcard_alloc_row_index (head)`）。
+
+**这一趟要解决的事**：内置资产负债表与利润表里常见的年初余额、多科目加减、
+非连续多格加减，此前公式编辑器只支持单科目（仅本期）与两格运算；双栏右栏的
+缩进/加粗/行次/底纹与列宽没有前端入口；空白自定义表表头缺少末尾加列；列表页
+未接通后端已有的新建/复制模板接口。本轮把公式双向解析、列口径默认预填、引用格
+提取、中文摘要与本地口径/语法预检抽离为独立纯模块，并接入画布点选拾取、引用
+高亮、公式/金额视图切换、双栏样式面板、未保存离页保护与新建/复制弹窗。
+**不改后端接口**，既有写锁/画布缩放契约保持；本地预检只作实时提醒，最终合法性
+仍以后端保存校验为准。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| GitHub Actions `51742451732` | **全绿（6/6 job）** | 本次产物即该 run 的 `cwq-deploy-d42020ad78dc00f0fb8a5d08bf54abc2b9110235` |
+| 后端全量 pytest（CI） | **6073 passed / 21 skipped** | 805.05s，不加 `-k` / `-m` |
+| 前端 `node --test`（CI） | **516 pass / 0 fail** | 含本轮新增 18 项公式构建器用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build`（CI） | **通过** | 生产静态构建；入口 `index-q3xnGIG5.js` |
+| 空库跑完整迁移链（CI） | **通过** | `0092_sharedcard_alloc_row_index (head)` |
+| 镜像能构建且迁移文件在镜像里（CI） | **通过** | |
+| 发布脚本沙箱演练（CI） | **通过 365 / 失败 0** | 另 nginx 配置校验 82 通过 / 0 失败 |
+| 架构文档目录锚点与段号契约（CI） | **通过** | |
+| `tools/check-artifact-clean.py` | **通过** | 后端 492 / deploy 52 / 前端 391 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | 本地 `dist-artifacts/release-d42020ad78dc/` 取自 CI artifact |
+| 目标机 `sha256sum -c SHA256SUMS` | **3 个 OK** | `/root/cwq-release-d42020ad78dc/artifact/` |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-d42020ad78dc.log` |
+
+> 本轮**没有**在本地重跑后端/前端全量：产物直接取自 CI run `51742451732`，
+> 该 run 的 6 个 job 全绿，本地只复验了产物校验和、洁净性与投放后的目标机复核。
+
+### 投放与发布
+
+产物取自 CI run `51742451732` 的 artifact `cwq-deploy-d42020ad78dc00f0fb8a5d08bf54abc2b9110235`
+（`gh run download`），落到本地 `dist-artifacts/release-d42020ad78dc/` 后五个文件投放
+`/root/cwq-release-d42020ad78dc/artifact/`；目标机复核校验和通过后，从
+`artifact/cwq-deploy-d42020ad78dc.tar.gz` 解出发布脚本（`deploy.sh` 与现网同版
+`14a1eaed335a`）并由 `setsid` 脱离 SSH 会话执行，四个参数一次给全
+（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` / `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`）。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 15:36:51 | 读取站点级发布参数（API `/api`、静态基址 `https://cdn.xins.live/`） |
+| 15:36:52 | 目标机授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版（`14a1eaed335a`） |
+| 15:36:52 | 备份现网版本到 `.releases/20261225-153652`；锁文件与现网一致，依赖不变 |
+| 15:37:04 | 数据库备份完成（93,883,528 字节）；迁移为空操作，schema 保持 `0092_sharedcard_alloc_row_index (head)` |
+| 15:37:07 | 启动预检通过；socket 判定四项全过（`--fd` / `Requires+After` / socket active / `Listen=127.0.0.1:8000`） |
+| 15:37:07 | 代码切到 `d42020ad78dc`；OSS 静态资源 181 个文件，上传 106 个、跳过 75 个已存在 |
+| 15:37:13 | 边缘缓存校正 181 个带 ACAO、0 个异常（耗时约 28 秒） |
+| 15:37:41 | 前端 `dist -> releases/dist-d42020ad78dc-20261225-153652` |
+| 15:37:46 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 15:37:48 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 56 秒） |
+
+日志 `/root/deploy-d42020ad78dc.log`，退出码 `/root/deploy-d42020ad78dc.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `cwq-api.socket` | `active` / `active`；`NRestarts=0` |
+| `https://acct.xins.live/api/health` | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `d42020ad78dc` |
+| `frontend/dist` 指向 | `releases/dist-d42020ad78dc-20261225-153652` |
+| 入口 JS / CSS（源站 + CDN） | `index-q3xnGIG5.js` / `index-JUbNmAXS.css`；CDN 取回的 JS sha256 与本地/生产文件一致（`3dee1d9853dc…`），`200`、333,971 字节 |
+| 报表相关 chunk（CDN） | `ReportView-DlKFseGK.js`、`ReportList-W0AbEdP_.js`、`report-CpeiNuYY.js`、`reportTemplates-CTlPvakW.js` 及 CSS：CDN sha256 与本地构建逐个一致 |
+| 线上报表 chunk 含本轮文案 | `ReportView-*.js` 命中「列宽 / 未保存 / 行次」；`ReportList-*.js` 命中「新建模板 / 复制模板」 |
+| Alembic 当前版本 | `0092_sharedcard_alloc_row_index (head)` |
+| `POST /api/mcp` | `401`（源站可达、未授权请求被拒） |
+| 重启后日志 | `journalctl -u cwq-api --since "2026-12-25 15:37:40" -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- **没有在真实浏览器里登录点测**这轮新增的公式编辑器、双栏样式面板与新建/复制弹窗；
+  替代证据是 CI 的 516 条前端用例与线上 chunk 与本地构建逐字节一致。首次打开前建议
+  在 `acct.xins.live` 上点一遍内置资产负债表/利润表的公式编辑。
+- 已打开着的浏览器窗口要刷新一次，旧 chunk 会 404。
+- 本次未在本地重跑后端/前端全量、`docker build`、`test_deploy.sh` —— 它们由 CI 同一
+  提交的 run `51742451732` 覆盖（6/6 全绿）。
+
+---
+
 ## 2026-12-24 · 生产机 43.138.178.174（备份告警写出失败原因）`7793f9726ee7`
 
 **上的是什么**：宿主整包，HEAD `7793f9726ee76846836cd65e82589cc2b7b2739a`（线上被替换的是 `3ca8c91a2b08`）。
