@@ -10,6 +10,75 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-25 · 生产机 43.138.178.174（MCP 提案同键异内容自动换键兜底）`75e3f6d47a34`
+
+**上的是什么**：本地产物（按 CI 逐字打包命令在本地出），HEAD
+`75e3f6d47a34c4eb210a98f47abcb42ccc9745ef`（线上被替换的是 `84ecd826b98d`）。
+12 个文件：后端提案领域层 `mcp_proposals.py` / `mcp_actions.py`、MCP 工具/出参/说明
+（`tools/proposals.py`、`schemas/proposals.py`、`server.py`、`resources.py`）、
+模型注释、回归测试（新增 `test_mcp_rekey_fallback.py`）与架构/方案文档。
+
+**这一趟要解决的事**：调用方 agent 常把同一把 `idempotency_key` 复用在改了内容的
+重提或跨步骤动作上；此前服务端硬返 409「请换一个键」，弱 agent 会拿旧键原地
+循环重试直到轮次耗尽。现改为服务端按本次内容派生确定性新键
+`auto-<摘要前40位>-rekey`（同内容已有提案则直接沿用其键，不重复创建），
+出参新增 `proposal.idempotency_key` 与 `proposal.rekeyed_from`，`notes[0]` 写明
+旧键、旧提案状态与新键并提示不要再用旧键重试；保留同键同内容回原提案、旧提案
+原样不动与过期提案不续期等既有语义，并将直接执行路径的 `db.add(row)` 延后至
+`_commit_or_conflict` 前，避免并发撞唯一约束在加锁/执行期 autoflush 漏出 500。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 MCP 全量测试 `pytest tests/test_mcp_*.py -q` | **通过** | 含新增 `test_mcp_rekey_fallback.py`（凭证/账务直接执行/需密码删凭证/跨工具/并发撞键/过期 `notes`）、更新后的 `test_mcp_proposals.py` 与 `test_INSTRUCTIONS不带装饰性加粗` |
+| 文档与禁用写法闸门 | **通过** | `archdoc-refs.mjs`、`archdoc-refs.test.mjs`（7/7）、`check-forbidden.py`、`check-doc-orphans.py` |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 前端源码未改；入口仍为 `index-CaB4_S8k.js` |
+| `tools/check-artifact-clean.py` | **通过** | 后端 494 / deploy 52 / 前端 395 个成员 |
+| 本地 / 目标机 `sha256sum --check` | **3 个 OK / 3 个 OK** | `dist-artifacts/release-75e3f6d47a34/` → `/root/cwq-release-75e3f6d47a34/artifact/` |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-75e3f6d47a34.log` |
+| 后端全量 pytest（本地） | **未跑** | 只跑了全量 `test_mcp_*.py`；全量留给 push 后触发的 CI |
+| 前端 `node --test tests/`（本地） | **未跑** | 本次未改动任何前端代码 |
+| `docker build` / `test_deploy.sh`（本地） | **未跑** | `deploy/` 未改；发布脚本与产物同版（`14a1eaed335a`） |
+
+### 投放与发布
+
+本地出产物到 `dist-artifacts/release-75e3f6d47a34/`，五个文件 scp 投放
+`/root/cwq-release-75e3f6d47a34/artifact/`；目标机复核校验和后从产物解出
+发布脚本，`setsid` 脱离 SSH 会话执行，四个参数一次给全。全程约 47 秒：
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 21:08:19 | 授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版（`14a1eaed335a`） |
+| 21:08:19 | 备份现网版本到 `.releases/20261225-210819`；锁文件一致，依赖不变 |
+| 21:08:30 | 数据库备份完成（`database-before-migration.sql`，291,070 行） |
+| 21:08:32 | 迁移为空操作，schema 版本保持 `0093_invoice_config_version (head)` |
+| 21:08:34 | 代码切到 `75e3f6d47a34`；OSS 静态资源 183 个，上传 0、跳过 183，边缘 ACAO 校正 183/183 通过 |
+| 21:08:57 | 前端 `dist -> releases/dist-75e3f6d47a34-20261225-210819` |
+| 21:09:02 | `/api/health` 应答；前端在服务且版本对账通过；4 个 worker 启动完成 |
+| 21:09:05 | 7/7 发布后体检通过，**退出码 0，发布完成** |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | `active` |
+| `https://acct.xins.live/api/health`（源站与公网） | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version`（源站与公网） | `75e3f6d47a34` |
+| 前端入口 `index-CaB4_S8k.js` sha256 | 与本地构建**逐字相同**（`0bce42fd…`） |
+| 线上后端代码落盘核对 | `rekey_for_conflict` 与 `_rekey_notes` 均已就位 |
+| Alembic 当前版本 | `0093_invoice_config_version (head)` |
+| MCP 提案开关 | `mcp_write_proposals_enabled=True`、`mcp_accounting_proposals_enabled=True`、`mcp_proposals_kill_switch=False` |
+| 公网 `POST /api/mcp` | `401`（到达源站并正常鉴权） |
+| 重启后日志 | `journalctl -u cwq-api --since "5 minutes ago" -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- 未在生产库用真实 MCP 令牌实际写入提案验收（只读核验避免污染生产账套）；行为正确性由隔离测试库上的全量 `test_mcp_*.py`（含 `test_mcp_rekey_fallback.py`）覆盖。
+- 本地提交尚未推送到远端，CI 未触发。
+
+---
+
 ## 2026-12-25 · 生产机 43.138.178.174（发票关联已有凭证：页面与 MCP）`84ecd826b98d`
 
 **上的是什么**：本地产物（按 CI 逐字打包命令在本地出），HEAD
