@@ -10,6 +10,72 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-25 · 生产机 43.138.178.174（发票关联已有凭证：页面与 MCP）`84ecd826b98d`
+
+**上的是什么**：本地产物（按 CI 逐字打包命令在本地出），HEAD
+`84ecd826b98dabcc381a1ad74932356c96347966`（线上被替换的是 `6bbbcab76a3b`）。
+35 个文件：后端发票服务/接口/释放逻辑/检索、MCP 新工具 `manage_invoice_voucher_links`
+与注册表/开关/出参/说明、前端检索页与批次页入口、共用选凭证弹窗、测试与文档。
+
+**这一趟要解决的事**：实际入账可能先手工录了凭证、后来才补传发票，这张发票
+不该再生成一张重复凭证，而应挂到已有凭证上。新增「关联已有凭证 / 取消关联」：
+关联后发票按已入账对待、不再参与自动生成凭证，同一张凭证可关联多张发票；
+取消关联或删除凭证后回到「可生成」。只允许关联本账套的手工/导入凭证，
+系统按发票生成的凭证与结转损益凭证被拒绝；页面与 MCP 走同一份领域实现。
+MCP 工具受 `MCP_INVOICE_WRITES_ENABLED` 与总开关控制，生产已开启该开关。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端发票与 MCP 测试 | **通过** | 新增 `test_invoice_manual_link.py`、`test_mcp_tools_invoices.py`；全部 `test_mcp*.py`、发票相关测试与 `test_viewer_matrix.py` 通过 |
+| 前端 `node --test tests/` | **517 passed / 0 failed** | 含新增 `invoice_manual_link.test.mjs` |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 入口 `index-CaB4_S8k.js` |
+| `tools/check-artifact-clean.py` | **通过** | 后端 494 / deploy 52 / 前端 395 个成员 |
+| 本地 / 目标机 `sha256sum --check` | **3 个 OK / 3 个 OK** | `dist-artifacts/release-84ecd826b98d/` → `/root/cwq-release-84ecd826b98d/artifact/` |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-84ecd826b98d.log` |
+| 后端全量 pytest（本地） | **未跑** | 只跑了 MCP 全量、发票相关与权限矩阵；全量留给后续 CI |
+| `docker build` / `test_deploy.sh`（本地） | **未跑** | `deploy/` 未改；发布脚本与产物同版（`14a1eaed335a`） |
+
+### 投放与发布
+
+本地出产物到 `dist-artifacts/release-84ecd826b98d/`，五个文件 scp 投放
+`/root/cwq-release-84ecd826b98d/artifact/`；目标机复核校验和后从产物解出
+发布脚本，`setsid` 脱离 SSH 会话执行，四个参数一次给全。全程约 47 秒：
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 18:43:58 | 授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版（`14a1eaed335a`） |
+| 18:43:58 | 备份现网版本到 `.releases/20261225-184358`；锁文件一致，依赖不变 |
+| 18:44:09 | 数据库备份完成（`database-before-migration.sql`，289,991 行） |
+| 18:44:11 | 迁移为空操作，schema 版本保持 `0093_invoice_config_version (head)` |
+| 18:44:12 | 代码切到 `84ecd826b98d`；OSS 静态资源 183 个，上传 106、跳过 77 |
+| 18:44:37 | 前端 `dist -> releases/dist-84ecd826b98d-20261225-184358` |
+| 18:44:42 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 18:44:45 | 7/7 发布后体检通过，**退出码 0，发布完成** |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | `active` |
+| `https://acct.xins.live/api/health` | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `84ecd826b98d` |
+| 前端入口 `index-CaB4_S8k.js` sha256 | 与本地构建**逐字相同**（`0bce42fd…`） |
+| Alembic 当前版本 | `0093_invoice_config_version (head)` |
+| MCP 开关 | `mcp_invoice_writes_enabled=True`、`mcp_proposals_kill_switch=False`（生产 `.env` 已加 `MCP_INVOICE_WRITES_ENABLED=true`，备份 `.env.bak-20261225-invoice-writes`） |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api --since "2026-12-25 18:44:37" -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- 没有在真实浏览器里点测关联弹窗与 MCP 真实令牌调用；替代证据是前端 517 条用例、
+  MCP 全部用例与线上版本/哈希对账。
+- 已打开着的浏览器窗口要刷新一次，旧 chunk 会 404。
+- 本地提交尚未推送到远端，CI 未触发。
+
+---
+
 ## 2026-12-25 · 生产机 43.138.178.174（发票自动制证配置防丢失）`6bbbcab76a3b`
 
 **上的是什么**：本地产物（按 CI 逐字打包命令在本地出），HEAD
