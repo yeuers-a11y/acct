@@ -92,6 +92,9 @@ function harness(listBatches) {
       invoiceApi, subjectApi,
     } = deps
     let knownConfig = null
+    let configVersion = null
+    let configConflict = false
+    let configInFlight = null
     let unmatchedSeq = 0
     ${LOAD_ALL_SRC}
     return loadAll

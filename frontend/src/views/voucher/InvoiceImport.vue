@@ -895,8 +895,16 @@ const configReady = ref(false)
 const configState = reactive({ text: '', cls: '' })
 // 已知与服务端一致的那份值（快照字符串）。表单与它不同 = 用户改了。
 let knownConfig = ''
+// 与 knownConfig 对应的服务端版本号；还没配过（无配置行）时是 null，保存发 0。
+let configVersion = null
 let configTimer = null
 let configSaving = false
+// 在途的保存请求。loadAll 读配置前先等它落地，免得 GET 拿到提交前的旧值。
+let configInFlight = null
+// 上一次失败的那份内容：同样的内容不自动重试，期间又改过才值得再存。
+let failedConfig = null
+// 版本冲突（别的页签/设备/人先存过）：不再自动保存，等用户刷新页面。
+let configConflict = false
 // 改动发生时的那本账。定时器晚到时 store.bookId 可能已经换成别的账了。
 let pendingBookId = null
 
@@ -910,6 +918,7 @@ function configHasPending() {
 }
 
 function scheduleConfigSave() {
+  if (configConflict) return
   if (!configReady.value || !store.canWrite) return
   if (!configHasPending()) return       // 回填/回写，不是用户改的
   pendingBookId = store.bookId
@@ -921,35 +930,77 @@ async function flushConfigSave(afterUnmount = false) {
   clearTimeout(configTimer)
   configTimer = null
   if (!afterUnmount && (!configReady.value || !store.canWrite)) return
+  if (configConflict) return            // 冲突后不自动覆盖，等用户刷新
   if (configSaving) return              // 在飞：它落地后会再看一眼（见 finally）
   const bookId = pendingBookId || store.bookId
   const sent = configSnapshot()         // 这一次发出去的是哪一份
   if (sent === knownConfig) return      // 没有待存的
   const payload = Object.fromEntries(CONFIG_KEYS.map((k) => [k, config[k] ?? null]))
+  // 带上读到的版本号：别的页签/设备在这期间存过就回 409，不静默覆盖。
+  const request = invoiceApi.saveConfig(bookId, { ...payload, expected_version: configVersion ?? 0 })
+  configInFlight = request
   configSaving = true
   configState.text = '保存中…'
   configState.cls = 'saving'
   let ok = false
   try {
-    await invoiceApi.saveConfig(bookId, payload)
+    const saved = await request
     ok = true
+    failedConfig = null
     // 基线认「刚发出去的那份」：后端会 trim 税号，拿响应回填会把用户正在
     // 输入的内容改掉（所以响应一律不回填表单）。
     knownConfig = sent
+    if (saved && typeof saved.version === 'number') configVersion = saved.version
     configState.text = '已保存'
     configState.cls = 'saved'
-  } catch {
+  } catch (err) {
     // **红字只弹一次**：http 拦截器（api/client.js）已经按后端给的 detail
     // 弹过了，这里再弹就是两条一模一样的消息。存失败**不回滚表单**：
     // 用户填的东西还在，改一下再存即可。
-    configState.text = '保存失败'
-    configState.cls = 'error'
+    failedConfig = sent
+    if (err?.response?.status === 409) {
+      // 别的页签/设备/人先存过：手里这份是旧快照，整包覆盖会把人家刚改的
+      // 字段写回旧值。停下来，等用户刷新拿到最新配置再改。
+      configConflict = true
+      configState.text = '配置已在其他页面修改，请刷新页面'
+      configState.cls = 'error'
+    } else {
+      configState.text = '保存失败'
+      configState.cls = 'error'
+    }
   } finally {
+    if (configInFlight === request) configInFlight = null
     configSaving = false
     // 成功之后再看一眼：期间又改了（表单与基线仍不同）就接着存。
-    // 失败**不自动重试**：同样的内容再发一次还是同样的错，等用户再改。
+    // 失败**不自动重试同样的内容**（再发一次还是同样的错），但期间又改了
+    // 新内容就不能吞掉 —— 那是用户的下一笔修改，重新排队再存。
     if (ok && configHasPending()) flushConfigSave(!configReady.value)
+    else if (!ok && !configConflict && configHasPending() && configSnapshot() !== failedConfig) {
+      if (configReady.value) scheduleConfigSave()
+      else if (!viewAlive) flushConfigSave(true)
+    }
   }
+}
+
+// 刷新、关标签页不走 Vue 的 onBeforeUnmount —— 最后 0.4 秒的输入还在防抖
+// 定时器里，普通 axios 也会随页面销毁被掐断。pagehide 里用 keepalive 的
+// fetch 把最新一份发出去（PUT 是幂等的，同一份内容重发没有副作用）。
+function flushConfigOnPageHide() {
+  clearTimeout(configTimer)
+  configTimer = null
+  if (configConflict || !configReady.value || !store.canWrite) return
+  const sent = configSnapshot()
+  // 没有待存改动、也没有会被页面销毁掐断的在途请求：什么都不用发。
+  if (sent === knownConfig && !configSaving) return
+  const bookId = pendingBookId || store.bookId
+  if (!bookId) return
+  const payload = Object.fromEntries(CONFIG_KEYS.map((k) => [k, config[k] ?? null]))
+  invoiceApi.saveConfigOnLeave(bookId, { ...payload, expected_version: configVersion ?? 0 })
+}
+
+// 切到后台/切页签时防抖定时器会被浏览器节流，顺手把待存的改动发掉。
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') flushConfigSave()
 }
 
 watch(config, scheduleConfigSave, { deep: true })
@@ -1262,6 +1313,12 @@ function lineAmount(row, index) {
 
 async function loadAll() {
   if (!store.bookId) return
+  // 在途的配置保存先落地再读：GET 若赶在 PUT 提交前返回旧值，会把刚存的
+  // 字段回填成旧值，基线（knownConfig / configVersion）也跟着回到旧版，
+  // 之后随便再改一下就把旧值整包写回去。
+  while (configInFlight) {
+    try { await configInFlight } catch { /* 失败由保存流程自己处理 */ }
+  }
   const bookId = store.bookId
   const subjectYearValue = subjectYear.value
   const params = periodParams.value
@@ -1307,6 +1364,8 @@ async function loadAll() {
     Object.assign(config, cfg)
     // 基线 = 现在这份（与后端一致）。之后表单与它不同，才是用户改了。
     knownConfig = configSnapshot()
+    configVersion = typeof cfg?.version === 'number' ? cfg.version : null
+    configConflict = false
   }
   configReady.value = true
   // 刚才那趟没把用户的改动盖掉的话，改动还欠着一趟 —— 补上。
@@ -1992,8 +2051,14 @@ watch(tab, (value) => {
   refreshUnmatched().catch(() => {})
 })
 
-onMounted(loadAll)
+onMounted(() => {
+  window.addEventListener('pagehide', flushConfigOnPageHide)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  loadAll()
+})
 onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', flushConfigOnPageHide)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   viewAlive = false
   ++batchLoadSeq
   ++previewSeq

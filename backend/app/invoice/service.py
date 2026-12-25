@@ -51,6 +51,14 @@ _ADMIN_CHARS = "省市区县"
 #: 只剩「区」，那不是关键词，是个通配符。
 _LOOSE_KEYWORD_MIN = 4
 
+class ConfigVersionConflict(ValueError):
+    """自动制证配置的版本号对不上：别的页签/设备/人在这期间保存过。
+
+    单独一个类型是为了让接口层能翻成 **409**（冲突）而不是 400：
+    用户发来的内容本身没问题，只是它基于的那份配置已经过期了。
+    """
+
+
 class BatchConflict(ValueError):
     """批次状态冲突：同一个批次的第二次「确认生成」，或发票已被别的批次认领。
 
@@ -361,6 +369,7 @@ def _default_config(db: Session, book_id: int) -> dict[str, Any]:
         "id": None,
         "book_id": book_id,
         "taxpayer_id": "",
+        "version": None,
         **{key: None for key in CONFIG_SUBJECT_KEYS},
     }
 
@@ -373,6 +382,7 @@ def get_config(db: Session, book_id: int) -> dict[str, Any]:
         "id": config.id,
         "book_id": config.book_id,
         "taxpayer_id": config.taxpayer_id,
+        "version": config.version,
         "output_tax_subject_id": config.output_tax_subject_id,
         "input_credit_subject_id": config.input_credit_subject_id,
         "output_debit_subject_id": config.output_debit_subject_id,
@@ -387,20 +397,44 @@ def save_config(db: Session, book_id: int, payload: dict[str, Any]) -> dict[str,
     values = {key: payload.get(key) for key in CONFIG_SUBJECT_KEYS}
     _ensure_leaf_subjects(db, book_id, list(values.values()), "发票默认科目")
 
+    # 乐观并发：前端把读到的版本号一起发回（没有配置行时发 0）。
+    # 不传 = 老客户端/脚本，维持原来的整包覆盖语义，不拦。
+    expected = payload.get("expected_version")
+    if expected is not None:
+        try:
+            expected = int(expected)
+        except (TypeError, ValueError):
+            raise ValueError("配置版本号无效")
+        if expected < 0:
+            raise ValueError("配置版本号无效")
+
+    def check_version(target: InvoiceConfig | None) -> None:
+        if expected is None:
+            return
+        current = target.version if target is not None else 0
+        if expected != current:
+            raise ConfigVersionConflict("自动制证配置已在其他页面被修改，请刷新页面后再改")
+
     def apply(target: InvoiceConfig) -> None:
         target.taxpayer_id = _text(payload.get("taxpayer_id"))
         for key, value in values.items():
             setattr(target, key, value)
 
-    config = db.scalar(select(InvoiceConfig).where(InvoiceConfig.book_id == book_id))
+    # 锁行再核对版本：两个请求同时读到版本 1 时，后拿到锁的那个必须看到 2
+    # 并回 409，否则两边都「核对通过」、后提交的仍然覆盖先提交的。
+    config = db.scalar(
+        select(InvoiceConfig).where(InvoiceConfig.book_id == book_id).with_for_update())
+    created = False
     if config is None:
-        candidate = InvoiceConfig(book_id=book_id)
+        check_version(None)
+        candidate = InvoiceConfig(book_id=book_id, version=1)
         apply(candidate)
         try:
             with db.begin_nested():
                 db.add(candidate)
                 db.flush()
             config = candidate
+            created = True
         except IntegrityError as exc:
             if constraint_name(exc) != INVOICE_CONFIG_UNIQUE_CONSTRAINT:
                 raise
@@ -410,7 +444,10 @@ def save_config(db: Session, book_id: int, payload: dict[str, Any]) -> dict[str,
                 .with_for_update())
             if config is None:
                 raise
-    apply(config)
+    if not created:
+        check_version(config)
+        apply(config)
+        config.version = (config.version or 1) + 1
     # 必须 commit，不能只 flush。
     #
     # get_db() 只是 close 掉会话，不会替我们提交（app/core/db.py）。只 flush 的

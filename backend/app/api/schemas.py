@@ -336,6 +336,9 @@ class InvoiceConfigIn(BaseModel):
     # 一个账套可以有**多个**本方税号（关联公司、子公司共用一本账），
     # 逗号隔开 —— 32 位只放得下一个 18 位税号，两个就超了。
     taxpayer_id: str = Field(default="", max_length=128)
+    # 乐观并发版本号：GET 返回的 version（还没配过时传 0）。
+    # 不传则不做版本校验，保持老客户端整包覆盖的行为。
+    expected_version: Optional[int] = Field(default=None, ge=0)
     output_tax_subject_id: Optional[DbId] = None
     input_credit_subject_id: Optional[DbId] = None
     output_debit_subject_id: Optional[DbId] = None

@@ -40,6 +40,10 @@ class InvoiceConfig(Base, TimestampMixin):
     # 发票全堵住。兜底让它们先落到一个待核对的科目上，账面先通得过。
     input_fallback_subject_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subject.id", ondelete="RESTRICT"))
     output_fallback_subject_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subject.id", ondelete="RESTRICT"))
+    # 乐观并发版本号：每次保存 +1。前端把读到的版本随保存一起发回，
+    # 与库里的不一致就说明别的页签/设备/人已经改过，整包覆盖前先挡下来，
+    # 免得旧快照把别人刚改的字段悄悄写回去。
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
 
 
 class InvoiceRule(Base, TimestampMixin):

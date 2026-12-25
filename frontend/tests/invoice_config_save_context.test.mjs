@@ -69,16 +69,27 @@ function makeSaveHarness(handlers = {}) {
     const { ref, store, config, configReady, configState, invoiceApi } = deps
     ${CONSTANTS}
     let knownConfig = configSnapshot()
+    let configVersion = null
     let configTimer = null
     let configSaving = false
+    let configInFlight = null
+    let failedConfig = null
+    let configConflict = false
+    let viewAlive = true
     let pendingBookId = store.bookId
     ${grabFn('configSnapshot')}
     ${grabFn('configHasPending')}
+    ${grabFn('scheduleConfigSave')}
     ${grabFn('flushConfigSave')}
     return {
       flushConfigSave,
-      markUnmounted() { configReady.value = false },
+      scheduleConfigSave,
+      markUnmounted() { configReady.value = false; viewAlive = false },
       known() { return knownConfig },
+      setVersion(v) { configVersion = v },
+      inFlight() { return configInFlight },
+      conflict() { return configConflict },
+      failed() { return failedConfig },
     }
   `)({ ref, store, config, configReady, configState, invoiceApi })
   return {
@@ -109,8 +120,11 @@ function makeLoadHarness(handlers = {}) {
       scheduleConfigSave,
     } = deps
     let unmatchedSeq = 0
+    let configVersion = null
+    let configConflict = false
+    let configInFlight = null
     ${grabFn('loadAll')}
-    return loadAll
+    return { loadAll, setInFlight(p) { configInFlight = Promise.resolve(p).then(() => { configInFlight = null }) } }
   `)({
     store,
     config,
@@ -139,8 +153,9 @@ function makeLoadHarness(handlers = {}) {
     scheduleConfigSave() { calls.lists.push('schedule') },
   })
   return {
-    loadAll: page, calls, store, config, configReady, configState,
+    loadAll: page.loadAll, calls, store, config, configReady, configState,
     setPending() { pending = true },
+    setInFlight(promise) { page.setInFlight(promise) },
   }
 }
 
@@ -180,6 +195,7 @@ await test('保存请求在途时又有改动，卸载后仍把最后一版发�
     output_debit_subject_id: 3,
     input_fallback_subject_id: 4,
     output_fallback_subject_id: 5,
+    expected_version: 0,
   }])
   second.resolve({})
   await new Promise((resolve) => setImmediate(resolve))
@@ -211,6 +227,78 @@ await test('配置未读完时六个字段都不可编辑，避免默认空值�
   const matches = PAGE.match(/v-model="config\.[^"]+"[^>]*:disabled="([^"]+)"/g) || []
   assert.equal(matches.length, 6)
   for (const input of matches) assert.match(input, /configReady/)
+})
+
+await test('保存失败后期间又改的新内容会重新排队，不被失败的那一趟吞掉', async () => {
+  const first = deferred()
+  let count = 0
+  const page = makeSaveHarness({
+    saveConfig: () => (count++ === 0 ? first.promise : Promise.resolve({ version: 2 })),
+  })
+  page.config.taxpayer_id = '第一版'
+  const saving = page.flushConfigSave()
+  page.config.taxpayer_id = '失败期间的新一版'
+  first.reject(new Error('boom'))
+  await saving
+  // 新内容与失败的那份不同 → 重新排了定时器
+  assert.equal(page.failed().includes('第一版'), true)
+  assert.equal(page.calls.saves.length, 1)
+  // 让 400ms 定时器到点，把新内容发出去
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(page.calls.saves.length, 2)
+  assert.equal(page.calls.saves[1][1].taxpayer_id, '失败期间的新一版')
+})
+
+await test('同样的内容失败后不自动重试', async () => {
+  const page = makeSaveHarness({
+    saveConfig: async () => { throw new Error('boom') },
+  })
+  page.config.taxpayer_id = '坏内容'
+  await page.flushConfigSave()
+  assert.equal(page.calls.saves.length, 1)
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(page.calls.saves.length, 1)
+})
+
+await test('版本冲突（409）停止自动保存，不再拿旧快照覆盖', async () => {
+  const err = Object.assign(new Error('conflict'), { response: { status: 409 } })
+  const page = makeSaveHarness({ saveConfig: async () => { throw err } })
+  page.config.taxpayer_id = '旧快照上的修改'
+  await page.flushConfigSave()
+  assert.equal(page.conflict(), true)
+  assert.match(page.configState.text, /刷新页面/)
+  page.config.taxpayer_id = '冲突后又改'
+  page.scheduleConfigSave()
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(page.calls.saves.length, 1)
+})
+
+await test('保存成功带回新版本号，下一次保存带着它去核对', async () => {
+  const page = makeSaveHarness({ saveConfig: async () => ({ version: 5 }) })
+  page.config.taxpayer_id = '第一版'
+  await page.flushConfigSave()
+  assert.equal(page.calls.saves[0][1].expected_version, 0)
+  page.config.taxpayer_id = '第二版'
+  await page.flushConfigSave()
+  assert.equal(page.calls.saves[1][1].expected_version, 5)
+})
+
+await test('loadAll 先等在途保存落地再读配置，不拿提交前的旧值回填', async () => {
+  const saving = deferred()
+  const order = []
+  const page = makeLoadHarness({
+    getConfig: async () => {
+      order.push('get')
+      return { taxpayer_id: '服务端最新', version: 3 }
+    },
+  })
+  page.setInFlight(saving.promise.then(() => { order.push('saved') }))
+  const loading = page.loadAll()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(order, [], '在途保存没落地就去读了配置')
+  saving.resolve({})
+  await loading
+  assert.deepEqual(order, ['saved', 'get'])
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  invoice_config_save_context: ${pass} passed, ${fail} failed`)

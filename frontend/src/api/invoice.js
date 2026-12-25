@@ -1,8 +1,28 @@
 import { http, getLatest } from './client'
+import { apiBase } from '@/config'
 import { downloadFile } from './print'
 
 export const getConfig = (bookId) => http.get(`/books/${bookId}/invoices/config`).then(r => r.data)
 export const saveConfig = (bookId, payload) => http.put(`/books/${bookId}/invoices/config`, payload).then(r => r.data)
+
+/**
+ * 刷新/关页签时的兜底保存：走 keepalive fetch，页面销毁后请求仍能发完。
+ *
+ * 不能走 axios —— 页面卸载会把普通请求掐断；也不能用 sendBeacon（带不了
+ * Authorization 头）。PUT 是幂等的，同一份内容重发没有副作用。
+ */
+export function saveConfigOnLeave(bookId, payload) {
+  const token = localStorage.getItem('cwq_token')
+  const headers = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  try {
+    return fetch(`${apiBase.replace(/\/$/, '')}/books/${bookId}/invoices/config`, {
+      method: 'PUT', headers, body: JSON.stringify(payload), keepalive: true,
+    }).catch(() => null)
+  } catch {
+    return Promise.resolve(null)
+  }
+}
 export const listRules = (bookId) => http.get(`/books/${bookId}/invoices/rules`).then(r => r.data)
 export const createRule = (bookId, payload) => http.post(`/books/${bookId}/invoices/rules`, payload).then(r => r.data)
 export const updateRule = (bookId, id, payload) => http.patch(`/books/${bookId}/invoices/rules/${id}`, payload).then(r => r.data)

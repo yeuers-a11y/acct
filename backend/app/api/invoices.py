@@ -100,6 +100,9 @@ def put_invoice_config(payload: InvoiceConfigIn, request: Request, book: Book = 
                        _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     try:
         result = service.save_config(db, book.id, payload.model_dump())
+    except service.ConfigVersionConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(400, str(exc)) from exc

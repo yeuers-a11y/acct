@@ -48,7 +48,7 @@ console.log('== 改了会自己存 ==')
 t('watch 表单，防抖 400ms 后发请求', () => {
   assert.match(VIEW, /watch\(config,[\s\S]*?\{\s*deep:\s*true\s*\}\)/, '没在 watch 表单')
   assert.match(VIEW, /setTimeout\(flushConfigSave,\s*400\)/, '没有防抖')
-  assert.match(VIEW, /invoiceApi\.saveConfig\(bookId,\s*payload\)/, '没调保存接口')
+  assert.match(VIEW, /invoiceApi\.saveConfig\(bookId,\s*\{/, '没调保存接口')
 })
 
 t('只读账套不写服务端', () => {
@@ -90,7 +90,7 @@ t('账套在改动发生时就记下，不看请求发出时的那本', () => {
   // 照它发就是把旧账套的税号写进新账套。
   assert.match(VIEW, /pendingBookId = store\.bookId/, '没在调度时记下账套')
   assert.match(VIEW, /const bookId = pendingBookId \|\| store\.bookId/, '没锁住账套')
-  assert.match(VIEW, /invoiceApi\.saveConfig\(bookId, payload\)/, '请求没打给锁住的那本账')
+  assert.match(VIEW, /invoiceApi\.saveConfig\(bookId,\s*\{\s*\.\.\.payload,\s*expected_version:/, '请求没打给锁住的那本账，或没带版本号')
 })
 
 t('响应不回填表单', () => {
@@ -114,7 +114,8 @@ t('失败不自动重试，但状态要变', () => {
 })
 
 t('存失败只弹一次红字（拦截器已经弹过），且不回滚表单', () => {
-  const seg = VIEW.slice(VIEW.indexOf('} catch {'), VIEW.indexOf('} finally {'))
+  const catchAt = VIEW.search(/}\s*catch\s*(?:\([^)]*\))?\s*\{/)
+  const seg = VIEW.slice(catchAt, VIEW.indexOf('} finally {'))
   assert.doesNotMatch(seg, /ElMessage\.error\(/, '又弹了一遍红字')
   assert.doesNotMatch(seg, /Object\.assign\(config,/, '存失败把用户填的清空了')
 })
@@ -131,6 +132,31 @@ t('卸载时把最后一趟补发到它该去的那本账', () => {
 t('读不到配置就不自动保存，且要写明', () => {
   // 表单里是空默认值，存回去等于清空用户配好的科目。
   assert.match(VIEW, /catch \(err\) \{[\s\S]*?configState\.text = '配置没读到，改动暂不保存'/, '读失败没写明')
+})
+
+console.log('== 离页与失败兜底 ==')
+
+t('刷新/关页签用 keepalive 把防抖里的最后一份发出去', () => {
+  assert.match(VIEW, /window\.addEventListener\('pagehide',\s*flushConfigOnPageHide\)/, '没监听 pagehide')
+  assert.match(VIEW, /window\.removeEventListener\('pagehide',\s*flushConfigOnPageHide\)/, '卸载没摘 pagehide 监听')
+  assert.match(VIEW, /function flushConfigOnPageHide\(\)[\s\S]*?saveConfigOnLeave\(bookId/, 'pagehide 没走 keepalive 保存')
+  assert.match(VIEW, /document\.addEventListener\('visibilitychange',\s*onVisibilityChange\)/, '没在切后台时补发')
+})
+
+t('保存失败只拦「同样的内容」，期间又改的新内容要重新排队', () => {
+  assert.match(VIEW, /configSnapshot\(\) !== failedConfig/, '失败后没判断是不是新内容')
+  assert.match(VIEW, /else if \(!ok && !configConflict && configHasPending\(\)/, '失败分支没接住新改动')
+})
+
+t('版本冲突停下来等刷新，不自动重试', () => {
+  assert.match(VIEW, /err\?\.response\?\.status === 409/, '没识别 409 冲突')
+  assert.match(VIEW, /configConflict = true/, '冲突后没停住自动保存')
+  assert.match(VIEW, /if \(configConflict\) return/, '冲突后还允许调度/发送保存')
+})
+
+t('loadAll 先等在途保存落地再读配置', () => {
+  assert.match(VIEW, /while \(configInFlight\) \{[\s\S]*?await configInFlight/, 'loadAll 没等在途保存')
+  assert.match(VIEW, /expected_version: configVersion \?\? 0/, '保存没带版本号')
 })
 
 console.log(`\n${pass} passed, ${fail} failed`)
