@@ -1,5 +1,5 @@
 <template>
-  <div class="page report-page" :class="{ 'is-designing': designMode }">
+  <div class="page report-page" :class="{ 'is-designing': designMode, 'is-picking': !!pickTarget }">
     <div class="toolbar report-toolbar no-print">
       <div class="report-toolbar-copy">
         <span class="toolbar-kicker">报表中心</span>
@@ -7,28 +7,44 @@
         <span class="toolbar-context">{{ store.currentBook?.name }} · {{ data.period || '未选择期间' }}</span>
       </div>
       <div class="report-toolbar-actions">
-        <el-select v-model="templateId" class="template-select" :disabled="reportWriteBusy"
-                   @change="onTemplateChange">
+        <el-select :model-value="templateId" class="template-select" :disabled="reportWriteBusy"
+                   @change="handleTemplateChange">
           <el-option v-for="t in allTemplates" :key="t.id" :label="t.name" :value="t.id" />
         </el-select>
-        <el-button class="toolbar-button" :type="designMode ? 'primary' : 'default'" @click="toggleDesignMode">
+        <el-button class="toolbar-button" :type="designMode ? 'primary' : 'default'"
+                   :disabled="!designMode && (!store.canWrite || reportWriteBusy)"
+                   @click="handleDesignModeClick">
           <el-icon><Tools /></el-icon>{{ designMode ? '退出设计' : '设计报表' }}
-        </el-button>
-        <el-button class="toolbar-button" :disabled="!store.canWrite || reportWriteBusy" @click="renameTemplate">
-          <el-icon><EditPen /></el-icon>重命名
-        </el-button>
-        <el-button class="toolbar-button" type="danger" plain
-                   :disabled="!store.canWrite || reportWriteBusy || template?.is_builtin"
-                   :title="template?.is_builtin ? '内置报表不能删除' : '删除报表'"
-                   @click="deleteCurrentTemplate">
-          <el-icon><Delete /></el-icon>删除
         </el-button>
         <el-button
           v-if="designMode" type="success" class="toolbar-button save-button"
-          :loading="savingCells" :disabled="!dirtyCount || reportWriteBusy" @click="saveAll"
+          :loading="savingCells" :disabled="(!dirtyCount && !hasUnappliedDraft) || reportWriteBusy"
+          @click="handleSaveClick"
         >
-          <el-icon><CircleCheckFilled /></el-icon>保存<template v-if="dirtyCount"> {{ dirtyCount }}</template>
+          <el-icon><CircleCheckFilled /></el-icon>保存<template v-if="pendingSaveCount"> {{ pendingSaveCount }}</template>
         </el-button>
+        <el-dropdown trigger="click" :disabled="reportWriteBusy" @command="onTemplateCommand">
+          <el-button class="toolbar-button" :disabled="reportWriteBusy">
+            <el-icon><MoreFilled /></el-icon>模板操作
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="copy" :disabled="!store.canWrite || !template">
+                <el-icon><DocumentCopy /></el-icon>复制一份留底
+              </el-dropdown-item>
+              <el-dropdown-item command="create" :disabled="!store.canWrite">
+                <el-icon><Plus /></el-icon>新建自定义报表
+              </el-dropdown-item>
+              <el-dropdown-item divided command="rename" :disabled="!store.canWrite || !template">
+                <el-icon><EditPen /></el-icon>重命名当前报表
+              </el-dropdown-item>
+              <el-dropdown-item command="delete"
+                                :disabled="!store.canWrite || !template || template?.is_builtin">
+                <el-icon><Delete /></el-icon>{{ template?.is_builtin ? '内置报表不可删除' : '删除当前报表' }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button class="toolbar-button" @click="previewHtml"><el-icon><Reading /></el-icon>预览打印</el-button>
         <el-button class="toolbar-button" @click="exportXlsx"><el-icon><Download /></el-icon>导出 Excel</el-button>
       </div>
@@ -37,10 +53,27 @@
     <div v-if="designMode" class="design-strip no-print">
       <div class="design-strip-mark"><el-icon><MagicStick /></el-icon></div>
       <div class="design-strip-copy">
-        <strong>可视化公式设计</strong>
-        <span>点击金额单元格，在右侧用选择框配置取数、合计和计算关系</span>
+        <strong>报表可视化设计</strong>
+        <span>点击金额格配公式，点击项目名、行次或列头可在右侧调整双栏样式与列宽；改动公式后点击「保存」统一生效</span>
       </div>
-      <el-tag v-if="hiddenRowCount" type="info" effect="plain">{{ hiddenRowCount }} 行已隐藏</el-tag>
+      <div class="design-strip-tools">
+        <div class="view-mode-switch" role="group" aria-label="单元格显示方式">
+          <button type="button" class="mode-pill" :class="{ active: !showFormulas }" @click="showFormulas = false">
+            显示金额
+          </button>
+          <button type="button" class="mode-pill" :class="{ active: showFormulas }" @click="showFormulas = true">
+            显示公式
+          </button>
+        </div>
+        <el-tag v-if="hiddenRowCount" type="info" effect="plain">{{ hiddenRowCount }} 行已隐藏</el-tag>
+        <el-tag v-if="pendingSaveCount" type="warning" effect="plain">{{ pendingSaveCount }} 处未保存</el-tag>
+      </div>
+    </div>
+
+    <div v-if="designMode && pickTarget" class="pick-banner no-print">
+      <el-icon><Aim /></el-icon>
+      <span>{{ pickBannerText }}</span>
+      <el-button size="small" text type="primary" @click="cancelPick">完成 / 取消 (Esc)</el-button>
     </div>
 
     <!-- 加载失败**不能**与「没有数据」同形：断网/超时时表里空着，
@@ -92,13 +125,20 @@
         <div class="report-canvas">
           <div class="canvas-toolbar no-print">
             <span class="canvas-title"><el-icon><TrendCharts /></el-icon>报表数据</span>
-            <span v-if="designMode" class="canvas-hint">点击金额单元格配置取数</span>
+            <span v-if="designMode && referencedAddrs.size" class="canvas-hint ref-hint">
+              已高亮 {{ referencedAddrs.size }} 个引用来源格
+            </span>
+            <span v-else-if="designMode" class="canvas-hint">点击金额单元格配置取数，点表头或行名调样式</span>
             <span v-else class="canvas-hint">{{ visibleRows.length }} 行 · {{ data.cols.length }} 列</span>
             <!-- 缩放：报表动辄几十列几百行，设计模式还要在表头塞列名输入框和口径
                  下拉，挤在卡片里只能横着拖着看。做法与「打印模板」的舞台一致 ——
                  表格按自然尺寸排版，外层整体缩放：进入页面自动适应宽度，
                  想读数字再手动放大。 -->
             <div class="zoom-tools">
+              <el-button v-if="designMode && !inspectorOpen" size="small" plain type="primary"
+                         @click="inspectorOpen = true">
+                展开设计面板
+              </el-button>
               <el-button-group size="small">
                 <el-button :disabled="scale <= MIN_SCALE" title="缩小" @click="zoomBy(-0.1)">
                   <el-icon><ZoomOut /></el-icon>
@@ -133,16 +173,22 @@
                  加两个 LINE_NO。表头和表体必须是同一份顺序，
                  否则两边各数各的，整列数字错位。
                  STATIC 的表头就是列自己的 label，所以这里不再写死「项目」。 -->
-            <th v-for="c in data.cols" :key="c.col_no" class="c-head" :style="{ width: `${c.width}px` }"
-                :title="colTitle(c)">
+            <th v-for="c in data.cols" :key="c.col_no" class="c-head"
+                :class="{ 'is-active-col': designMode && activeColNo === c.col_no, 'is-fixed-col': isFixedCol(c) }"
+                :style="{ width: `${c.width}px` }"
+                :title="colTitle(c)"
+                @click="designMode && selectColumn(c)">
               <!-- 下面三样（插删列按钮 / 列字母 / 取数口径下拉）都只在设计模式出现。
                    `no-print` 只管**打印时**不输出，屏幕上照样显示 —— 于是查看模式下
                    一张干干净净的报表，表头上却浮着八个 ⊕ ✕ 和 A~H，点错了还会真的
                    去改模板。它们是设计工具，不是报表的一部分，所以要看它们
                    就得先开设计模式。 -->
-              <div v-if="designMode" class="head-edit no-print">
-                <el-button link size="small" :disabled="reportWriteBusy" :title="`在 ${c.letter} 列左侧插入`" @click="insertCol(c.col_no)">⊕</el-button>
-                <el-button link size="small" :disabled="reportWriteBusy" :title="`删除 ${c.letter} 列`" @click="removeCol(c)">✕</el-button>
+              <div v-if="designMode" class="head-edit no-print" @click.stop>
+                <span class="addr">{{ c.letter }}</span>
+                <span class="head-edit-spacer" />
+                <el-button v-if="c.col_no > 1" link size="small" :disabled="reportWriteBusy" :title="`在 ${c.letter} 列左侧插入一列`" @click="insertCol(c.col_no)">⊕</el-button>
+                <el-button link size="small" :disabled="reportWriteBusy" :title="`在 ${c.letter} 列右侧插入一列`" @click="insertCol(c.col_no + 1)">＋</el-button>
+                <el-button v-if="!isFixedCol(c)" link size="small" type="danger" :disabled="reportWriteBusy" :title="`删除 ${c.letter} 列`" @click="removeCol(c)">✕</el-button>
               </div>
               <!-- 必须是 v-model，不能退成 :model-value。el-input 每次 input
                    之后都会用 props.modelValue 回填输入框（Element Plus
@@ -152,6 +198,7 @@
                    不能再拿入参跟 c.label 比相等。 -->
               <el-input v-if="designMode" v-model="c.label" size="small" class="col-label"
                         :disabled="reportWriteBusy"
+                        @focus="selectColumn(c)"
                         @change="renameCol(c, $event)" />
               <template v-else>{{ c.label }}</template>
               <!-- 口径说明不再挂角标（用户批注：表头上不要「不含结转」这个标签）。
@@ -161,10 +208,7 @@
                      · 列头 title（colTitle）：鼠标悬停可见，不占版面；
                      · 表头下方的 notices（后端口径）：本期真的结转过时明确说明。
                    角标太抢眼，用户看到的是一排标签，不是报表。 -->
-              <!-- 列字母 A~H：公式里写的就是它（「合计(C2:C10)」），学公式时要看，
-                   所以设计模式下留着。 -->
-              <div v-if="designMode" class="addr no-print">{{ c.letter }}</div>
-              <div v-if="designMode" class="col-meta no-print">
+              <div v-if="designMode" class="col-meta no-print" :class="{ 'is-fixed-kind': isFixedCol(c) }" @click.stop>
                 <el-select v-if="designMode" :model-value="c.kind" size="small" :title="colKindHint(c)"
                            :disabled="reportWriteBusy"
                            @change="changeColKind(c, $event)">
@@ -173,26 +217,47 @@
                 </el-select>
               </div>
             </th>
-            <th class="c-gutter no-print" v-if="designMode">
-              <el-button link size="small" title="在末尾加一行" :disabled="reportWriteBusy" @click="insertRow(lastRowNo + 1)">＋行</el-button>
+            <th class="c-gutter c-gutter-end no-print" v-if="designMode">
+              <div class="end-actions">
+                <el-button link size="small" title="在末尾加一列" :disabled="reportWriteBusy"
+                           @click="insertCol(lastColNo + 1)">＋列</el-button>
+                <el-button link size="small" title="在末尾加一行" :disabled="reportWriteBusy"
+                           @click="insertRow(lastRowNo + 1)">＋行</el-button>
+              </div>
             </th>
           </tr>
         </thead>
         <tbody>
+          <tr v-if="!visibleRows.length" class="empty-row">
+            <td :colspan="data.cols.length + (designMode ? 2 : 0)">
+              <div class="empty-canvas-guide">
+                <strong>{{ designMode ? '这是一张空白报表，先搭出第一行和金额列吧' : '这张报表还没有配置项目行' }}</strong>
+                <span v-if="designMode">添加项目行与金额列后，点击金额单元格即可在右侧可视化配置取数公式。</span>
+                <div v-if="designMode" class="empty-canvas-actions">
+                  <el-button type="primary" size="small" :disabled="reportWriteBusy"
+                             @click="insertRow(lastRowNo + 1)">＋ 添加第一行</el-button>
+                  <el-button v-if="!hasNumericCol" size="small" :disabled="reportWriteBusy"
+                             @click="insertCol(lastColNo + 1)">＋ 添加金额列</el-button>
+                </div>
+              </div>
+            </td>
+          </tr>
           <tr v-for="row in visibleRows" :key="row.row_no"
-              :class="rowClass(row)">
-            <td v-if="designMode" class="c-gutter no-print">
+              :class="[rowClass(row), { 'is-active-row': designMode && activeRowNo === row.row_no }]">
+            <td v-if="designMode" class="c-gutter no-print" @click="selectRowMeta(row, 0)">
               <div class="gutter">
                 <span class="addr">{{ row.row_no }}</span>
-                <el-button link size="small" title="在上面插入一行" :disabled="reportWriteBusy" @click="insertRow(row.row_no)">⊕</el-button>
-                <el-button link size="small" title="删除本行" :disabled="reportWriteBusy" @click="removeRow(row)">✕</el-button>
-                <el-button link size="small" :title="row.bold ? '取消加粗' : '加粗'" :disabled="reportWriteBusy"
-                           :type="row.bold ? 'primary' : ''" @click="toggleRow(row, 'bold')">B</el-button>
-                <el-button link size="small" :title="row.hidden ? '取消隐藏' : '隐藏（不参与打印）'" :disabled="reportWriteBusy"
-                           :type="row.hidden ? 'warning' : ''" @click="toggleRow(row, 'hidden')">◉</el-button>
-                <el-button link size="small" title="减少缩进" :disabled="reportWriteBusy || row.indent === 0"
-                           @click="toggleRow(row, 'indent', -1)">⇤</el-button>
-                <el-button link size="small" title="增加缩进" :disabled="reportWriteBusy" @click="toggleRow(row, 'indent', +1)">⇥</el-button>
+                <div class="gutter-actions" @click.stop>
+                  <el-button link size="small" title="在上面插入一行" :disabled="reportWriteBusy" @click="insertRow(row.row_no)">⊕</el-button>
+                  <el-button link size="small" title="删除本行" :disabled="reportWriteBusy" @click="removeRow(row)">✕</el-button>
+                  <el-button link size="small" :title="row.bold ? '取消左栏加粗' : '左栏加粗'" :disabled="reportWriteBusy"
+                             :type="row.bold ? 'primary' : ''" @click="toggleRow(row, 'bold')">B</el-button>
+                  <el-button link size="small" :title="row.hidden ? '取消隐藏' : '隐藏（不参与打印）'" :disabled="reportWriteBusy"
+                             :type="row.hidden ? 'warning' : ''" @click="toggleRow(row, 'hidden')">◉</el-button>
+                  <el-button link size="small" title="减少左栏缩进" :disabled="reportWriteBusy || row.indent === 0"
+                             @click="toggleRow(row, 'indent', -1)">⇤</el-button>
+                  <el-button link size="small" title="增加左栏缩进" :disabled="reportWriteBusy" @click="toggleRow(row, 'indent', +1)">⇥</el-button>
+                </div>
               </div>
             </td>
             <template v-for="it in rowCells(row)" :key="it.col.col_no">
@@ -200,8 +265,9 @@
                    第 1 个读 row.label/indent/bold，第 2 个读 row.style 里的
                    label_right/indent_right/bold_right（后端没有右栏专用的列）。 -->
               <td v-if="it.col.kind === 'STATIC'" class="c-label"
-                  :class="[cellClass(row, it), { b: labelBold(row, it.side) }]"
-                  :style="{ width: `${it.col.width}px`, paddingLeft: `${8 + labelIndent(row, it.side) * 16}px` }">
+                  :class="[cellClass(row, it), { b: labelBold(row, it.side), 'is-style-focus': designMode && activeRowNo === row.row_no && activeSide === it.side }]"
+                  :style="{ width: `${it.col.width}px`, paddingLeft: `${8 + labelIndent(row, it.side) * 16}px` }"
+                  @click="designMode && selectRowMeta(row, it.side, it.col)">
                 <!-- 左右两栏的项目名存在两个地方：左栏是 row.label，右栏塞在
                      row.style.label_right（后端没有「右栏标题」这个独立字段）。
                      v-model 只能绑一条固定路径，而这里两栏共用同一个输入框，
@@ -209,6 +275,7 @@
                      第一步，el-input 会用旧 modelValue 把新字还原掉。 -->
                 <el-input v-if="designMode" :model-value="labelText(row, it.side)"
                           size="small" class="row-label" :disabled="reportWriteBusy"
+                          @focus="selectRowMeta(row, it.side, it.col)"
                           @update:model-value="draftSideLabel(row, it.side, $event)"
                           @change="saveSideLabel(row, it.side, $event)" />
                 <!-- 右栏标题存在 row.style 里，保存时只更新 label_right，保留行次、缩进、加粗等配置。 -->
@@ -217,24 +284,43 @@
               <!-- LINE_NO：法定行次。STATIC / LINE_NO 属于后端的 NON_FORMULA_KINDS，
                    evaluate() 给它们的 value 恒为 null，内容不在 cells 里，全在 row.style 上。 -->
               <td v-else-if="it.col.kind === 'LINE_NO'" class="c-line"
-                  :class="cellClass(row, it)"
-                  :style="{ width: `${it.col.width}px` }">
+                  :class="[cellClass(row, it), { editable: designMode }]"
+                  :style="{ width: `${it.col.width}px` }"
+                  :title="designMode ? '点击在右侧编辑行次与样式' : ''"
+                  @click="designMode && selectRowMeta(row, it.side, it.col, true)">
                 {{ lineNoOf(row, it.side) }}
               </td>
               <td v-else
                   class="c-num"
-                  :class="[cellClass(row, it), { editable: designMode, selected: isEditingCell(row, it.cell), error: it.cell.error, dirty: isDirty(row.row_no, it.cell.col_no) }]"
+                  :class="[
+                    cellClass(row, it),
+                    {
+                      editable: designMode,
+                      selected: isEditingCell(row, it.cell),
+                      'is-referenced': designMode && referencedAddrs.has(it.cell.addr),
+                      'is-pickable': designMode && !!pickTarget,
+                      'showing-formula': designMode && showFormulas,
+                      error: it.cell.error,
+                      dirty: isDirty(row.row_no, it.cell.col_no),
+                    },
+                  ]"
                   :style="{ width: `${it.col.width}px` }"
-                  :title="designMode ? (it.cell.formula || '点击配置公式') : (it.cell.formula || '')"
+                  :title="cellHoverTitle(row, it)"
                   @click="designMode && onCellClick(row, it.cell, it)">
-                <span v-if="it.cell.error" class="tag-bad">!</span>
+                <span v-if="it.cell.error" class="tag-bad" :title="it.cell.error">!</span>
                 <!-- 单元格地址（C1 / D2…）：点格子改公式时要知道自己在哪一格。
                    同样只在设计模式出现 —— 一屏几十个 C1 C2 压在数字上方，
                    看表的人根本不需要，还会把金额读错。 -->
                 <span v-if="designMode && it.cell.addr" class="addr no-print">{{ it.cell.addr }}</span>
-                {{ it.cell.value !== null && it.cell.value !== undefined ? reportNumber(it.cell.value) : '' }}
+                <span v-if="designMode && showFormulas" class="cell-formula-text">
+                  {{ cellEffectiveFormula(row.row_no, it.cell) || '—' }}
+                </span>
+                <span v-else class="cell-value-text">
+                  {{ it.cell.value !== null && it.cell.value !== undefined ? reportNumber(it.cell.value) : '' }}
+                </span>
               </td>
             </template>
+            <td v-if="designMode" class="c-gutter c-gutter-end no-print" />
           </tr>
         </tbody>
                 </table>
@@ -244,128 +330,426 @@
         </div>
 
         <aside v-if="designMode && inspectorOpen" class="formula-inspector no-print">
-          <div v-if="editing" class="inspector-content">
-            <div class="inspector-head">
-              <div>
-                <span class="inspector-kicker">公式编辑器</span>
-                <h3><span class="cell-badge">{{ editing.addr }}</span>{{ editing.rowLabel || '当前行' }}</h3>
-                <p>{{ editing.colLabel }} · 当前值 {{ editing.value !== null && editing.value !== undefined ? reportNumber(editing.value) : '（空）' }}</p>
-              </div>
-              <el-tag v-if="isDirty(editing.rowNo, editing.colNo)" type="warning" effect="plain">待保存</el-tag>
-            </div>
+          <div class="inspector-tabs">
+            <button type="button" class="inspector-tab" :class="{ active: inspectorTab === 'formula' }"
+                    @click="inspectorTab = 'formula'">
+              <el-icon><MagicStick /></el-icon>公式配置
+            </button>
+            <button type="button" class="inspector-tab" :class="{ active: inspectorTab === 'style' }"
+                    @click="inspectorTab = 'style'">
+              <el-icon><Grid /></el-icon>行列样式
+            </button>
+          </div>
 
-            <div class="builder-modes">
-              <button v-for="mode in BUILDER_TYPES" :key="mode.key" type="button" class="builder-mode"
-                      :class="{ active: builderType === mode.key }" @click="builderType = mode.key">
-                <el-icon><component :is="mode.icon" /></el-icon>
-                <span>{{ mode.label }}</span>
-              </button>
-            </div>
-
-            <div class="builder-body">
-              <div v-if="builderType === 'subject'" class="builder-form">
-                <div class="builder-intro">读取一个科目的金额；选上级科目会把它下面所有末级一起加总</div>
-                <label class="builder-label">科目</label>
-                <el-select v-model="builder.subjectCode" filterable clearable class="builder-input" placeholder="搜索科目编码或名称">
-                  <el-option v-for="s in subjectOptions" :key="s.code" :label="subjectLabel(s)" :value="s.code" />
-                </el-select>
-                <label class="builder-label">取数项目</label>
-                <el-select v-model="builder.measure" class="builder-input">
-                  <el-option v-for="m in MEASURE_OPTIONS" :key="m.value" :label="m.label" :value="m.value" />
-                </el-select>
-              </div>
-
-              <div v-else-if="builderType === 'sum'" class="builder-form">
-                <div class="builder-intro">把一段金额自动相加</div>
-                <label class="builder-label">开始单元格</label>
-                <el-select v-model="builder.rangeStart" filterable class="builder-input" placeholder="如 C2">
-                  <el-option v-for="a in addressOptions" :key="`start-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                </el-select>
-                <label class="builder-label">结束单元格</label>
-                <el-select v-model="builder.rangeEnd" filterable class="builder-input" placeholder="如 C15">
-                  <el-option v-for="a in addressOptions" :key="`end-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                </el-select>
-              </div>
-
-              <div v-else-if="builderType === 'reference'" class="builder-form">
-                <div class="builder-intro">直接引用表内某个金额</div>
-                <label class="builder-label">引用单元格</label>
-                <el-select v-model="builder.reference" filterable class="builder-input" placeholder="搜索单元格地址或项目名">
-                  <el-option v-for="a in addressOptions" :key="`ref-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                </el-select>
-              </div>
-
-              <div v-else-if="builderType === 'math'" class="builder-form">
-                <div class="builder-intro">对两个单元格做简单计算</div>
-                <div class="math-row">
-                  <el-select v-model="builder.leftRef" filterable placeholder="左边">
-                    <el-option v-for="a in addressOptions" :key="`left-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                  </el-select>
-                  <el-select v-model="builder.operator" class="operator-select">
-                    <el-option v-for="op in OPERATOR_OPTIONS" :key="op.value" :label="op.label" :value="op.value" />
-                  </el-select>
-                  <el-select v-model="builder.rightRef" filterable placeholder="右边">
-                    <el-option v-for="a in addressOptions" :key="`right-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                  </el-select>
+          <template v-if="inspectorTab === 'formula'">
+            <div v-if="editing" class="inspector-content">
+              <div class="inspector-head">
+                <div class="inspector-head-copy">
+                  <span class="inspector-kicker">公式编辑器</span>
+                  <h3>
+                    <span class="cell-badge">{{ editing.addr }}</span>
+                    <span class="head-row-label">{{ editing.rowLabel || `第 ${editing.rowNo} 行` }}</span>
+                  </h3>
+                  <p>
+                    {{ editing.colLabel }}（{{ colKindLabel(editing.colKind) }}）·
+                    当前值 {{ editing.value !== null && editing.value !== undefined ? reportNumber(editing.value) : '（空）' }}
+                  </p>
+                </div>
+                <div class="inspector-tags">
+                  <el-tag v-if="hasUnappliedDraft" size="small" type="primary" effect="plain">待应用</el-tag>
+                  <el-tag v-else-if="isDirty(editing.rowNo, editing.colNo)" size="small" type="warning" effect="plain">待保存</el-tag>
                 </div>
               </div>
 
-              <div v-else-if="builderType === 'condition'" class="builder-form">
-                <div class="builder-intro">根据金额是否满足条件，返回不同结果</div>
-                <label class="builder-label">判断单元格</label>
-                <el-select v-model="builder.conditionRef" filterable class="builder-input" placeholder="如 C20">
-                  <el-option v-for="a in addressOptions" :key="`condition-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
-                </el-select>
-                <div class="condition-row">
-                  <el-select v-model="builder.conditionOp" class="condition-op">
-                    <el-option v-for="op in CONDITION_OPTIONS" :key="op.value" :label="op.label" :value="op.value" />
-                  </el-select>
-                  <el-input v-model="builder.conditionValue" placeholder="比较值" />
-                </div>
-                <div class="condition-row"><span class="condition-label">满足时</span><el-input v-model="builder.whenTrue" placeholder="单元格地址或数字" /></div>
-                <div class="condition-row"><span class="condition-label">不满足时</span><el-input v-model="builder.whenFalse" placeholder="单元格地址或数字" /></div>
+              <el-alert v-if="editing.error" type="error" :closable="false" show-icon class="cell-error-alert"
+                        :title="`计算异常：${editing.error}`" />
+
+              <div class="builder-modes">
+                <button v-for="mode in BUILDER_TYPES" :key="mode.key" type="button" class="builder-mode"
+                        :class="{ active: builderType === mode.key }" @click="switchBuilderMode(mode.key)">
+                  <el-icon><component :is="mode.icon" /></el-icon>
+                  <span>{{ mode.label }}</span>
+                </button>
               </div>
 
-              <div v-else class="builder-form">
-                <div class="builder-intro">保留完整公式能力，适合复杂规则</div>
-                <el-input v-model="builder.advancedFormula" type="textarea" :rows="5" placeholder="例如：四舍五入(C20,2)" />
-                <div class="fn-list compact">
-                  <div class="fn-title">常用写法</div>
-                  <div v-for="f in FN_HELP" :key="f.sig" class="fn"><code>{{ f.sig }}</code><span>{{ f.desc }}</span></div>
+              <div class="builder-body">
+                <!-- 1. 多科目加减取数（含期间选择与列口径自动适配） -->
+                <div v-if="builderType === 'subject'" class="builder-form">
+                  <div class="builder-intro">
+                    支持单科目或多科目加减；选上级科目会自动汇总下级末级
+                  </div>
+                  <div v-if="editingAllowedMeasures" class="col-rule-tip">
+                    当前列口径要求：<b>{{ editingAllowedMeasures.join(' / ') }}</b>
+                  </div>
+                  <div class="chain-list">
+                    <div v-for="(item, idx) in builder.subjectItems" :key="idx" class="chain-card">
+                      <div class="chain-card-top">
+                        <div class="sign-toggle" role="group" aria-label="加减符号">
+                          <button type="button" class="sign-btn" :class="{ active: item.sign !== '-' }"
+                                  title="加项" @click="item.sign = '+'">+</button>
+                          <button type="button" class="sign-btn is-minus" :class="{ active: item.sign === '-' }"
+                                  title="减项（如累计折旧）" @click="item.sign = '-'">−</button>
+                        </div>
+                        <el-select v-model="item.code" filterable clearable size="small"
+                                   class="chain-subject-select" placeholder="搜索科目编码或名称">
+                          <el-option v-for="s in subjectOptions" :key="s.code" :label="subjectLabel(s)" :value="s.code" />
+                        </el-select>
+                        <el-button v-if="builder.subjectItems.length > 1" link type="danger" size="small"
+                                   title="移除该科目" @click="removeSubjectItem(idx)">
+                          <el-icon><Close /></el-icon>
+                        </el-button>
+                      </div>
+                      <div class="chain-card-bottom">
+                        <el-select v-model="item.measure" size="small" class="chain-measure">
+                          <el-option
+                            v-for="m in MEASURE_OPTIONS"
+                            :key="m.value"
+                            :label="measureOptionLabel(m.value)"
+                            :value="m.value"
+                          />
+                        </el-select>
+                        <el-select v-model="item.period" size="small" class="chain-period">
+                          <el-option v-for="p in PERIOD_OPTIONS" :key="p.value" :label="p.label" :value="p.value" />
+                        </el-select>
+                      </div>
+                    </div>
+                  </div>
+                  <el-button size="small" plain type="primary" class="add-item-btn" @click="addSubjectItem">
+                    <el-icon><Plus /></el-icon>添加加减科目
+                  </el-button>
+                </div>
+
+                <!-- 2. 区域合计 -->
+                <div v-else-if="builderType === 'sum'" class="builder-form">
+                  <div class="builder-intro">把一段连续单元格相加，可点右侧准星直接在表里点选</div>
+                  <label class="builder-label">开始单元格</label>
+                  <div class="pick-input-row">
+                    <el-select v-model="builder.rangeStart" filterable clearable class="builder-input" placeholder="如 C2">
+                      <el-option v-for="a in addressOptions" :key="`start-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
+                    </el-select>
+                    <el-button size="small" :type="isPicking('rangeStart') ? 'primary' : 'default'"
+                               title="在表格中点击选择开始单元格" @click="startPick('rangeStart')">
+                      <el-icon><Aim /></el-icon>
+                    </el-button>
+                  </div>
+                  <label class="builder-label">结束单元格</label>
+                  <div class="pick-input-row">
+                    <el-select v-model="builder.rangeEnd" filterable clearable class="builder-input" placeholder="如 C15">
+                      <el-option v-for="a in addressOptions" :key="`end-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
+                    </el-select>
+                    <el-button size="small" :type="isPicking('rangeEnd') ? 'primary' : 'default'"
+                               title="在表格中点击选择结束单元格" @click="startPick('rangeEnd')">
+                      <el-icon><Aim /></el-icon>
+                    </el-button>
+                  </div>
+                </div>
+
+                <!-- 3. 单元格引用 / 多格加减 / 两格乘除 -->
+                <div v-else-if="builderType === 'cells'" class="builder-form">
+                  <div class="submode-switch">
+                    <button type="button" class="submode-btn" :class="{ active: builder.cellsSubMode === 'addsub' }"
+                            @click="builder.cellsSubMode = 'addsub'">引用 / 多格加减</button>
+                    <button type="button" class="submode-btn" :class="{ active: builder.cellsSubMode === 'muldiv' }"
+                            @click="builder.cellsSubMode = 'muldiv'">两格乘除</button>
+                  </div>
+
+                  <template v-if="builder.cellsSubMode === 'addsub'">
+                    <div class="builder-intro">支持单格引用或任意多格加减（如流动资产合计、营业利润）</div>
+                    <div class="chain-list">
+                      <div v-for="(item, idx) in builder.cellItems" :key="idx" class="cell-chain-row">
+                        <div class="sign-toggle" role="group" aria-label="加减符号">
+                          <button type="button" class="sign-btn" :class="{ active: item.sign !== '-' }"
+                                  @click="item.sign = '+'">+</button>
+                          <button type="button" class="sign-btn is-minus" :class="{ active: item.sign === '-' }"
+                                  @click="item.sign = '-'">−</button>
+                        </div>
+                        <el-select v-model="item.addr" filterable clearable size="small"
+                                   class="cell-chain-select" placeholder="选择单元格">
+                          <el-option v-for="a in addressOptions" :key="`cell-${idx}-${a.addr}`"
+                                     :label="addressLabel(a)" :value="a.addr" />
+                        </el-select>
+                        <el-button size="small" :type="isPicking('cellItem', idx) ? 'primary' : 'default'"
+                                   title="在表格中点选此格" @click="startPick('cellItem', idx)">
+                          <el-icon><Aim /></el-icon>
+                        </el-button>
+                        <el-button v-if="builder.cellItems.length > 1" link type="danger" size="small"
+                                   title="移除" @click="removeCellItem(idx)">
+                          <el-icon><Close /></el-icon>
+                        </el-button>
+                      </div>
+                    </div>
+                    <div class="chain-action-row">
+                      <el-button size="small" plain @click="addCellItem">
+                        <el-icon><Plus /></el-icon>加一项
+                      </el-button>
+                      <el-button size="small" :type="isPicking('appendCell') ? 'primary' : 'default'" plain
+                                 @click="toggleAppendCellPick">
+                        <el-icon><Aim /></el-icon>{{ isPicking('appendCell') ? '停止连续点选' : '点表连续追加' }}
+                      </el-button>
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <div class="builder-intro">对两个单元格做乘法或除法运算</div>
+                    <div class="math-row">
+                      <el-select v-model="builder.leftRef" filterable clearable placeholder="左边">
+                        <el-option v-for="a in addressOptions" :key="`left-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
+                      </el-select>
+                      <el-select v-model="builder.operator" class="operator-select">
+                        <el-option value="*" label="×" />
+                        <el-option value="/" label="÷" />
+                      </el-select>
+                      <el-select v-model="builder.rightRef" filterable clearable placeholder="右边">
+                        <el-option v-for="a in addressOptions" :key="`right-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
+                      </el-select>
+                    </div>
+                    <div class="chain-action-row">
+                      <el-button size="small" :type="isPicking('leftRef') ? 'primary' : 'default'"
+                                 @click="startPick('leftRef')"><el-icon><Aim /></el-icon>点选左格</el-button>
+                      <el-button size="small" :type="isPicking('rightRef') ? 'primary' : 'default'"
+                                 @click="startPick('rightRef')"><el-icon><Aim /></el-icon>点选右格</el-button>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- 4. 条件判断 -->
+                <div v-else-if="builderType === 'condition'" class="builder-form">
+                  <div class="builder-intro">根据金额是否满足条件，返回不同结果</div>
+                  <label class="builder-label">判断单元格</label>
+                  <div class="pick-input-row">
+                    <el-select v-model="builder.conditionRef" filterable clearable class="builder-input" placeholder="如 C20">
+                      <el-option v-for="a in addressOptions" :key="`condition-${a.addr}`" :label="addressLabel(a)" :value="a.addr" />
+                    </el-select>
+                    <el-button size="small" :type="isPicking('conditionRef') ? 'primary' : 'default'"
+                               title="在表格中点击选择判断单元格" @click="startPick('conditionRef')">
+                      <el-icon><Aim /></el-icon>
+                    </el-button>
+                  </div>
+                  <div class="condition-row">
+                    <el-select v-model="builder.conditionOp" class="condition-op">
+                      <el-option v-for="op in CONDITION_OPTIONS" :key="op.value" :label="op.label" :value="op.value" />
+                    </el-select>
+                    <el-input v-model="builder.conditionValue" placeholder="比较值，如 0" />
+                  </div>
+                  <div class="condition-row">
+                    <span class="condition-label">满足时</span>
+                    <el-input v-model="builder.whenTrue" placeholder="单元格地址或数字" />
+                  </div>
+                  <div class="condition-row">
+                    <span class="condition-label">不满足时</span>
+                    <el-input v-model="builder.whenFalse" placeholder="单元格地址或数字" />
+                  </div>
+                </div>
+
+                <!-- 5. 高级公式（带快捷插入工具条） -->
+                <div v-else class="builder-form">
+                  <div class="builder-intro">保留完整公式语法，可借助下方工具快速插入科目、单元格和函数</div>
+                  <div class="advanced-quick-bar">
+                    <el-select v-model="quickInsertSubject" filterable clearable size="small"
+                               class="quick-subject-select" placeholder="选择科目快速插入"
+                               @change="insertQuickSubject">
+                      <el-option v-for="s in subjectOptions" :key="s.code" :label="subjectLabel(s)" :value="s.code" />
+                    </el-select>
+                    <el-button size="small" :type="isPicking('advanced') ? 'primary' : 'default'"
+                               title="在表格中点击插入单元格坐标" @click="startPick('advanced')">
+                      <el-icon><Aim /></el-icon>点表插格
+                    </el-button>
+                  </div>
+                  <div class="fn-chips">
+                    <button v-for="chip in QUICK_SNIPPETS" :key="chip.label" type="button" class="fn-chip"
+                            @click="appendAdvancedSnippet(chip.snippet)">{{ chip.label }}</button>
+                  </div>
+                  <el-input v-model="builder.advancedFormula" type="textarea" :rows="5"
+                            placeholder="例如：四舍五入(C20,2)" />
+                  <div class="fn-list compact">
+                    <div class="fn-title">常用写法</div>
+                    <div v-for="f in FN_HELP" :key="f.sig" class="fn"><code>{{ f.sig }}</code><span>{{ f.desc }}</span></div>
+                  </div>
+                </div>
+
+                <div class="formula-preview">
+                  <div class="preview-header">
+                    <span class="preview-label">公式预览</span>
+                    <span v-if="builtFormula" class="preview-len">{{ builtFormula.length }} 字符</span>
+                  </div>
+                  <div class="preview-copy">{{ formulaReadableSummary }}</div>
+                  <code>{{ builtFormula || '请补全上面的选项' }}</code>
+                  <div v-for="(issue, idx) in formulaIssues" :key="idx"
+                       class="preview-issue" :class="`is-${issue.level}`">
+                    {{ issue.text }}
+                  </div>
                 </div>
               </div>
 
-              <div class="formula-preview">
-                <div class="preview-label">预览</div>
-                <div class="preview-copy">{{ builderSummary }}</div>
-                <code>{{ builtFormula || '请补全上面的选项' }}</code>
+              <div class="inspector-actions">
+                <!-- 收起面板是「关于这块面板本身」的操作，和「改这一格」不是一回事，
+                     所以摆在左边；右边两个按钮继续管当前格子的改动。
+                     收起之后画布就铺满整行了（见 report-workspace 的列宽），
+                     想调回来点任意金额单元格即可，面板会自己出来。 -->
+                <el-button text class="inspector-toggle" @click="inspectorOpen = false">
+                  <el-icon><ArrowRight /></el-icon>收起面板
+                </el-button>
+                <span class="spacer" />
+                <el-button text @click="clearFormula" :disabled="!editing?.formula && !isDirty(editing?.rowNo, editing?.colNo)">清空公式</el-button>
+                <el-button type="primary" :disabled="!builtFormula || hasFormulaSyntaxError" @click="applyFormula">应用修改</el-button>
               </div>
             </div>
-
-            <div class="inspector-actions">
-              <!-- 收起面板是「关于这块面板本身」的操作，和「改这一格」不是一回事，
-                   所以摆在左边；右边两个按钮继续管当前格子的改动。
-                   收起之后画布就铺满整行了（见 report-workspace 的列宽），
-                   想调回来点任意金额单元格即可，面板会自己出来。 -->
+            <div v-else class="inspector-empty">
+              <div class="empty-icon"><el-icon><EditPen /></el-icon></div>
+              <strong>选择一个金额单元格</strong>
+              <span>支持多科目加减、年初期间、多格加减与点表拾取</span>
               <el-button text class="inspector-toggle" @click="inspectorOpen = false">
                 <el-icon><ArrowRight /></el-icon>收起面板
               </el-button>
-              <span class="spacer" />
-              <el-button text @click="clearFormula" :disabled="!editing?.formula && !isDirty(editing?.rowNo, editing?.colNo)">清空公式</el-button>
-              <el-button type="primary" :disabled="!builtFormula" @click="applyFormula">应用修改</el-button>
             </div>
-          </div>
-          <div v-else class="inspector-empty">
-            <div class="empty-icon"><el-icon><EditPen /></el-icon></div>
-            <strong>选择一个金额单元格</strong>
-            <span>公式会在这里变成可视化配置</span>
-            <el-button text class="inspector-toggle" @click="inspectorOpen = false">
-              <el-icon><ArrowRight /></el-icon>收起面板
-            </el-button>
-          </div>
+          </template>
+
+          <!-- 行列样式页签：补齐双栏右栏样式、法定行次、底纹类型、列宽与结构编辑 -->
+          <template v-else>
+            <div class="inspector-content style-panel">
+              <section v-if="activeRow" class="style-section">
+                <div class="style-section-head">
+                  <div>
+                    <span class="inspector-kicker">当前行设置</span>
+                    <h4>第 {{ activeRow.row_no }} 行</h4>
+                  </div>
+                  <div v-if="isDualColumn" class="side-switch" role="group" aria-label="双栏侧切换">
+                    <button type="button" class="side-btn" :class="{ active: activeSide === 0 }"
+                            @click="activeSide = 0">左栏</button>
+                    <button type="button" class="side-btn" :class="{ active: activeSide === 1 }"
+                            @click="activeSide = 1">右栏</button>
+                  </div>
+                </div>
+
+                <div class="style-grid">
+                  <label class="builder-label">{{ isDualColumn ? (activeSide ? '右栏项目名' : '左栏项目名') : '项目名' }}</label>
+                  <el-input
+                    size="small"
+                    :model-value="labelText(activeRow, activeSide)"
+                    :disabled="reportWriteBusy"
+                    @update:model-value="draftSideLabel(activeRow, activeSide, $event)"
+                    @change="saveSideLabel(activeRow, activeSide, $event)"
+                  />
+
+                  <div class="style-two-col">
+                    <div>
+                      <label class="builder-label">缩进层级（0~6）</label>
+                      <el-input-number
+                        size="small"
+                        :model-value="labelIndent(activeRow, activeSide)"
+                        :min="0" :max="6"
+                        :disabled="reportWriteBusy"
+                        class="full-width"
+                        @change="updateActiveRowSide('indent', $event)"
+                      />
+                    </div>
+                    <div v-if="hasLineNoCol">
+                      <label class="builder-label">{{ isDualColumn ? (activeSide ? '右栏行次' : '左栏行次') : '行次' }}</label>
+                      <el-input
+                        size="small"
+                        v-model="lineNoDraft"
+                        placeholder="留空不显示"
+                        :disabled="reportWriteBusy"
+                        @change="saveActiveRowLineNo"
+                      />
+                    </div>
+                  </div>
+
+                  <label class="builder-label">单元格底纹 / 性质</label>
+                  <el-select size="small" :model-value="activeSideKind" :disabled="reportWriteBusy"
+                             class="full-width" @change="updateActiveRowSide('kind', $event)">
+                    <el-option value="ITEM" label="普通项目（白底）" />
+                    <el-option value="SHADE" label="段标题 / 总计（灰底）" />
+                    <el-option value="HEAD" label="段标题（无底纹）" />
+                    <el-option value="CHECK" label="平衡校验行（浅绿底）" />
+                  </el-select>
+
+                  <div class="style-switches">
+                    <el-checkbox :model-value="labelBold(activeRow, activeSide)" :disabled="reportWriteBusy"
+                                 @change="updateActiveRowSide('bold', $event)">
+                      {{ isDualColumn ? (activeSide ? '右栏项目加粗' : '左栏项目加粗') : '整行加粗' }}
+                    </el-checkbox>
+                    <el-checkbox :model-value="!!activeRow.hidden" :disabled="reportWriteBusy"
+                                 @change="updateActiveRowHidden($event)">
+                      隐藏该行（不参与查看和打印）
+                    </el-checkbox>
+                  </div>
+
+                  <div class="style-row-actions">
+                    <el-button size="small" :disabled="reportWriteBusy" @click="insertRow(activeRow.row_no)">
+                      上方插行
+                    </el-button>
+                    <el-button size="small" :disabled="reportWriteBusy" @click="insertRow(activeRow.row_no + 1)">
+                      下方插行
+                    </el-button>
+                    <el-button size="small" type="danger" plain :disabled="reportWriteBusy"
+                               @click="removeRow(activeRow)">
+                      删本行
+                    </el-button>
+                  </div>
+                </div>
+              </section>
+              <div v-else class="style-placeholder">
+                点击表格中的任意行，可在此调整左/右栏项目名、缩进、行次与底纹
+              </div>
+
+              <section v-if="activeCol" class="style-section">
+                <div class="style-section-head">
+                  <div>
+                    <span class="inspector-kicker">当前列设置</span>
+                    <h4>{{ activeCol.letter }} 列 · {{ activeCol.label }}</h4>
+                  </div>
+                  <el-tag size="small" effect="plain" type="info">{{ colKindLabel(activeCol.kind) }}</el-tag>
+                </div>
+
+                <div class="style-grid">
+                  <label class="builder-label">列宽（60~600 px）</label>
+                  <div class="width-control">
+                    <el-input-number
+                      size="small"
+                      v-model="colWidthDraft"
+                      :min="60" :max="600" :step="10"
+                      :disabled="reportWriteBusy"
+                      @change="saveActiveColWidth"
+                    />
+                    <div class="width-presets">
+                      <button v-for="w in [90, 120, 160, 220]" :key="w" type="button"
+                              class="width-chip" :class="{ active: Number(activeCol.width) === w }"
+                              :disabled="reportWriteBusy" @click="applyColWidthPreset(w)">{{ w }}</button>
+                    </div>
+                  </div>
+
+                  <div class="style-row-actions">
+                    <el-button v-if="activeCol.col_no > 1" size="small" :disabled="reportWriteBusy"
+                               @click="insertCol(activeCol.col_no)">左侧插列</el-button>
+                    <el-button size="small" :disabled="reportWriteBusy"
+                               @click="insertCol(activeCol.col_no + 1)">右侧插列</el-button>
+                    <el-button v-if="!isFixedCol(activeCol)" size="small" type="danger" plain
+                               :disabled="reportWriteBusy" @click="removeCol(activeCol)">删本列</el-button>
+                  </div>
+                </div>
+              </section>
+
+              <div class="inspector-actions">
+                <el-button text class="inspector-toggle" @click="inspectorOpen = false">
+                  <el-icon><ArrowRight /></el-icon>收起面板
+                </el-button>
+                <span class="spacer" />
+              </div>
+            </div>
+          </template>
         </aside>
       </div>
     </div>
+
+    <!-- 新建 / 复制报表模板弹窗 -->
+    <ReportTemplateDialog
+      v-model="templateDialog.visible"
+      :mode="templateDialog.mode"
+      :source="templateDialog.source"
+      :templates="allTemplates"
+      @created="onTemplateCreated"
+    />
 
     <!-- 打印不直接出纸：先弹窗选模板和纸型、看预览，确认了才打 -->
     <PrintDialog
@@ -382,22 +766,35 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useExternalChange } from '@/composables/useExternalChange'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowRight, CircleCheckFilled, DataAnalysis, Delete, Download,
-  EditPen, FullScreen, Link, MagicStick, Operation, Reading, Tools,
-  TrendCharts, ZoomIn, ZoomOut,
+  Aim, ArrowRight, CircleCheckFilled, Close, DataAnalysis, Delete,
+  DocumentCopy, Download, EditPen, FullScreen, Grid, MagicStick,
+  MoreFilled, Operation, Plus, Reading, Tools, TrendCharts, ZoomIn, ZoomOut,
 } from '@element-plus/icons-vue'
 import * as api from '@/api/report'
 import * as subjectApi from '@/api/subject'
 import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
+import ReportTemplateDialog from '@/components/ReportTemplateDialog.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
 import { visibleTemplates } from '@/utils/reportTemplates'
 import { MAX_SCALE, MIN_SCALE, clampScale, fitScale, naturalWidth } from '@/utils/canvasZoom'
+import {
+  MEASURE_OPTIONS,
+  PERIOD_OPTIONS,
+  allowedMeasuresForKind,
+  buildFormulaFromState,
+  checkFormulaIssues,
+  createEmptyBuilderState,
+  defaultSubjectSpecForKind,
+  describeFormula,
+  extractReferencedAddrs,
+  parseFormulaToBuilder,
+} from '@/utils/reportFormulaBuilder'
 
 const store = useSessionStore()
 const route = useRoute()
@@ -412,26 +809,15 @@ const { loading, error: loadError, run, isStale } = useLatestLoad('report/render
 const designMode = ref(false)
 /** 公式面板默认展开（收起是为了给画布让宽度），点金额单元格会自动展开回来。 */
 const inspectorOpen = ref(true)
+const inspectorTab = ref('formula')
+const showFormulas = ref(false)
 const editing = ref(null)
 const dirty = reactive({})
 const subjectOptions = ref([])
 /** 上级科目取的是它下面所有末级的和，和末级不是一回事，标出来免得选错。 */
 const subjectLabel = (s) => (s.is_leaf === false ? `${s.code} · ${s.name} · 上级` : `${s.code} · ${s.name}`)
+const subjectMap = computed(() => new Map(subjectOptions.value.map((s) => [s.code, s])))
 
-const MEASURE_OPTIONS = [
-  { value: '期末余额', label: '期末余额' },
-  { value: '期初余额', label: '期初余额' },
-  { value: '本期金额', label: '本期金额' },
-  { value: '本年累计', label: '本年累计' },
-  { value: '本期借方', label: '本期借方' },
-  { value: '本期贷方', label: '本期贷方' },
-  { value: '借方累计', label: '借方累计' },
-  { value: '贷方累计', label: '贷方累计' },
-]
-const OPERATOR_OPTIONS = [
-  { value: '+', label: '+' }, { value: '-', label: '−' },
-  { value: '*', label: '×' }, { value: '/', label: '÷' },
-]
 const CONDITION_OPTIONS = [
   { value: '>', label: '大于' }, { value: '>=', label: '大于等于' },
   { value: '=', label: '等于' }, { value: '<=', label: '小于等于' },
@@ -440,18 +826,34 @@ const CONDITION_OPTIONS = [
 const BUILDER_TYPES = [
   { key: 'subject', label: '取科目', icon: DataAnalysis },
   { key: 'sum', label: '合计范围', icon: Operation },
-  { key: 'reference', label: '引用单元格', icon: Link },
-  { key: 'math', label: '两格计算', icon: MagicStick },
+  { key: 'cells', label: '单元格计算', icon: MagicStick },
   { key: 'condition', label: '条件判断', icon: CircleCheckFilled },
   { key: 'advanced', label: '高级公式', icon: EditPen },
 ]
+const QUICK_SNIPPETS = [
+  { label: '合计(:)', snippet: '合计(C2:C10)' },
+  { label: 'IF(,,)', snippet: 'IF(C10>0,C10,0)' },
+  { label: '四舍五入(,2)', snippet: '四舍五入(C10,2)' },
+  { label: 'ABS()', snippet: 'ABS(C10)' },
+  { label: 'MAX(,)', snippet: 'MAX(C10,0)' },
+]
 const builderType = ref('subject')
-const builder = reactive({
-  subjectCode: '', measure: '期末余额',
-  rangeStart: '', rangeEnd: '', reference: '',
-  leftRef: '', operator: '+', rightRef: '',
-  conditionRef: '', conditionOp: '>', conditionValue: '0', whenTrue: '', whenFalse: '',
-  advancedFormula: '',
+const builder = reactive(createEmptyBuilderState('FORMULA'))
+const quickInsertSubject = ref('')
+
+// 画布点选单元格拾取目标：{ field, index?, continuous? } | null
+const pickTarget = ref(null)
+// 当前选中行 / 栏 / 列（用于行列高亮与右侧「行列样式」面板）
+const activeRowNo = ref(null)
+const activeColNo = ref(null)
+const activeSide = ref(0)
+const lineNoDraft = ref('')
+const colWidthDraft = ref(120)
+
+const templateDialog = reactive({
+  visible: false,
+  mode: 'create',
+  source: null,
 })
 
 /* ── 口径标注（审计 P1-15 的前端一半）─────────────────────────────
@@ -479,6 +881,7 @@ const colNameOf = (colNos = []) =>
 const colTitle = (c) => (c.excludes_carry_forward ? `${c.label}｜${COL_CALIBER_HINT}` : '')
 
 const lastRowNo = computed(() => Math.max(0, ...data.value.rows.map((r) => r.row_no)))
+const lastColNo = computed(() => Math.max(1, ...data.value.cols.map((c) => c.col_no)))
 
 /** 列号 -> 字母（A=1, B=2 …）。公式里写的就是这个，界面上必须看得见。 */
 function letterOf(colNo) {
@@ -506,9 +909,14 @@ function colKindOptions(col) {
   if (COL_KINDS_FIXED[col.kind]) opts.push({ k: col.kind, v: COL_KINDS_FIXED[col.kind], disabled: true })
   return opts
 }
+const colKindLabel = (kind) => COL_KINDS[kind] || COL_KINDS_FIXED[kind] || kind || '按单元格公式'
 
 const KIND_STATIC = 'STATIC'
 const KIND_LINE_NO = 'LINE_NO'
+const isFixedCol = (col) => col?.kind === KIND_STATIC || col?.kind === KIND_LINE_NO
+const hasNumericCol = computed(() => data.value.cols.some((c) => !isFixedCol(c)))
+const isDualColumn = computed(() => data.value.cols.filter((c) => c.kind === KIND_STATIC).length >= 2)
+const hasLineNoCol = computed(() => data.value.cols.some((c) => c.kind === KIND_LINE_NO))
 
 /**
  * 口径下拉旁边的说明。
@@ -539,7 +947,7 @@ const colLayout = computed(() => {
   return data.value.cols.map((col) => {
     if (col.kind === KIND_STATIC) return { col, side: s++ }
     if (col.kind === KIND_LINE_NO) return { col, side: l++ }
-    return { col, side: 0 }
+    return { col, side: s > 1 ? 1 : 0 }
   })
 })
 
@@ -607,28 +1015,18 @@ const cellClass = (row, it) => sideClass(row, it.side)
 const isDirty = (rowNo, colNo) => dirty[`${rowNo}:${colNo}`] !== undefined
 const dirtyCount = computed(() => Object.keys(dirty).length)
 
+const cellEffectiveFormula = (rowNo, cell) => {
+  const key = `${rowNo}:${cell.col_no}`
+  return dirty[key] !== undefined ? dirty[key] : (cell.formula || '')
+}
+
 const FN_HELP = [
-  { sig: '("1001","期末余额")', desc: '取科目余额/发生额，上级科目会加总它下面所有末级；口径：期初、期末余额、借方累计、贷方累计、本期借方、本期贷方、本期金额、本年累计' },
+  { sig: '("1001","期末余额")', desc: '取科目余额/发生额，上级科目会加总它下面所有末级；可带第 3 参数 {{年初}} / {{上期}} / {{年末}}' },
   { sig: '合计(B2:B8)', desc: '单元格区域求和' },
   { sig: 'IF(B10>0,B10,0)', desc: '条件判断' },
   { sig: '四舍五入(B10,2)', desc: '四舍五入到指定位数' },
   { sig: 'B9+B16', desc: '单元格加减；支持 + - * / 与比较运算' },
 ]
-
-/** 当前各格的取值，做成可点击的速查表，省得靠猜。
- *  只收数值格：STATIC / LINE_NO 恒为 null，混进来全是空条目。 */
-const recentAddrs = computed(() => {
-  const out = []
-  for (const row of data.value.rows) {
-    for (const it of rowCells(row)) {
-      const c = it.cell
-      if (c.addr && c.value !== null && c.value !== undefined && c.value !== '') {
-        out.push({ addr: c.addr, value: c.value })
-      }
-    }
-  }
-  return out.slice(0, 60)
-})
 
 const addressOptions = computed(() => {
   const out = []
@@ -640,38 +1038,62 @@ const addressOptions = computed(() => {
   }
   return out
 })
-
+const addrMap = computed(() => new Map(addressOptions.value.map((a) => [a.addr, a])))
 const addressLabel = (a) => `${a.addr} · ${a.rowLabel || '未命名'}${a.value !== null && a.value !== undefined ? ` · ${reportNumber(a.value)}` : ''}`
-const builderValue = (value) => {
-  const text = String(value ?? '').trim()
-  if (!text) return ''
-  return /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(text) || /^[A-Z]+\d+$/.test(text.toUpperCase())
-    ? text.toUpperCase() : text
+
+const builtFormula = computed(() => buildFormulaFromState(builderType.value, builder))
+const editingAllowedMeasures = computed(() => allowedMeasuresForKind(editing.value?.colKind))
+const measureOptionLabel = (measure) => {
+  const allowed = editingAllowedMeasures.value
+  if (!allowed) return measure
+  return allowed.includes(measure) ? `${measure}（符合本列口径）` : measure
 }
-const builtFormula = computed(() => {
-  if (builderType.value === 'subject') {
-    if (!builder.subjectCode) return ''
-    return `("${builder.subjectCode}","${builder.measure}")`
-  }
-  if (builderType.value === 'sum') {
-    if (!builder.rangeStart || !builder.rangeEnd) return ''
-    return `合计(${builder.rangeStart}:${builder.rangeEnd})`
-  }
-  if (builderType.value === 'reference') return builder.reference || ''
-  if (builderType.value === 'math') {
-    if (!builder.leftRef || !builder.rightRef) return ''
-    return `${builder.leftRef}${builder.operator}${builder.rightRef}`
-  }
-  if (builderType.value === 'condition') {
-    if (!builder.conditionRef || !builder.conditionValue || !builder.whenTrue || !builder.whenFalse) return ''
-    return `IF(${builder.conditionRef}${builder.conditionOp}${builderValue(builder.conditionValue)},${builderValue(builder.whenTrue)},${builderValue(builder.whenFalse)})`
-  }
-  return builder.advancedFormula.trim()
+const formulaIssues = computed(() => checkFormulaIssues(builtFormula.value, editing.value?.colKind))
+const hasFormulaSyntaxError = computed(() => formulaIssues.value.some((i) => i.level === 'error'))
+const formulaReadableSummary = computed(() =>
+  describeFormula(builtFormula.value, { subjectMap: subjectMap.value, addrMap: addrMap.value }))
+
+/** 当前正在编辑的格子是否已有合法但尚未点「应用修改」的草稿。 */
+const hasUnappliedDraft = computed(() => {
+  if (!designMode.value || !editing.value) return false
+  const next = builtFormula.value
+  if (!next || hasFormulaSyntaxError.value) return false
+  return next !== String(editing.value.formula || '').trim()
 })
-const builderSummary = computed(() => ({
-  subject: '从指定科目读取金额', sum: '合计一个单元格范围', reference: '引用表内另一格金额',
-  math: '对两个单元格进行计算', condition: '满足条件时返回指定结果', advanced: '使用完整公式表达式',
-}[builderType.value]))
+const pendingSaveCount = computed(() => {
+  if (!hasUnappliedDraft.value || !editing.value) return dirtyCount.value
+  return isDirty(editing.value.rowNo, editing.value.colNo) ? dirtyCount.value : dirtyCount.value + 1
+})
+
+/** 当前正在编辑公式引用到的所有单元格地址，用于在画布上实时高亮。 */
+const referencedAddrs = computed(() => {
+  if (!designMode.value || !editing.value) return new Set()
+  const src = builtFormula.value || editing.value.formula || ''
+  return new Set(extractReferencedAddrs(src))
+})
+
+function cellHoverTitle(row, it) {
+  const f = cellEffectiveFormula(row.row_no, it.cell)
+  if (it.cell.error) return `计算异常：${it.cell.error}${f ? `\n公式：${f}` : ''}`
+  if (!f) return designMode.value ? '点击配置公式' : ''
+  if (!designMode.value) return f
+  const summary = describeFormula(f, { subjectMap: subjectMap.value, addrMap: addrMap.value })
+  return `${summary}\n公式：${f}`
+}
+
+const activeRow = computed(() => data.value.rows.find((r) => r.row_no === activeRowNo.value) || null)
+const activeCol = computed(() => data.value.cols.find((c) => c.col_no === activeColNo.value) || null)
+const activeSideKind = computed(() => {
+  if (!activeRow.value) return 'ITEM'
+  return sideKind(activeRow.value, activeSide.value) || 'ITEM'
+})
+
+watch([activeRow, activeSide], ([row, side]) => {
+  lineNoDraft.value = row ? String(lineNoOf(row, side) ?? '') : ''
+})
+watch(activeCol, (col) => {
+  colWidthDraft.value = Number(col?.width) || 120
+})
 
 function onDesignToggle() {
   if (designMode.value) load()
@@ -730,6 +1152,92 @@ async function toggleDesignMode() {
     return
   }
   onDesignToggle()
+}
+
+/** 退出设计或切表前若有未保存公式，先二次确认，避免改了一半被无声清空。 */
+async function confirmDiscardUnsaved(actionLabel = '继续操作') {
+  const count = pendingSaveCount.value
+  if (!count) return true
+  return ElMessageBox.confirm(
+    `还有 ${count} 处公式修改尚未保存，确定放弃这些修改并${actionLabel}吗？`,
+    '有未保存的公式',
+    { type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '留下保存' }
+  ).then(() => true).catch(() => false)
+}
+
+async function handleDesignModeClick() {
+  if (designMode.value) {
+    if (!await confirmDiscardUnsaved('退出设计模式')) return
+    cancelPick()
+    showFormulas.value = false
+    dirtyKeysReset()
+  }
+  await toggleDesignMode()
+}
+
+async function handleTemplateChange(id) {
+  if (id === templateId.value) return
+  if (!await confirmDiscardUnsaved('切换报表')) return
+  cancelPick()
+  editing.value = null
+  templateId.value = id
+  onTemplateChange(id)
+}
+
+function handleSaveClick() {
+  // 顶栏直接点「保存」时，若当前正在编辑的格已有合法改动但用户忘了先点「应用修改」，
+  // 自动替它落入待保存区再一起提交，免得少存最后一格。
+  if (hasUnappliedDraft.value && editing.value) {
+    dirty[`${editing.value.rowNo}:${editing.value.colNo}`] = builtFormula.value
+    editing.value.formula = builtFormula.value
+  }
+  return saveAll()
+}
+
+function onTemplateCommand(command) {
+  if (command === 'copy') {
+    if (!template.value) return
+    templateDialog.mode = 'copy'
+    templateDialog.source = template.value
+    templateDialog.visible = true
+    return
+  }
+  if (command === 'create') {
+    templateDialog.mode = 'create'
+    templateDialog.source = null
+    templateDialog.visible = true
+    return
+  }
+  if (command === 'rename') {
+    void renameTemplate()
+    return
+  }
+  if (command === 'delete') {
+    void deleteCurrentTemplate()
+  }
+}
+
+async function onTemplateCreated({ template: created, openAfter, enterDesign }) {
+  const bookId = store.bookId
+  if (!bookId || !viewAlive) return
+  try {
+    const items = await api.templates(bookId)
+    if (!viewAlive || store.bookId !== bookId) return
+    allTemplates.value = visibleTemplates(items, created?.id || templateId.value)
+  } catch {
+    // 列表刷新失败不阻塞打开新表
+  }
+  if (openAfter && created?.id) {
+    cancelPick()
+    editing.value = null
+    dirtyKeysReset()
+    templateId.value = created.id
+    router.replace(enterDesign ? `/reports/${created.id}?design=1` : `/reports/${created.id}`)
+    await load()
+    if (enterDesign && !designMode.value && viewAlive) {
+      await toggleDesignMode()
+    }
+  }
 }
 
 // ------------------------------------------------------------------ 画布缩放
@@ -846,9 +1354,24 @@ function onWheel(e) {
   scale.value = clampScale(scale.value + (e.deltaY < 0 ? 0.1 : -0.1))
 }
 
+function onKeydown(e) {
+  if (e.key === 'Escape' && pickTarget.value) {
+    cancelPick()
+  }
+}
+
+function onBeforeUnload(e) {
+  if (pendingSaveCount.value > 0) {
+    e.preventDefault()
+    e.returnValue = ''
+  }
+}
+
 let canvasRO = null
 onMounted(() => {
   measure()
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
   if (typeof ResizeObserver === 'undefined') return
   canvasRO = new ResizeObserver(() => measure())
   // 容器宽度变了要重算；表格高度变了要重算占位。少观察一个都会留下
@@ -860,28 +1383,139 @@ onBeforeUnmount(() => {
   viewAlive = false
   canvasRO?.disconnect()
   canvasRO = null
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+})
+
+onBeforeRouteLeave(async () => {
+  if (!pendingSaveCount.value) return true
+  return confirmDiscardUnsaved('离开当前报表')
 })
 
 /** 换模板、切设计模式、行高变化都会改表格尺寸，量一次。
  *  flush:'post' 保证量的时候 DOM 已经更新完 —— 否则量到的还是上一版的表。 */
-watch([data, designMode], () => measure(), { flush: 'post' })
+watch([data, designMode, showFormulas], () => measure(), { flush: 'post' })
 
-// ------------------------------------------------------------------ 单元格
+// ------------------------------------------------------------------ 单元格与公式拾取
+
+const pickBannerText = computed(() => {
+  const t = pickTarget.value
+  if (!t) return ''
+  if (t.field === 'appendCell') return '连续点选模式：依次点击表格中的金额格将其加入加减链，完成后点右侧取消或按 Esc'
+  if (t.field === 'rangeStart') return '请在表格中点击作为「开始单元格」的金额格'
+  if (t.field === 'rangeEnd') return '请在表格中点击作为「结束单元格」的金额格'
+  if (t.field === 'advanced') return '请在表格中点击要插入到高级公式中的金额格'
+  return '请在表格中点击要引用的金额单元格（按 Esc 取消）'
+})
+
+function startPick(field, index = null, continuous = false) {
+  if (isPicking(field, index)) {
+    cancelPick()
+    return
+  }
+  pickTarget.value = { field, index, continuous }
+}
+
+function toggleAppendCellPick() {
+  if (isPicking('appendCell')) {
+    cancelPick()
+  } else {
+    pickTarget.value = { field: 'appendCell', index: null, continuous: true }
+  }
+}
+
+function isPicking(field, index = null) {
+  return !!pickTarget.value
+    && pickTarget.value.field === field
+    && (index === null || pickTarget.value.index === index)
+}
+
+function cancelPick() {
+  pickTarget.value = null
+}
+
+function applyPickedAddr(addr) {
+  const target = pickTarget.value
+  if (!target || !addr) return
+  if (target.field === 'rangeStart') {
+    builder.rangeStart = addr
+  } else if (target.field === 'rangeEnd') {
+    builder.rangeEnd = addr
+  } else if (target.field === 'leftRef') {
+    builder.leftRef = addr
+  } else if (target.field === 'rightRef') {
+    builder.rightRef = addr
+  } else if (target.field === 'conditionRef') {
+    builder.conditionRef = addr
+  } else if (target.field === 'cellItem' && target.index !== null && builder.cellItems[target.index]) {
+    builder.cellItems[target.index].addr = addr
+  } else if (target.field === 'appendCell') {
+    const firstEmpty = builder.cellItems.find((item) => !item.addr)
+    if (firstEmpty) {
+      firstEmpty.addr = addr
+    } else {
+      builder.cellItems.push({ sign: '+', addr })
+    }
+  } else if (target.field === 'advanced') {
+    const cur = builder.advancedFormula.trim()
+    builder.advancedFormula = cur ? `${cur}+${addr}` : addr
+  }
+  if (!target.continuous) cancelPick()
+}
 
 function onCellClick(row, cell, item) {
   // 面板收着的时候点单元格，等于明确表示「我要改这一格」，顺手把它带出来 ——
   // 不然用户会以为点不动。
   inspectorOpen.value = true
+  if (pickTarget.value) {
+    if (editing.value && row.row_no === editing.value.rowNo && cell.col_no === editing.value.colNo) {
+      ElMessage.warning('不能引用单元格自身，请选择其他金额格')
+      return
+    }
+    applyPickedAddr(cell.addr)
+    return
+  }
+
+  // 切换到新格前，如果上一格有合法但忘点「应用修改」的草稿，自动暂存到 dirty 防止白改。
+  if (editing.value
+      && (editing.value.rowNo !== row.row_no || editing.value.colNo !== cell.col_no)
+      && hasUnappliedDraft.value) {
+    const prevKey = `${editing.value.rowNo}:${editing.value.colNo}`
+    dirty[prevKey] = builtFormula.value
+    ElMessage.info(`已暂存 ${editing.value.addr} 的公式修改，别忘了点击顶部「保存」`)
+  }
+
+  activeRowNo.value = row.row_no
+  activeColNo.value = item.col.col_no
+  activeSide.value = item.side
+  inspectorTab.value = 'formula'
   editing.value = {
     row, rowNo: row.row_no, colNo: cell.col_no, rowLabel: labelText(row, item.side),
-    colLabel: item.col.label, label: cell.label, addr: cell.addr,
-    value: cell.value, formula: dirty[cell.dirtyKey] ?? cell.formula ?? '',
+    colLabel: item.col.label, colKind: item.col.kind, label: cell.label, addr: cell.addr,
+    value: cell.value, error: cell.error || '',
+    formula: dirty[cell.dirtyKey] ?? cell.formula ?? '',
   }
-  loadBuilderFromFormula(editing.value.formula)
+  loadBuilderFromFormula(editing.value.formula, item.col.kind)
+}
+
+function selectRowMeta(row, side, col = null, openStyleTab = false) {
+  activeRowNo.value = row.row_no
+  activeSide.value = side
+  if (col) activeColNo.value = col.col_no
+  if (openStyleTab) {
+    inspectorOpen.value = true
+    inspectorTab.value = 'style'
+  }
+}
+
+function selectColumn(col) {
+  activeColNo.value = col.col_no
+  inspectorOpen.value = true
+  inspectorTab.value = 'style'
 }
 
 function applyFormula() {
-  if (!editing.value || !builtFormula.value) return
+  if (!editing.value || !builtFormula.value || hasFormulaSyntaxError.value) return
   dirty[editing.value.rowNo + ':' + editing.value.colNo] = builtFormula.value
   editing.value.formula = builtFormula.value
   load(true)
@@ -891,6 +1525,7 @@ function clearFormula() {
   if (!editing.value) return
   dirty[editing.value.rowNo + ':' + editing.value.colNo] = ''
   editing.value.formula = ''
+  loadBuilderFromFormula('', editing.value.colKind)
   load(true)
 }
 
@@ -898,38 +1533,71 @@ function isEditingCell(row, cell) {
   return !!editing.value && editing.value.rowNo === row.row_no && editing.value.colNo === cell.col_no
 }
 
-function resetBuilder() {
-  Object.assign(builder, {
-    subjectCode: '', measure: '期末余额', rangeStart: '', rangeEnd: '', reference: '',
-    leftRef: '', operator: '+', rightRef: '', conditionRef: '', conditionOp: '>', conditionValue: '0',
-    whenTrue: '', whenFalse: '', advancedFormula: '',
+function resetBuilder(colKind = 'FORMULA') {
+  Object.assign(builder, createEmptyBuilderState(colKind))
+}
+
+function loadBuilderFromFormula(formula, colKind = 'FORMULA') {
+  cancelPick()
+  const parsed = parseFormulaToBuilder(formula, colKind)
+  builderType.value = parsed.mode
+  Object.assign(builder, parsed.state)
+}
+
+function switchBuilderMode(nextMode) {
+  if (builderType.value === nextMode) return
+  cancelPick()
+  // 从可视化模式切到高级公式时，把当前已拼出的公式带过去，便于在其基础上微调。
+  if (nextMode === 'advanced' && builtFormula.value) {
+    builder.advancedFormula = builtFormula.value
+  } else if (nextMode === 'subject' && !builder.subjectItems.length) {
+    const spec = defaultSubjectSpecForKind(editing.value?.colKind)
+    builder.subjectItems.push({ sign: '+', code: '', measure: spec.measure, period: spec.period })
+  } else if (nextMode === 'cells' && !builder.cellItems.length) {
+    builder.cellItems.push({ sign: '+', addr: '' })
+  }
+  builderType.value = nextMode
+}
+
+function addSubjectItem() {
+  const spec = defaultSubjectSpecForKind(editing.value?.colKind)
+  const last = builder.subjectItems[builder.subjectItems.length - 1]
+  builder.subjectItems.push({
+    sign: '+',
+    code: '',
+    measure: last?.measure || spec.measure,
+    period: last?.period || spec.period,
   })
 }
 
-function loadBuilderFromFormula(formula) {
-  resetBuilder()
-  const src = String(formula || '').trim()
-  if (!src) { builderType.value = 'subject'; return }
-  // 只把「单个科目」识别为取科目；含有多个科目相加的复杂公式要留在高级模式，
-  // 避免贪婪匹配把后半段当成取数参数。期间参数只有 {{本期}} 等价于留空，
-  // 其它期间留给高级公式原样编辑，免得存回去时被悄悄改成本期。
-  const subject = src.match(/^(?:科目)?\("([^"]+)","([^"]+)"(?:,([^()]+))?\)$/)
-  const sum = src.match(/^(?:合计|SUM)\(([A-Z]+\d+):([A-Z]+\d+)\)$/i)
-  const condition = src.match(/^IF\(([A-Z]+\d+)([<>=!]+)(-?(?:\d+(?:\.\d+)?|\.\d+)),(.+),(.+)\)$/i)
-  const math = src.match(/^([A-Z]+\d+)([+\-*/])([A-Z]+\d+)$/i)
-  if (subject && (!subject[3] || subject[3] === '{{本期}}')) {
-    builderType.value = 'subject'; builder.subjectCode = subject[1]; builder.measure = subject[2]; return
-  }
-  if (sum) { builderType.value = 'sum'; builder.rangeStart = sum[1]; builder.rangeEnd = sum[2]; return }
-  if (/^[A-Z]+\d+$/i.test(src)) { builderType.value = 'reference'; builder.reference = src.toUpperCase(); return }
-  if (condition) {
-    builderType.value = 'condition'; builder.conditionRef = condition[1].toUpperCase(); builder.conditionOp = condition[2]
-    builder.conditionValue = condition[3]; builder.whenTrue = condition[4]; builder.whenFalse = condition[5]; return
-  }
-  if (math) {
-    builderType.value = 'math'; builder.leftRef = math[1].toUpperCase(); builder.operator = math[2]; builder.rightRef = math[3].toUpperCase(); return
-  }
-  builderType.value = 'advanced'; builder.advancedFormula = src
+function removeSubjectItem(idx) {
+  if (builder.subjectItems.length <= 1) return
+  builder.subjectItems.splice(idx, 1)
+}
+
+function addCellItem() {
+  builder.cellItems.push({ sign: '+', addr: '' })
+}
+
+function removeCellItem(idx) {
+  if (builder.cellItems.length <= 1) return
+  builder.cellItems.splice(idx, 1)
+}
+
+function insertQuickSubject(code) {
+  if (!code) return
+  const spec = defaultSubjectSpecForKind(editing.value?.colKind)
+  const piece = spec.period === '{{本期}}'
+    ? `("${code}","${spec.measure}")`
+    : `("${code}","${spec.measure}",${spec.period})`
+  const cur = builder.advancedFormula.trim()
+  builder.advancedFormula = cur ? `${cur}+${piece}` : piece
+  quickInsertSubject.value = ''
+}
+
+function appendAdvancedSnippet(snippet) {
+  const cur = builder.advancedFormula.trim()
+  builder.advancedFormula = cur ? `${cur}+${snippet}` : snippet
 }
 
 let viewAlive = true
@@ -1170,6 +1838,69 @@ async function toggleRow(row, field, delta = null) {
   })
 }
 
+/** 右侧样式面板：独立维护左栏 / 右栏的缩进、加粗与底纹类型。 */
+async function updateActiveRowSide(field, value) {
+  const row = activeRow.value
+  if (!row) return
+  const side = activeSide.value
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    const payload = {}
+    if (field === 'indent') {
+      const clamped = Math.max(0, Math.min(6, Number(value) || 0))
+      if (side === 0) payload.indent = clamped
+      else payload.style = { ...(row.style || {}), indent_right: clamped }
+    } else if (field === 'bold') {
+      const flag = !!value
+      if (side === 0) payload.bold = flag
+      else payload.style = { ...(row.style || {}), bold_right: flag }
+    } else if (field === 'kind') {
+      const nextStyle = { ...(row.style || {}) }
+      if (isDualColumn.value) {
+        nextStyle[side ? 'kind_right' : 'kind_left'] = value
+      } else {
+        nextStyle.kind = value
+        nextStyle.kind_left = value
+      }
+      payload.style = nextStyle
+    }
+    await api.updateRow(context.templateId, row.row_no, payload, context.bookId)
+    if (!sameReportSelection(context)) return
+    await load(true)
+  })
+}
+
+async function updateActiveRowHidden(hidden) {
+  const row = activeRow.value
+  if (!row) return
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    await api.updateRow(context.templateId, row.row_no, { hidden: !!hidden }, context.bookId)
+    if (!sameReportSelection(context)) return
+    await load(true)
+  })
+}
+
+async function saveActiveRowLineNo() {
+  const row = activeRow.value
+  if (!row) return
+  const side = activeSide.value
+  const raw = String(lineNoDraft.value ?? '').trim()
+  const key = side ? 'line_right' : 'line_left'
+  const nextStyle = { ...(row.style || {}) }
+  if (!raw) {
+    delete nextStyle[key]
+  } else {
+    nextStyle[key] = /^\d+$/.test(raw) ? Number(raw) : raw
+  }
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    await api.updateRow(context.templateId, row.row_no, { style: nextStyle }, context.bookId)
+    if (!sameReportSelection(context)) return
+    await load(true)
+  })
+}
+
 // ------------------------------------------------------------------ 列操作
 
 async function insertCol(at) {
@@ -1254,6 +1985,25 @@ async function changeColKind(col, kind) {
     if (!sameReportSelection(context)) return
     await load()
   })
+}
+
+async function saveActiveColWidth(width) {
+  const col = activeCol.value
+  if (!col) return
+  const clamped = Math.max(60, Math.min(600, Math.round(Number(width) || 120)))
+  colWidthDraft.value = clamped
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    await api.updateCol(context.templateId, col.col_no, { width: clamped }, context.bookId)
+    if (!sameReportSelection(context)) return
+    col.width = clamped
+    await load(true)
+  })
+}
+
+function applyColWidthPreset(width) {
+  colWidthDraft.value = width
+  void saveActiveColWidth(width)
 }
 
 async function renameTemplate() {
@@ -1449,7 +2199,11 @@ onMounted(async () => {
       store.bookId, { include_parents: true, year: store.currentYear }).catch(() => [])
   }
   if (!templateId.value && allTemplates.value.length) templateId.value = allTemplates.value[0].id
-  load()
+  await load()
+  // 从列表新建报表后带 ?design=1 跳转过来时，自动进入设计模式减少一次点击。
+  if (route.query.design === '1' && store.canWrite && !designMode.value && viewAlive) {
+    await toggleDesignMode()
+  }
 })
 watch(() => store.bookId, async (bookId) => {
   if (bookId) {
@@ -1481,16 +2235,24 @@ watch(() => route.params.templateId, (id) => {
 .report-toolbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; flex-wrap: wrap; }
 .toolbar-kicker { color: var(--report-blue); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .toolbar-context { color: var(--report-muted); font-size: 12px; }
-.template-select { width: 160px; }
+.template-select { width: 170px; }
 .toolbar-button { white-space: nowrap; }
 .toolbar-button .el-icon { margin-right: 5px; }
 .save-button { min-width: 82px; }
-.design-strip { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 14px; color: #244168; background: #eef5ff; border: 1px solid #d7e6ff; border-radius: 6px; }
-.design-strip-mark { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: #fff; background: var(--report-blue); border-radius: 6px; }
-.design-strip-copy { display: grid; gap: 2px; }
+
+.design-strip { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 14px; color: #244168; background: #eef5ff; border: 1px solid #d7e6ff; border-radius: 7px; flex-wrap: wrap; }
+.design-strip-mark { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: #fff; background: var(--report-blue); border-radius: 6px; flex: none; }
+.design-strip-copy { display: grid; gap: 2px; min-width: 0; }
 .design-strip-copy strong { font-size: 13px; }
-.design-strip-copy span { font-size: 12px; color: #607594; }
-.design-strip .el-tag { margin-left: auto; }
+.design-strip-copy span { font-size: 12px; color: #5b708f; }
+.design-strip-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.view-mode-switch { display: inline-flex; padding: 2px; border-radius: 6px; background: #dce9ff; border: 1px solid #c6dcff; }
+.mode-pill { border: 0; background: transparent; color: #3b577d; font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 4px; cursor: pointer; transition: background-color .15s ease, color .15s ease; }
+.mode-pill.active { background: #fff; color: var(--report-blue); font-weight: 650; box-shadow: 0 1px 3px rgba(27, 44, 72, .08); }
+
+.pick-banner { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 8px 12px; border-radius: 6px; background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; font-size: 12.5px; }
+.pick-banner .el-icon { font-size: 16px; color: #059669; }
+.pick-banner .el-button { margin-left: auto; }
 
 .report-card { padding: 18px; border-color: #dfe5ee; box-shadow: 0 6px 20px rgba(27, 44, 72, .04); }
 .report-head { text-align: center; margin: 0 0 18px; }
@@ -1501,13 +2263,14 @@ watch(() => route.params.templateId, (id) => {
 .notice-item { margin: 0 !important; }
 
 .report-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
-.report-workspace.has-inspector { grid-template-columns: minmax(0, 1fr) 330px; }
-.report-canvas { min-width: 0; border: 1px solid #e2e8f0; border-radius: 7px; overflow: hidden; background: #fff; }
+.report-workspace.has-inspector { grid-template-columns: minmax(0, 1fr) 360px; }
+.report-canvas { min-width: 0; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; background: #fff; }
 .canvas-toolbar { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 12px; border-bottom: 1px solid #e8edf3; background: #fbfcfe; }
 .canvas-title { display: inline-flex; align-items: center; gap: 6px; color: var(--report-ink); font-weight: 650; font-size: 12px; }
 .canvas-title .el-icon { color: var(--report-blue); }
-.canvas-hint { color: var(--report-muted); font-size: 11px; }
+.canvas-hint { color: var(--report-muted); font-size: 11.5px; }
 .canvas-hint::before { content: '·'; margin-right: 7px; color: #b4bdc9; }
+.canvas-hint.ref-hint { color: #047857; font-weight: 600; }
 /* 缩放控件靠右，和「打印模板」舞台上的那组是同一套图标与手感 */
 .zoom-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .zoom-tools :deep(.el-button-group .el-button) { padding: 6px 9px; }
@@ -1523,8 +2286,17 @@ watch(() => route.params.templateId, (id) => {
 .report-table th, .report-table td { border: 1px solid var(--report-line); padding: 7px 8px; }
 .report-table th { background: #f7f9fc; color: #4d5a6d; font-weight: 650; text-align: center; }
 .report-table thead th { height: 46px; }
-.report-table td.c-num { text-align: right; font-variant-numeric: tabular-nums; }
+.report-table th.is-active-col { background: #eaf2ff; color: var(--report-blue); }
+.report-table tr.is-active-row > td.c-gutter { background: #eaf2ff; }
+.report-table tr.is-active-row > td.c-gutter .addr { color: var(--report-blue); font-weight: 700; }
+.report-table td.c-num { position: relative; text-align: right; font-variant-numeric: tabular-nums; }
+.report-page.is-designing .report-table td.c-num { padding-top: 15px; }
+.report-table td.c-num.showing-formula { text-align: left; }
+.cell-formula-text { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 11px; color: #355070; }
+.cell-value-text { display: inline-block; }
+
 .report-table td.c-label { text-align: left; white-space: nowrap; }
+.report-table td.c-label.is-style-focus { background: #f3f7ff; }
 /* 行次列：法定编号，居中弱化，别跟项目名抢眼 */
 .report-table td.c-line { text-align: center; color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
 /* 右栏项目名单独加粗（tr.bold 只由行级 row.bold 决定，管不到右栏） */
@@ -1542,19 +2314,21 @@ watch(() => route.params.templateId, (id) => {
 .report-table td.is-check.c-label { white-space: normal; }
 .report-table td.editable { cursor: cell; }
 .report-table td.editable:hover { background: #eff6ff; outline: 1px dashed var(--report-blue); outline-offset: -1px; }
+.report-table td.is-pickable { cursor: crosshair !important; }
+.report-table td.is-pickable:hover { background: #ecfdf5 !important; outline: 2px dashed #059669 !important; outline-offset: -2px; }
+.report-table td.is-referenced { background: #ecfdf5 !important; outline: 1.5px dashed #10b981; outline-offset: -1.5px; }
 .report-table td.selected { background: #e7f0ff !important; outline: 2px solid var(--report-blue); outline-offset: -2px; }
 .report-table td.error { background: #fef2f2; color: var(--cwq-danger); }
 .report-table td.dirty { background: #fff8e6; }
 .report-table tr.is-hidden td { opacity: .45; }
+.tag-bad { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; margin-right: 4px; border-radius: 50%; background: #ef4444; color: #fff; font-size: 10px; font-weight: 700; vertical-align: text-bottom; }
 
-/* 地址角标：设计模式下每个格子都标 B9 这样的坐标，
-   用户写公式时需要看见自己在改哪一格 */
+/* 地址角标：设计模式下放在右上角，避免和长金额混在一起 */
 .addr {
-  font-size: 10px; color: var(--cwq-muted); font-weight: 400;
+  font-size: 10px; color: var(--cwq-muted); font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-td.c-num .addr { float: right; margin-left: 6px; }
-th.c-head .addr { margin-top: 2px; }
+td.c-num .addr { position: absolute; top: 2px; right: 5px; line-height: 1; opacity: .78; pointer-events: none; }
 
 /* 列头的增删按钮走常规流：绝对定位会被 label 输入框压住，点不到也看不见 */
 .report-table th.c-head { vertical-align: top; }
@@ -1564,10 +2338,12 @@ th.c-head .addr { margin-top: 2px; }
    设计模式的表头要堆 ⊕✕ 按钮、列名输入框、列字母、口径下拉，只能从上往下排，
    那边继续 top。 */
 .report-page:not(.is-designing) .report-table th.c-head { vertical-align: middle; }
-.head-edit { display: flex; justify-content: flex-end; gap: 2px; margin-bottom: 2px; }
+.head-edit { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+.head-edit-spacer { flex: 1; }
 .col-label { width: 100%; }
 .col-meta { margin-top: 4px; }
 .col-meta :deep(.el-select) { width: 100%; }
+.col-meta.is-fixed-kind :deep(.el-select__wrapper) { background: #f2f5f9; box-shadow: none; color: #7c8797; }
 
 .notice-sub { margin-top: 4px; font-size: 12px; }
 /* 显示口径说明（一行小字，不是告警）：口径是常驻事实，不是「本期出了什么
@@ -1576,69 +2352,136 @@ th.c-head .addr { margin-top: 2px; }
 .notice-sub .money { font-variant-numeric: tabular-nums; }
 
 th.c-gutter, td.c-gutter { background: #fbfbfc; width: 1%; white-space: nowrap; }
-.gutter { display: flex; align-items: center; gap: 0; }
-.gutter .addr { min-width: 18px; }
+.c-gutter-end { padding: 4px 6px !important; }
+.end-actions { display: flex; align-items: center; gap: 4px; }
+.gutter { display: flex; align-items: center; gap: 3px; }
+.gutter .addr { min-width: 20px; text-align: center; }
+.gutter-actions { display: inline-flex; align-items: center; opacity: .52; transition: opacity .15s ease; }
+.report-table tr:hover .gutter-actions,
+.report-table tr.is-active-row .gutter-actions { opacity: 1; }
 .row-label { width: 100%; }
 
-.formula-inspector { position: sticky; top: 12px; min-width: 0; max-height: calc(100vh - 150px); overflow: auto; border: 1px solid #dfe5ee; border-radius: 7px; background: #fff; box-shadow: 0 5px 18px rgba(27, 44, 72, .07); }
-.inspector-content { padding: 16px; }
-.inspector-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid #edf0f4; }
-.inspector-kicker { display: block; margin-bottom: 5px; color: var(--report-blue); font-size: 11px; font-weight: 700; letter-spacing: .08em; }
-.inspector-head h3 { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--report-ink); font-size: 15px; }
-.inspector-head p { margin: 6px 0 0; color: var(--report-muted); font-size: 11px; }
-.cell-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; color: var(--report-blue); background: #edf4ff; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 11px; }
-.builder-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 12px 0; border-bottom: 1px solid #edf0f4; }
-.builder-mode { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 56px; padding: 6px 4px; color: #657286; background: #f8fafc; border: 1px solid #e5eaf1; border-radius: 5px; cursor: pointer; font: inherit; font-size: 11px; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }
-.builder-mode .el-icon { font-size: 16px; }
+.empty-row td { padding: 0 !important; border: 0 !important; }
+.empty-canvas-guide { display: grid; justify-items: center; gap: 8px; padding: 44px 20px; color: #5b697d; text-align: center; background: #fbfcfe; }
+.empty-canvas-guide strong { color: var(--report-ink); font-size: 14px; }
+.empty-canvas-guide span { font-size: 12px; color: var(--report-muted); }
+.empty-canvas-actions { display: flex; gap: 8px; margin-top: 6px; }
+
+.formula-inspector { position: sticky; top: 12px; min-width: 0; max-height: calc(100vh - 150px); overflow: auto; border: 1px solid #dfe5ee; border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(27, 44, 72, .07); }
+.inspector-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #e7edf5; background: #f8fafd; }
+.inspector-tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 40px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: #64748b; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: color .15s ease, border-color .15s ease, background-color .15s ease; }
+.inspector-tab:hover { color: var(--report-blue); }
+.inspector-tab.active { color: var(--report-blue); border-bottom-color: var(--report-blue); background: #fff; }
+
+.inspector-content { padding: 15px; }
+.inspector-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid #edf0f4; }
+.inspector-head-copy { min-width: 0; }
+.inspector-kicker { display: block; margin-bottom: 4px; color: var(--report-blue); font-size: 11px; font-weight: 700; letter-spacing: .06em; }
+.inspector-head h3 { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--report-ink); font-size: 14.5px; }
+.head-row-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inspector-head p { margin: 5px 0 0; color: var(--report-muted); font-size: 11.5px; line-height: 1.4; }
+.inspector-tags { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; }
+.cell-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 7px; color: var(--report-blue); background: #edf4ff; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; flex: none; }
+.cell-error-alert { margin-top: 10px; }
+
+.builder-modes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; padding: 12px 0; border-bottom: 1px solid #edf0f4; }
+.builder-mode { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 52px; padding: 5px 2px; color: #657286; background: #f8fafc; border: 1px solid #e5eaf1; border-radius: 6px; cursor: pointer; font: inherit; font-size: 11px; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }
+.builder-mode .el-icon { font-size: 15px; }
 .builder-mode:hover { color: var(--report-blue); border-color: #b9d0fb; background: #f3f7ff; }
 .builder-mode.active { color: var(--report-blue); border-color: #8eb3f4; background: #edf4ff; font-weight: 650; }
-.builder-body { padding-top: 14px; }
-.builder-form { display: grid; gap: 7px; }
-.builder-intro { margin-bottom: 4px; color: #465469; font-size: 12px; font-weight: 600; }
-.builder-label { margin-top: 4px; color: #7c8797; font-size: 11px; }
-.builder-input { width: 100%; }
-.math-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr); gap: 5px; }
+.builder-body { padding-top: 12px; }
+.builder-form { display: grid; gap: 8px; }
+.builder-intro { color: #465469; font-size: 12px; line-height: 1.45; font-weight: 600; }
+.col-rule-tip { padding: 5px 8px; border-radius: 5px; background: #f4f8ff; color: #365580; font-size: 11.5px; }
+.builder-label { margin-top: 2px; color: #6b7788; font-size: 11.5px; font-weight: 500; }
+.builder-input, .full-width { width: 100%; }
+
+.chain-list { display: grid; gap: 8px; }
+.chain-card { display: grid; gap: 6px; padding: 8px; border: 1px solid #e4eaf2; border-radius: 6px; background: #fbfcfe; }
+.chain-card-top { display: flex; align-items: center; gap: 6px; }
+.chain-subject-select { flex: 1; min-width: 0; }
+.chain-card-bottom { display: grid; grid-template-columns: 1fr 112px; gap: 6px; }
+.sign-toggle { display: inline-flex; border: 1px solid #d7e0ec; border-radius: 5px; overflow: hidden; flex: none; background: #fff; }
+.sign-btn { width: 24px; height: 24px; border: 0; background: transparent; color: #64748b; font-weight: 700; font-size: 13px; cursor: pointer; line-height: 1; }
+.sign-btn.active { background: #2563eb; color: #fff; }
+.sign-btn.is-minus.active { background: #dc2626; color: #fff; }
+.add-item-btn { width: 100%; border-style: dashed; }
+
+.pick-input-row { display: flex; align-items: center; gap: 6px; }
+.submode-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 6px; background: #f1f5f9; }
+.submode-btn { border: 0; border-radius: 4px; padding: 5px 8px; background: transparent; color: #5b697d; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.submode-btn.active { background: #fff; color: var(--report-blue); box-shadow: 0 1px 3px rgba(27, 44, 72, .08); }
+.cell-chain-row { display: flex; align-items: center; gap: 5px; }
+.cell-chain-select { flex: 1; min-width: 0; }
+.chain-action-row { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.math-row { display: grid; grid-template-columns: minmax(0, 1fr) 48px minmax(0, 1fr); gap: 5px; }
 .operator-select :deep(.el-input__wrapper) { padding: 0 7px; }
 .condition-row { display: flex; align-items: center; gap: 6px; }
 .condition-op { width: 112px; flex: 0 0 112px; }
-.condition-label { width: 52px; color: #7c8797; font-size: 11px; flex: 0 0 52px; }
-.formula-preview { display: grid; gap: 6px; margin-top: 16px; padding: 10px; border: 1px solid #dce7f8; border-radius: 5px; background: #f7faff; }
+.condition-label { width: 52px; color: #7c8797; font-size: 11.5px; flex: 0 0 52px; }
+
+.advanced-quick-bar { display: flex; align-items: center; gap: 6px; }
+.quick-subject-select { flex: 1; min-width: 0; }
+.fn-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.fn-chip { padding: 3px 8px; border: 1px solid #dbe4f0; border-radius: 999px; background: #f8fafc; color: #365580; font-family: ui-monospace, monospace; font-size: 11px; cursor: pointer; }
+.fn-chip:hover { border-color: #93c5fd; background: #eff6ff; color: var(--report-blue); }
+
+.formula-preview { display: grid; gap: 6px; margin-top: 14px; padding: 10px; border: 1px solid #dce7f8; border-radius: 6px; background: #f7faff; }
+.preview-header { display: flex; align-items: center; justify-content: space-between; }
 .preview-label { color: var(--report-blue); font-size: 11px; font-weight: 700; }
-.preview-copy { color: #59677b; font-size: 11px; }
-.formula-preview code { display: block; overflow-wrap: anywhere; color: #244168; font-size: 11px; line-height: 1.5; }
-.inspector-actions { display: flex; align-items: center; gap: 6px; margin-top: 16px; padding-top: 12px; border-top: 1px solid #edf0f4; }
+.preview-len { color: #8c9aae; font-size: 10.5px; }
+.preview-copy { color: #3d4f66; font-size: 11.5px; line-height: 1.45; }
+.formula-preview code { display: block; overflow-wrap: anywhere; padding: 6px 8px; border-radius: 4px; background: #fff; border: 1px solid #e3ecfa; color: #244168; font-size: 11px; line-height: 1.5; }
+.preview-issue { padding: 5px 8px; border-radius: 4px; font-size: 11.5px; line-height: 1.45; }
+.preview-issue.is-warning { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+.preview-issue.is-error { background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
+
+.inspector-actions { display: flex; align-items: center; gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid #edf0f4; }
 /* 全局的 .spacer 只认 .toolbar / .topbar，这里得自己撑开，否则三个按钮会挤在左边 */
 .inspector-actions .spacer { flex: 1; }
 .inspector-toggle { flex: none; color: var(--report-muted); }
 .inspector-toggle .el-icon { margin-right: 4px; }
-.inspector-empty { display: grid; justify-items: center; gap: 8px; padding: 64px 24px; color: var(--report-muted); text-align: center; }
+.inspector-empty { display: grid; justify-items: center; gap: 8px; padding: 56px 24px; color: var(--report-muted); text-align: center; }
 .inspector-empty strong { color: #465469; font-size: 13px; }
-.inspector-empty span { font-size: 11px; }
+.inspector-empty span { font-size: 11.5px; line-height: 1.5; }
 .empty-icon { display: flex; align-items: center; justify-content: center; width: 42px; height: 42px; color: var(--report-blue); background: #edf4ff; border-radius: 50%; font-size: 20px; }
 
-.edit-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
-.badge {
-  font-family: ui-monospace, monospace; font-weight: 700; background: var(--cwq-primary);
-  color: #fff; padding: 1px 8px; border-radius: 4px;
-}
-.fn-list { margin-top: 14px; max-height: 240px; overflow: auto; font-size: 12px; }
-.fn-list.compact { max-height: 210px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #edf0f4; }
+.style-panel { display: grid; gap: 16px; }
+.style-section { display: grid; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid #edf0f4; }
+.style-section:last-of-type { border-bottom: 0; padding-bottom: 0; }
+.style-section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.style-section-head h4 { margin: 0; color: var(--report-ink); font-size: 14px; }
+.side-switch { display: inline-flex; padding: 2px; border-radius: 6px; background: #f1f5f9; }
+.side-btn { border: 0; border-radius: 4px; padding: 3px 10px; background: transparent; color: #64748b; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.side-btn.active { background: #fff; color: var(--report-blue); box-shadow: 0 1px 2px rgba(27, 44, 72, .08); }
+.style-grid { display: grid; gap: 8px; }
+.style-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.style-switches { display: grid; gap: 4px; padding-top: 2px; }
+.style-row-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 2px; }
+.style-placeholder { padding: 18px 12px; border-radius: 6px; background: #f8fafc; color: var(--report-muted); font-size: 12px; text-align: center; line-height: 1.5; }
+.width-control { display: grid; gap: 6px; }
+.width-presets { display: flex; gap: 6px; }
+.width-chip { padding: 3px 9px; border: 1px solid #dbe4f0; border-radius: 5px; background: #f8fafc; color: #475569; font-size: 11.5px; cursor: pointer; }
+.width-chip.active { border-color: var(--report-blue); background: #eff6ff; color: var(--report-blue); font-weight: 600; }
+
+.fn-list { margin-top: 12px; max-height: 220px; overflow: auto; font-size: 12px; }
+.fn-list.compact { max-height: 180px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #edf0f4; }
 .fn-title { font-weight: 600; margin-bottom: 4px; color: var(--cwq-muted); }
 .fn { display: flex; gap: 10px; padding: 3px 0; align-items: baseline; }
 .fn code { background: #f3f4f6; padding: 1px 5px; border-radius: 3px; white-space: nowrap; }
 .fn span { color: var(--cwq-muted); }
-.fn-list.compact .fn { display: grid; grid-template-columns: 1fr; gap: 4px; align-items: start; padding: 7px 0; border-bottom: 1px solid #f0f2f5; line-height: 1.5; }
+.fn-list.compact .fn { display: grid; grid-template-columns: 1fr; gap: 4px; align-items: start; padding: 6px 0; border-bottom: 1px solid #f0f2f5; line-height: 1.45; }
 .fn-list.compact .fn:last-child { border-bottom: none; }
 .fn-list.compact .fn code { min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
 .fn-list.compact .fn span { min-width: 0; overflow-wrap: anywhere; }
-code.ref { display: inline-block; margin: 2px 4px; background: #f3f4f6; padding: 1px 5px; border-radius: 3px; }
 .mb { margin-bottom: 12px; }
 
 @media (max-width: 1180px) {
   .report-toolbar-copy { min-width: 170px; }
   .report-toolbar { flex-wrap: wrap; }
   .report-toolbar-actions { margin-left: auto; }
-  .report-workspace.has-inspector { grid-template-columns: minmax(0, 1fr) 300px; }
+  .report-workspace.has-inspector { grid-template-columns: minmax(0, 1fr) 320px; }
 }
 @media (max-width: 900px) {
   .report-workspace.has-inspector { grid-template-columns: 1fr; }

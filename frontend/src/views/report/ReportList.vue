@@ -3,12 +3,18 @@
     <div class="page-head report-head">
       <div>
         <h2 class="page-title">报表</h2>
-        <p class="page-subtitle">查看账套报表，或把其他系统的报表模板迁移进来继续使用。</p>
+        <p class="page-subtitle">查看或设计账套报表、新建自定义报表，或把其他系统的报表模板迁移进来继续使用。</p>
       </div>
-      <el-button type="primary" :disabled="!store.canWrite || !store.bookId" @click="showImport = true">
-        <el-icon><Upload /></el-icon>
-        导入模板
-      </el-button>
+      <div class="report-head-actions">
+        <el-button type="primary" :disabled="!store.canWrite || !store.bookId" @click="openCreateDialog">
+          <el-icon><Plus /></el-icon>
+          新建报表
+        </el-button>
+        <el-button :disabled="!store.canWrite || !store.bookId" @click="showImport = true">
+          <el-icon><Upload /></el-icon>
+          导入模板
+        </el-button>
+      </div>
     </div>
 
     <div class="card report-card">
@@ -26,13 +32,19 @@
             <div class="report-meta">
               <el-tag v-if="row.is_builtin" size="small" effect="plain" type="info">内置</el-tag>
               <el-tag v-else-if="row.code?.startsWith('IMPORTED_')" size="small" effect="plain" type="success">已导入</el-tag>
+              <el-tag v-else-if="row.code?.startsWith('CUSTOM_')" size="small" effect="plain" type="primary">自定义</el-tag>
               <span>{{ typeName(row.type) }}</span>
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="280" align="right">
+        <el-table-column label="操作" width="340" align="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openReport(row)">打开</el-button>
+            <el-button link type="primary"
+                       :disabled="!store.canWrite || renamingId !== null || removingId !== null"
+                       @click="openCopyDialog(row)">
+              <el-icon><DocumentCopy /></el-icon>复制
+            </el-button>
             <el-button link type="primary"
                        :disabled="!store.canWrite || renamingId !== null || removingId !== null"
                        :loading="renamingId === row.id" @click="renameTemplate(row)">
@@ -53,24 +65,37 @@
     </div>
 
     <ReportImportDialog v-model="showImport" @imported="load" />
+    <ReportTemplateDialog
+      v-model="templateDialog.visible"
+      :mode="templateDialog.mode"
+      :source="templateDialog.source"
+      :templates="templates"
+      @created="onTemplateCreated"
+    />
   </div>
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useExternalChange } from '@/composables/useExternalChange'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, EditPen, Upload } from '@element-plus/icons-vue'
+import { Delete, DocumentCopy, EditPen, Plus, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/report'
 import { useSessionStore } from '@/stores/session'
 import ReportImportDialog from '@/components/ReportImportDialog.vue'
+import ReportTemplateDialog from '@/components/ReportTemplateDialog.vue'
 import { visibleTemplates } from '@/utils/reportTemplates'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 
 const templates = ref([])
 const { loading, run, isStale, invalidate } = useLatestLoad('report/list')
 const showImport = ref(false)
+const templateDialog = reactive({
+  visible: false,
+  mode: 'create',
+  source: null,
+})
 const renamingId = ref(null)
 const removingId = ref(null)
 const store = useSessionStore()
@@ -104,6 +129,27 @@ async function load() {
 
 function openReport(row) {
   router.push(`/reports/${row.id}`)
+}
+
+function openCreateDialog() {
+  templateDialog.mode = 'create'
+  templateDialog.source = null
+  templateDialog.visible = true
+}
+
+function openCopyDialog(row) {
+  templateDialog.mode = 'copy'
+  templateDialog.source = row
+  templateDialog.visible = true
+}
+
+async function onTemplateCreated({ template: created, openAfter, enterDesign }) {
+  if (!alive) return
+  if (openAfter && created?.id) {
+    router.push(enterDesign ? `/reports/${created.id}?design=1` : `/reports/${created.id}`)
+    return
+  }
+  await load()
 }
 
 async function renameTemplate(row) {
@@ -181,10 +227,10 @@ useExternalChange((detail) => {
 </script>
 
 <style scoped>
-.report-head { align-items: flex-start; }
+.report-head { align-items: flex-start; gap: 16px; }
 .page-subtitle { margin: 6px 0 0; color: #8b98aa; font-size: 12.5px; line-height: 1.5; }
-.report-head > .el-button { margin-top: 1px; }
-.report-head > .el-button :deep(.el-icon) { margin-right: 5px; }
+.report-head-actions { display: flex; align-items: center; gap: 8px; margin-top: 1px; flex-wrap: wrap; }
+.report-head-actions :deep(.el-icon) { margin-right: 5px; }
 .report-card { padding: 18px 20px; border-radius: 12px; }
 .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 14px; }
 .section-heading h3 { margin: 0; color: #33435a; font-size: 15px; font-weight: 650; }
@@ -199,6 +245,6 @@ useExternalChange((detail) => {
 }
 .report-name { color: var(--cwq-primary); text-decoration: none; font-weight: 600; }
 .report-name:hover { text-decoration: underline; }
-.report-meta { display: flex; align-items: center; gap: 7px; margin-top: 7px; color: #9aa5b5; font-size: 11.5px; }
+.report-meta { display: flex; align-items: center; gap: 7px; margin-top: 7px; color: #9aa5b5; font-size: 11.5px; flex-wrap: wrap; }
 .report-meta :deep(.el-tag) { height: 20px; line-height: 18px; }
 </style>
