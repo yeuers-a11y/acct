@@ -10,6 +10,70 @@
 也要写**）、留下了什么已知问题。**没跑的闸门不写，就等于默认它过了** ——
 这是这类流水最常见的失真方式。
 
+## 2026-12-25 · 生产机 43.138.178.174（发票自动制证配置防丢失）`6bbbcab76a3b`
+
+**上的是什么**：本地产物（按 CI 逐字打包命令在本地出），HEAD
+`6bbbcab76a3ba1d3dcaa377cdeed6b338ee48cbb`（线上被替换的是 `d42020ad78dc`）。
+12 个文件：后端模型/接口/服务/迁移 0093/测试，前端 `InvoiceImport.vue` 与
+`api/invoice.js` 及 3 个前端回归测试。
+
+**这一趟要解决的事**：发票导入「自动制证配置」偶发丢失。修复四条路径：
+刷新/关页签不走组件卸载，`pagehide` 用 keepalive fetch 补发防抖里与在途的
+最新配置，切后台也顺手发掉；保存失败不再吞掉期间的新改动（同内容不重试、
+新内容重新排队）；`loadAll` 先等在途保存落地再读配置；整包覆盖加乐观并发
+版本号（`invoice_config.version`，迁移 `0093_invoice_config_version`），版本
+对不上回 409，前端停止自动保存并提示刷新。不带版本号的老调用维持原语义。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端配置/并发/迁移/相邻测试 | **通过** | `test_invoice_config_version.py`、`test_invoice_config_defaults.py`、`test_invoice_config_concurrency.py` 12 passed；`test_migration_guardrails.py` 46 passed；相邻发票与账套删除 69 passed |
+| 前端 `node --test tests/` | **516 pass / 0 fail** | 含本轮新增的离页补发、失败续存、409 冲突、版本号传递、加载等待在途保存断言 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 生产静态构建；入口 `index-TyoGjyEh.js` |
+| `tools/check-artifact-clean.py` | **通过** | 后端 493 / deploy 52 / 前端 392 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| 本地 / 目标机 `sha256sum --check` | **3 个 OK / 3 个 OK** | `dist-artifacts/release-6bbbcab76a3b/` → `/root/cwq-release-6bbbcab76a3b/artifact/` |
+| 发布后体检 | **7/7 通过，退出码 0** | 日志 `/root/deploy-6bbbcab76a3b.log` |
+| 后端全量 pytest（本地） | **未跑** | 只跑了配置、迁移与相邻用例；全量留给 push 后触发的 CI |
+| `docker build` / `test_deploy.sh`（本地） | **未跑** | `deploy/` 未改；发布脚本与产物同版（`14a1eaed335a`） |
+
+### 投放与发布
+
+本地出产物到 `dist-artifacts/release-6bbbcab76a3b/`，五个文件 scp 投放
+`/root/cwq-release-6bbbcab76a3b/artifact/`；目标机复核校验和后从产物解出
+发布脚本，`setsid` 脱离 SSH 会话执行，四个参数一次给全。全程约 54 秒：
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 18:04:26 | 授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版（`14a1eaed335a`） |
+| 18:04:26 | 备份现网版本到 `.releases/20261225-180426`；锁文件一致，依赖不变 |
+| 18:04:37 | 数据库备份完成（`database-before-migration.sql`，289,246 行） |
+| 18:04:37 | 迁移 `0092_sharedcard_alloc_row_index -> 0093_invoice_config_version` 完成；schema 版本 `0093_invoice_config_version (head)` |
+| 18:04:40 | 代码切到 `6bbbcab76a3b`；OSS 静态资源 181 个，上传 104、跳过 77 |
+| 18:05:13 | 前端 `dist -> releases/dist-6bbbcab76a3b-20261225-180426` |
+| 18:05:18 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 18:05:20 | 7/7 发布后体检通过，**退出码 0，发布完成** |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | `active` |
+| `https://acct.xins.live/api/health` | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `6bbbcab76a3b` |
+| Alembic 当前版本 | `0093_invoice_config_version (head)` |
+| `invoice_config` 存量数据 | 9 行，税号长度完好，`version` 均为 1 |
+| 重启后日志 | `journalctl -u cwq-api --since "2026-12-25 18:05:10" -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- 没有在真实浏览器里点测自动保存的新行为（刷新前 0.4 秒内改配置、双页签并发
+  改配置回 409）；替代证据是前端 516 条用例与线上版本对账。
+- 已打开着的浏览器窗口要刷新一次，旧 chunk 会 404。
+- push 后 GitHub Actions 全量 CI 在后台继续跑，本轮发布未等它结束。
+
+---
+
 ## 2026-12-25 · 生产机 43.138.178.174（报表设计：公式编辑器 / 双栏样式 / 模板新建复制）`d42020ad78dc`
 
 **上的是什么**：CI 产物（GitHub Actions run `51742451732`，`master` 推送），HEAD
