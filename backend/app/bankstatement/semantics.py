@@ -13,7 +13,6 @@ Excel、网页版、CSV 还是 PDF，到这里都是同一种东西。
 from __future__ import annotations
 
 import hashlib
-import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -602,6 +601,37 @@ def _clean_account(text: str) -> str:
     return ""
 
 
+#: 「期末余额:」那一行本身。**金额必须与标签在同一行**（见
+#: :func:`_declared_closing` 的说明），所以字符类里只留同行可以出现的空白。
+_CLOSING_LINE = re.compile(
+    r"期末(?:账户)?余额[:：]?[ \t\u3000]*([\d,，]*\d(?:\.\d+)?)")
+
+
+def _declared_closing(lines: list[str]) -> Decimal | None:
+    """文件自己报的**期末余额** —— 只在**同一行**里找标签后面的那个数。
+
+    **为什么不能拼成一整段再找**（原来就是这么做的，踩过）：
+    兴业那份 PDF 的表头印着「期末账户余额:」而**后面没有值**（值是空的，
+    文本层里压根没有数）。把各行用空格拼成一段之后，这个空标签后面紧跟着
+    页脚的第一句「1、如需校验电子回单，…」—— 正则的 ``\\s*`` 跨过行边界，
+    把页脚里的序号 **1** 当成了期末余额 **1.00**。于是这份对账单的期末
+    成了 1.00，倒推出来的期初成了 ``1.00 − 464450 + 208772.89 = −255676.11``，
+    余额衔接一口气报出三条红色错误 —— 而原件本身一点毛病没有。
+
+    标签后面在同一行里没有数，就当作「文件没写」：交给
+    :func:`_closing_from_rows` 从余额列去推（推得出才用，推不出留空）。
+    宁可少一个数，也不要一个从别处捡来的数。
+    """
+    for line in lines:
+        match = _CLOSING_LINE.search(line or "")
+        if not match:
+            continue
+        value = parse_amount(match.group(1))
+        if value is not None:
+            return value
+    return None
+
+
 def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
     """从表头之外的自由文本里抽账户信息。"""
     blob = " ".join(lines)
@@ -647,8 +677,7 @@ def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
     meta.period_start, _ = parse_date(start)
     meta.period_end, _ = parse_date(end)
 
-    closing = _search(r"期末(?:账户)?余额[:：]?\s*([\d,，\. ]+)", blob)
-    meta.closing_balance = parse_amount(closing) if closing else None
+    meta.closing_balance = _declared_closing(lines)
 
     meta.declared_expense_count = _int_or_none(
         _search(r"支出笔数[:：]?\s*(\d+)", blob)
@@ -950,29 +979,25 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
     return result
 
 
-def _link_ok(previous: StatementRow | None, current: StatementRow | None) -> bool:
-    """「上一笔的余额 ± 这一笔的金额 = 这一笔的余额」这一段接不接得上。
+def _before_balance(row: StatementRow) -> Decimal | None:
+    """这一笔**交易前**的余额 = 交易后余额 ∓ 金额。
 
-    **接不上不算错**：这一笔的金额认不出来（``None``）时，这一段**没法验**，
-    验不了的事不当它错 —— 当成「过」才是诚实的做法。
+    判「同一秒的几笔谁先谁后」用的就是它：后一笔的交易前余额必须等于
+    前一笔的交易后余额。
     """
-    if previous is None or current is None:
-        return True
-    if current.amount is None or previous.balance is None or current.balance is None:
-        return True
-    delta = abs(previous.balance - current.balance)
-    return abs(delta - abs(current.amount)) <= Decimal("0.05")
-
-
-#: 一组「同一秒」的流水最多试多少种排法。``6! = 720`` 种，每种验几段链 ——
-#: 够快，也够把「同一秒里挤了十几笔」那种极端情况挡在外面。
-_MAX_TIE_PERMUTATIONS = 6
+    if row.balance is None or row.amount is None:
+        return None
+    if row.direction == "IN":
+        return row.balance - row.amount
+    if row.direction == "OUT":
+        return row.balance + row.amount
+    return None
 
 
 def _order_tie_groups(ordered: list[StatementRow]) -> list[StatementRow]:
     """同一秒的几笔，谁先谁后 —— 由**余额链**决定。
 
-    **为什么需要**：有的银行会把两笔印成**同一秒**。兴业那份就有：冲账那笔
+    **为什么需要**：有的银行会把几笔印成**同一秒**。兴业那份就有：冲账那笔
     和它撤销的那笔，时间戳完全一样（``19:13:38`` 两笔）。按时间排序时它们
     谁先谁后是**任意的**（排序键一样，顺序只能靠文件里本来谁在前面），
     而**余额链**是唯一的判据。
@@ -980,9 +1005,22 @@ def _order_tie_groups(ordered: list[StatementRow]) -> list[StatementRow]:
     排错了会怎样：余额链**接不上** → 推不出期末余额 → 期末余额对账整个用不了，
     界面上还会说「对账单未提供余额列」—— 而**余额列明明有**。
 
-    **排不出来就保持原样**：宁可不给期末余额，也不要给一个错的。
+    **判法：接着上一组的最后一笔往下走。** 上一组最后一笔的交易后余额是
+    已知的，这一组里「交易前余额 == 它」的那一笔就该排第一；它的交易后
+    余额又决定下一笔……如此走完整组。
+
+    **以前不是这么做的**（踩过）：那时把整组做全排列（≤6 笔），还要求
+    「最后一笔接得上后面那一组」—— 可后面那一组自己还没排，拿它文件里
+    的第一行当锚点，等于拿一个可能是错的答案去验另一个答案。兴业 2025-09
+    那份有连续三组同一秒各两笔（09:24:44 / :45 / :46），第一组就被后面
+    那组的错锚点卡住，整组保持文件顺序（那是倒序），余额链一路接不上，
+    期末余额于是推不出来（界面上期初/期末都是空的）。顺着链走之后，只要
+    余额列本身接得上，组多大都能排出来。
+
+    **走不通就保持原样**：宁可不给期末余额，也不要给一个错的。
     """
     out: list[StatementRow] = []
+    previous: Decimal | None = None
     index = 0
     total = len(ordered)
     while index < total:
@@ -991,34 +1029,56 @@ def _order_tie_groups(ordered: list[StatementRow]) -> list[StatementRow]:
         while end < total and (ordered[end].tx_date, ordered[end].tx_time or "") == key:
             end += 1
         group = ordered[index:end]
-        out.extend(group if len(group) == 1 else _resolve_tie_group(group, ordered, index, end))
+        if len(group) > 1:
+            group = _resolve_tie_group(group, previous)
+        out.extend(group)
+        previous = out[-1].balance
         index = end
     return out
 
 
-def _resolve_tie_group(group: list[StatementRow], ordered: list[StatementRow],
-                       start: int, end: int) -> list[StatementRow]:
-    """一组「同一秒」的流水 → 排出来的顺序。
+def _resolve_tie_group(group: list[StatementRow], previous: Decimal | None
+                       ) -> list[StatementRow]:
+    """一组「同一秒」的流水 → 按余额链排出来的顺序。
 
-    判据是**余额链**：这一组按某种顺序摆好时，前一笔接得上第一笔、组内
-    接得上、最后一笔接得上后一笔，就用那个顺序。
+    - 有上一笔余额 ``previous`` 时：这一组里交易前余额等于它的那一笔排第一，
+      它的交易后余额决定下一笔……（倒序印流的文件里，一组两笔就是靠这个
+      先后翻正的，比如建行那份 11-16 15:53:47 的两笔）。
+    - **没有上一笔可锚时（第一组）**：挑「交易前余额不等于本组任何一笔的
+      交易后余额」的那一笔当第一笔 —— 也就是没有人排在它后面的那一笔。
+      不这么挑，第一组两笔就只能按文件顺序猜：那份建行文件的第一组是
+      倒序印的（28000 那笔在前、1.00 那笔在后），猜错余额链就接不上，
+      期末余额推不出来。
 
-    **都接不上就保持原样**（返回 ``group``）—— 宁可不给期末余额，
-    也不要给一个错的。
+    **任何一步找不到或找到不止一笔，就整组保持原样**（返回 ``group``）
+    —— 宁可不给期末余额，也不要给一个错的。
     """
-    if len(group) > _MAX_TIE_PERMUTATIONS:
-        return group
-    before = ordered[start - 1] if start > 0 else None
-    after = ordered[end] if end < len(ordered) else None
-    for candidate in itertools.permutations(group):
-        if not _link_ok(before, candidate[0]):
-            continue
-        if not _link_ok(candidate[-1], after):
-            continue
-        if all(_link_ok(candidate[index], candidate[index + 1])
-               for index in range(len(candidate) - 1)):
-            return list(candidate)
-    return group
+    remaining = list(group)
+    picked: list[StatementRow] = []
+    current = previous
+    ending: dict[Decimal, int] = {}
+    for row in group:
+        if row.balance is not None:
+            ending[row.balance] = ending.get(row.balance, 0) + 1
+    while remaining:
+        if current is None:
+            matches = []
+            for row in remaining:
+                before = _before_balance(row)
+                if before is not None and ending.get(before, 0) == 0:
+                    matches.append(row)
+        else:
+            matches = [row for row in remaining if _before_balance(row) == current]
+        if len(matches) != 1:
+            return group
+        row = matches[0]
+        picked.append(row)
+        remaining.remove(row)
+        if row.balance is None:
+            return group
+        ending[row.balance] -= 1
+        current = row.balance
+    return picked
 
 
 def _closing_from_rows(rows: list[StatementRow],
