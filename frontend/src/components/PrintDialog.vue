@@ -148,6 +148,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Printer } from '@element-plus/icons-vue'
 import PrintPreview from '@/components/PrintPreview.vue'
 import { loadPrintHtml, openPrintWindow, printWindow, templateMeta, templates as loadTemplates } from '@/api/print'
+import { errorText } from '@/utils/errorText'
 import { pickPapers, slotsPerPage } from '@/utils/paper'
 import { PRINT_ORDER_DEFAULTS, printOrderParam } from '@/utils/printOrder'
 import {
@@ -367,7 +368,7 @@ async function initTemplates(seq, bookId, scope, initialTemplateId) {
     tplList.value = loaded || []
   } catch (e) {
     if (!current()) return false
-    error.value = e?.response?.data?.detail || '打印模板加载失败'
+    error.value = typeof errorText === 'function' ? errorText(e, '打印模板加载失败') : (e?.response?.data?.detail || '打印模板加载失败')
     return false
   }
   if (!current()) return false

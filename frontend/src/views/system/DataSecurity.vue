@@ -106,7 +106,7 @@
       <div class="card-head">
         <h3 class="card-title">备份记录</h3>
         <div class="card-actions">
-          <el-radio-group v-model="scopeFilter" size="small" @change="loadRuns">
+          <el-radio-group v-model="scopeFilter" size="small">
             <el-radio-button label="all">全部</el-radio-button>
             <el-radio-button label="success">成功</el-radio-button>
             <el-radio-button label="failed">失败</el-radio-button>
@@ -276,17 +276,18 @@ async function persistConfig() {
 }
 
 let runsSeq = 0
-async function loadRuns() {
+async function loadRuns(opts) {
   if (!alive) return false
+  const silent = Boolean(opts?.silent)
   const mine = ++runsSeq
-  loadingRuns.value = true
+  if (!silent) loadingRuns.value = true
   try {
     const next = await api.getBackupRuns(100)
     if (!alive || mine !== runsSeq) return false
     runs.value = next
     return true
   } finally {
-    if (mine === runsSeq) loadingRuns.value = false
+    if (mine === runsSeq && !silent) loadingRuns.value = false
   }
 }
 
@@ -420,7 +421,8 @@ function poll() {
     inFlight = true
     try {
       tries += 1
-      await loadRuns()
+      // 后台轮询静默更新记录表，避免每 3 秒闪白遮罩打断查看或复制 OSS 路径。
+      await loadRuns({ silent: true })
     } catch {
       // 单次轮询失败不终止后续重试，页面仍可手动刷新。
     } finally {

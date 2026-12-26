@@ -1,5 +1,6 @@
 import { getCurrentScope, onScopeDispose, ref } from 'vue'
 import { isCanceled } from '@/api/client'
+import { failureText } from '@/utils/errorText'
 
 /** 这一趟已经过期 —— 结果**不该**被采纳，调用方要原样跳过。 */
 export const STALE = Symbol('stale-response')
@@ -114,7 +115,11 @@ export function useLatestLoad(key) {
       // 被自己掐掉的那一趟、以及过期的那一趟，都不是错：过期那趟对应的
       // 条件用户早就改掉了，报错只会把红字指在一个没人再看的条件上。
       if (!alive || isCanceled(e) || mine !== seq) return STALE
-      error.value = e?.message || '加载失败'
+      // 优先展示后端中文 detail 或中文网络/超时说明，避免页内提示条暴露英文机器报错；
+      // 保留 typeof 判空以兼容抠函数体执行的单测夹具。
+      error.value = typeof failureText === 'function'
+        ? failureText(e, '加载失败')
+        : (e?.message || '加载失败')
       throw e
     } finally {
       // 只有最新一代配把 loading 收掉 —— 否则过期那趟的 finally 会把

@@ -17,6 +17,15 @@
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :closable="false" show-icon style="margin-bottom: 12px">
+      <template #title>
+        <div class="alert-row">
+          <span>加载失败：{{ loadError }}。请检查网络后重试。</span>
+          <el-button size="small" type="danger" plain @click="load">重试</el-button>
+        </div>
+      </template>
+    </el-alert>
+
     <div class="card report-card">
       <div class="section-heading">
         <div>
@@ -89,7 +98,7 @@ import { visibleTemplates } from '@/utils/reportTemplates'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 
 const templates = ref([])
-const { loading, run, isStale, invalidate } = useLatestLoad('report/list')
+const { loading, error: loadError, run, isStale, invalidate } = useLatestLoad('report/list')
 const showImport = ref(false)
 const templateDialog = reactive({
   visible: false,
@@ -228,6 +237,8 @@ useExternalChange((detail) => {
 
 <style scoped>
 .report-head { align-items: flex-start; gap: 16px; }
+.alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+:deep(.el-alert__content) { flex: 1; }
 .page-subtitle { margin: 6px 0 0; color: #8b98aa; font-size: 12.5px; line-height: 1.5; }
 .report-head-actions { display: flex; align-items: center; gap: 8px; margin-top: 1px; flex-wrap: wrap; }
 .report-head-actions :deep(.el-icon) { margin-right: 5px; }

@@ -16,7 +16,7 @@
            工具栏宽度跟着输入内容变来变去，整排控件左右跳。
            要清空就全选退格。 -->
       <el-input v-model="query.keyword" placeholder="凭证号 / 摘要" title="填完按回车查询"
-                style="width: 108px" @keyup.enter="load" />
+                style="width: 108px" @keyup.enter="onSearchEnter" />
       <el-tooltip content="按分录金额筛选：凭证里有任意一行落在这个区间，整张都会被列出来" placement="top">
         <span class="muted">分录金额</span>
       </el-tooltip>
@@ -32,11 +32,11 @@
            （用户 2026-10-23：「宽度太大了，这不好看」）。 -->
       <el-input-number v-model="query.min_amount" class="amt-input" :controls="false" :min="0"
                        :precision="2" :value-on-clear="null" placeholder="从"
-                       style="width: 92px" @keyup.enter="load" />
+                       style="width: 92px" @keyup.enter="onSearchEnter" />
       <span class="muted">—</span>
       <el-input-number v-model="query.max_amount" class="amt-input" :controls="false" :min="0"
                        :precision="2" :value-on-clear="null" placeholder="到"
-                       style="width: 92px" @keyup.enter="load" />
+                       style="width: 92px" @keyup.enter="onSearchEnter" />
 
       <span class="spacer" />
 
@@ -183,7 +183,7 @@
           v-model:page-size="query.page_size"
           :page-sizes="[20, 50, 100, 200]"
           @current-change="load"
-          @size-change="load"
+          @size-change="search"
         />
       </div>
     </div>
@@ -419,6 +419,17 @@ async function load(opts) {
   }
   loadCheck()
 }
+/** 条件或每页条数变化时回第一页，避免停在旧页码漏看前几页或触发二次夹回请求。 */
+function search() {
+  query.page = 1
+  load()
+}
+
+function onSearchEnter(e) {
+  if (e?.isComposing || e?.keyCode === 229) return
+  search()
+}
+
 /**
  * 切回前台（窗口重新拿到焦点 / 标签页重新可见）时重取一次。
  *

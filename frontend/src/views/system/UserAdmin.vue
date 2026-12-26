@@ -43,7 +43,7 @@
           ' 改法：' + (protection.source_bucketing.fix_hint || '')"
       />
 
-      <el-table :data="users" border size="default">
+      <el-table v-loading="loading" :data="users" border size="default">
         <el-table-column prop="username" label="账号" width="130" />
         <el-table-column prop="real_name" label="姓名" width="130" />
         <el-table-column label="状态" width="90">
@@ -183,13 +183,14 @@
     <!-- 重置密码 -->
     <el-dialog v-model="dlgReset" title="重置密码" width="420px"
                :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
-      <el-form label-width="80px">
+      <el-form label-width="80px" @submit.prevent="savePassword">
         <el-form-item label="用户">
           <span>{{ target?.real_name || target?.username }}</span>
         </el-form-item>
         <el-form-item label="新密码">
           <el-input v-model="newPassword" type="password" show-password
-                    :placeholder="`至少 ${PASSWORD_MIN} 位`" :disabled="busy" />
+                    :placeholder="`至少 ${PASSWORD_MIN} 位`" :disabled="busy"
+                    @keyup.enter="savePassword" />
         </el-form-item>
       </el-form>
       <!-- 重置密码 = 撤销该账号的全部在用令牌（审计 P2-01）。
@@ -221,6 +222,7 @@ const store = useSessionStore()
 const router = useRouter()
 const users = ref([])
 const books = ref([])
+const loading = ref(false)
 const busy = ref(false)
 
 // 正在保存「拓展功能」的用户 id。两个勾共用一个排队位：不串行的话，
@@ -326,12 +328,18 @@ onBeforeUnmount(() => {
 async function load() {
   if (!alive) return
   const seq = ++loadSeq
-  const nextUsers = await sysApi.users()
-  if (!alive || seq !== loadSeq) return
-  users.value = nextUsers
-  const nextBooks = await sysApi.allBooks()
-  if (!alive || seq !== loadSeq) return
-  books.value = nextBooks
+  if (typeof loading !== 'undefined') loading.value = true
+  try {
+    const nextUsers = await sysApi.users()
+    if (!alive || seq !== loadSeq) return
+    const nextBooks = await sysApi.allBooks()
+    if (!alive || seq !== loadSeq) return
+    // 等用户与账套列表都取回后再一起渲染，避免授权列先闪出「#id · 角色」再跳成账套名。
+    books.value = nextBooks
+    users.value = nextUsers
+  } finally {
+    if (typeof loading !== 'undefined' && seq === loadSeq) loading.value = false
+  }
   const regSeq = registrationSeq
   try {
     const reg = await sysApi.getRegistration()

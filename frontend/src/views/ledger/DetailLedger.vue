@@ -41,7 +41,7 @@
                      @change="onOnlyMovedChange" />
         <div class="ledger-toolbar__actions">
           <el-button @click="previewHtml">打印预览</el-button>
-              <el-button type="primary" @click="exportXlsx">导出 Excel</el-button>
+              <el-button type="primary" :loading="exporting" :disabled="!store.bookId || !toId || exporting" @click="exportXlsx">导出 Excel</el-button>
         </div>
       </div>
     </div>
@@ -561,9 +561,13 @@ function onFilterChange() { page.value = 1; load() }
 function onOnlyMovedChange() { page.value = 1 }
 
 /** 空表时说的话要分得清「没选科目」和「选中的区间确实一笔没有」。 */
-const emptyText = computed(() => (showOnlyMoved.value && onlyMoved.value && data.value.rows.length
-  ? '所选期间内没有发生额'
-  : '请先选择科目'))
+const emptyText = computed(() => {
+  if (showOnlyMoved.value && onlyMoved.value && data.value.rows.length) {
+    return '所选期间内没有发生额'
+  }
+  if (isComprehensive.value || subjectId.value) return '所选期间内没有数据'
+  return '请先选择科目'
+})
 
 /**
  * 起止倒置时把另一头一起带过去。
@@ -940,12 +944,20 @@ const printParams = computed(() => ledgerPrintParams({
   skipEmpty: printSkipEmpty.value,
 }))
 
-function exportXlsx() {
-  // 导出与打印共用同一份参数：屏幕上是「起始月 ~ 结束月」这一段，
-  // 导出也得是这一段 —— 审计第 7.3 节把「明细账导出：区间与页面显示一致」
-  // 列为验收项。
-  downloadFile(`/books/${store.bookId}/print/detail-ledger.xlsx`,
-    { ...printParams.value }, '明细账.xlsx')
+const exporting = ref(false)
+
+async function exportXlsx() {
+  if (exporting.value || !store.bookId || !toId.value) return
+  exporting.value = true
+  try {
+    // 导出与打印共用同一份参数：屏幕上是「起始月 ~ 结束月」这一段，
+    // 导出也得是这一段 —— 审计第 7.3 节把「明细账导出：区间与页面显示一致」
+    // 列为验收项。
+    await downloadFile(`/books/${store.bookId}/print/detail-ledger.xlsx`,
+      { ...printParams.value }, '明细账.xlsx')
+  } finally {
+    exporting.value = false
+  }
 }
 </script>
 

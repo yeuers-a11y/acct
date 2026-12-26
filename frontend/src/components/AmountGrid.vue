@@ -31,9 +31,6 @@
       @click="onClick"
       @blur="onBlur"
       @keydown="onKeydown"
-      @keydown.enter.prevent="$emit('enter')"
-      @keydown.up.prevent="$emit('up')"
-      @keydown.down.prevent="$emit('down')"
     />
     <!-- 超位提示：角上一个小三角 + 一条提示说清楚这一格怎么了。
          这一格只有 11 个数位的位置，值再长也落不下（钱没有第 10 个「元」位）。
@@ -327,6 +324,12 @@ function toggleSign() {
 }
 
 function onKeydown(e) {
+  // 中文输入法组合期间放行，避免未上屏时回车或方向键误跳格。
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') { e.preventDefault(); emit('enter'); return }
+  if (e.key === 'ArrowUp') { e.preventDefault(); emit('up'); return }
+  if (e.key === 'ArrowDown') { e.preventDefault(); emit('down'); return }
+
   const inp = el.value
   if (!inp) return
 

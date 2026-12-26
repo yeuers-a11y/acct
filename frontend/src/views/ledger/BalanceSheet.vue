@@ -51,7 +51,7 @@
            要打当前页的原始表格，浏览器自己的打印（⌘P）就有。 -->
       <div class="toolbar-actions">
         <el-button @click="previewHtml">打印预览</el-button>
-        <el-button type="primary" @click="exportXlsx">导出 Excel</el-button>
+        <el-button type="primary" :loading="exporting" :disabled="!store.bookId || !periodId || exporting" @click="exportXlsx">导出 Excel</el-button>
       </div>
     </div>
 
@@ -317,13 +317,21 @@ const printParams = computed(() => ({
   subject_scope: scope.value,
 }))
 
-function exportXlsx() {
-  // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
-  const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
-  downloadFile(`/books/${store.bookId}/print/balance.xlsx`, { ...printParams.value },
-    isRange.value
-      ? `${book}科目余额表_${fromCode.value}_${periodCode.value}.xlsx`
-      : `${book}科目余额表_${periodCode.value}.xlsx`)
+const exporting = ref(false)
+
+async function exportXlsx() {
+  if (exporting.value || !store.bookId || !periodId.value) return
+  exporting.value = true
+  try {
+    // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
+    const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
+    await downloadFile(`/books/${store.bookId}/print/balance.xlsx`, { ...printParams.value },
+      isRange.value
+        ? `${book}科目余额表_${fromCode.value}_${periodCode.value}.xlsx`
+        : `${book}科目余额表_${periodCode.value}.xlsx`)
+  } finally {
+    exporting.value = false
+  }
 }
 
 onMounted(async () => {
@@ -345,8 +353,13 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], async () =>
   alignPeriod()
   await load()
 })
-watch(() => store.periodId, alignPeriod)
-watch([periodId, fromId], load)
+watch(() => store.periodId, () => {
+  const prev = periodId.value
+  const prevFrom = fromId.value
+  alignPeriod()
+  // 仅当顶栏期间切换确实引发本页期间归位变动时才重查，避免与 @change 双重发请求。
+  if (periodId.value !== prev || fromId.value !== prevFrom) load()
+})
 </script>
 
 <style scoped>

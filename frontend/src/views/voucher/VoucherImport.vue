@@ -38,6 +38,11 @@
           </template>
         </el-upload>
 
+        <div v-if="file" class="selected-file mb">
+          <span class="selected-file-name" :title="file.name">已选文件：{{ file.name }}</span>
+          <el-button link type="danger" :disabled="uploading" @click="file = null">移除</el-button>
+        </div>
+
         <div class="row">
           <el-button type="primary" :disabled="!file || uploading" :loading="uploading" @click="upload">
             <el-icon><Upload /></el-icon>&nbsp;上传并解析
@@ -108,7 +113,7 @@
             </template>
           </el-table-column>
           <el-table-column label="金额" width="130" align="right">
-            <template #default="{ row }">{{ row.total_debit }}</template>
+            <template #default="{ row }"><span class="money">{{ reportNumber(row.total_debit) }}</span></template>
           </el-table-column>
           <el-table-column label="校验" width="90" align="center">
             <template #default="{ row }">
@@ -125,7 +130,7 @@
                      :loading="committing" @click="commit">
             确认导入 {{ result.ok_count }} 张
           </el-button>
-          <el-button :disabled="committing || discarding" @click="step = 0">重新选择文件</el-button>
+          <el-button :disabled="committing || discarding" @click="step = 0; file = null">重新选择文件</el-button>
           <el-button text :disabled="committing || discarding" :loading="discarding"
                       @click="discard">丢弃该批次</el-button>
         </div>
@@ -153,7 +158,7 @@
     <el-card shadow="never" class="mt">
       <template #header><span class="title">导入历史</span></template>
       <el-table :data="history" size="small" border>
-        <el-table-column prop="filename" label="文件" min-width="180" />
+        <el-table-column prop="filename" label="文件" min-width="180" show-overflow-tooltip />
         <el-table-column label="状态" width="100">
           <template #default="{ row }">
             <el-tag size="small" :type="statusType(row.status)">{{ statusText(row.status) }}</el-tag>
@@ -180,6 +185,7 @@ import { downloadFile } from '@/api/print'
 import { useSessionStore } from '@/stores/session'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { formatDateTime } from '@/utils/datetime'
+import { reportNumber } from '@/utils/format'
 
 const store = useSessionStore()
 let alive = true
@@ -233,7 +239,8 @@ async function upload() {
     result.value = parsed
     step.value = 1
   } catch (e) {
-    if (alive) ElMessage.error(e?.response?.data?.detail || '上传解析失败')
+    // 有后端 detail 时全局拦截器已弹出提示，此处仅在无 detail 时补兜底文案避免双弹。
+    if (alive && !e?.response?.data?.detail) ElMessage.error('上传解析失败')
   } finally {
     uploading.value = false
   }
@@ -291,7 +298,7 @@ async function commit() {
     try {
       res = await voucherApi.commitImport(bookId, batchId)
     } catch (e) {
-      if (alive) ElMessage.error(e?.response?.data?.detail || '确认导入失败')
+      if (alive && !e?.response?.data?.detail) ElMessage.error('确认导入失败')
       return
     }
     if (!alive) return
@@ -324,7 +331,7 @@ async function discard() {
     ElMessage.success('已丢弃')
     reset()
   } catch (e) {
-    if (alive) ElMessage.error(e?.response?.data?.detail || '丢弃失败')
+    if (alive && !e?.response?.data?.detail) ElMessage.error('丢弃失败')
   } finally {
     discarding.value = false
   }
@@ -359,6 +366,8 @@ onMounted(loadHistory)
 .row { display: flex; gap: 10px; align-items: center; }
 .mt { margin-top: 14px; }
 .mb { margin-bottom: 14px; }
+.selected-file { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid #d9e6ff; border-radius: 6px; background: #f4f8ff; font-size: 13px; }
+.selected-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #1f2329; }
 .mt-xs { margin-top: 6px; }
 .entry { display: flex; gap: 10px; font-size: 12px; line-height: 1.7; }
 .entry .sub { width: 190px; }

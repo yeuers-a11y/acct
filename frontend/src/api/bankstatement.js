@@ -1,4 +1,5 @@
 import { http } from './client'
+import { errorText, failureText } from '@/utils/errorText'
 
 /**
  * 流水对账接口。
@@ -49,10 +50,15 @@ export const reparse = (bookId, id, payload = {}) =>
 export async function downloadOriginal(bookId, id, fallbackName = '对账单') {
   let res
   try {
-    res = await http.get(`/books/${bookId}/bank-statements/${id}/file`, { responseType: 'blob' })
+    // 响应体是 blob，错误原因必须由这里异步解包再交给调用方提示，
+    // 标 silent 避免全局拦截器先弹一条笼统错误造成双弹窗。
+    res = await http.get(`/books/${bookId}/bank-statements/${id}/file`, {
+      responseType: 'blob',
+      silent: true,
+    })
   } catch (e) {
     const detail = await blobDetail(e?.response)
-    throw new Error(detail || '下载失败')
+    throw new Error(detail || failureText(e, '下载失败'))
   }
   if ((res.headers['content-type'] || '').includes('application/json')) {
     const detail = await blobDetail(res)
@@ -61,9 +67,14 @@ export async function downloadOriginal(bookId, id, fallbackName = '对账单') {
   saveBlob(res.data, filenameOf(res) || fallbackName)
 }
 
-function blobDetail(res) {
+/**
+ * 从 blob 响应解出后端错误文案。
+ * 必须是 async：`res.data.text()` 返回 Promise，直接 JSON.parse 会必抛 SyntaxError。
+ */
+async function blobDetail(res) {
   try {
-    return JSON.parse(res.data.text())?.detail
+    const data = JSON.parse(await res.data.text())
+    return errorText({ response: { data } }, '') || null
   } catch {
     return null
   }

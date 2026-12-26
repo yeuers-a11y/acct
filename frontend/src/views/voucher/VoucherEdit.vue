@@ -28,7 +28,7 @@
            一部分，不是筛选项 —— 一个手滑的 × 把日期抹掉，比日期框窄一点
            严重得多，而且页面上没有任何入口能把它找回来。 -->
       <el-date-picker v-model="form.voucher_date" type="date" value-format="YYYY-MM-DD"
-                      :clearable="false" style="width: 128px" />
+                      :disabled="readonly" :clearable="false" style="width: 128px" />
       <span class="spacer" />
       <!-- 前一张/后一张翻的是**凭证号顺序**（跟列表「凭证号顺序」那一档同一套）：
            同一张期间内，号小的在前、号大的在后 —— 「前一张」就是凭证号小一号的那张。
@@ -55,8 +55,8 @@
            两颗之间就成了 20px —— 一排四颗占掉四百多像素，看着是散着的。
            收进一个自己的小分组：左边距去掉，只留 4px 的缝。 -->
       <div class="tb-acts">
-        <el-button :disabled="!canAdd" @click="insertVoucher">插入凭证</el-button>
-        <el-button :disabled="!canAdd" @click="addVoucher">增加凭证</el-button>
+        <el-button :disabled="!canAdd || !voucherId" :title="!voucherId ? '新凭证保存后可用' : ''" @click="insertVoucher">插入凭证</el-button>
+        <el-button :disabled="!canAdd || !voucherId" :title="!voucherId ? '新凭证保存后可用' : ''" @click="addVoucher">增加凭证</el-button>
         <!-- 拆分凭证：把这一张按分录边界拆成两张。**写**动作，所以跟插入/增加
              排在一组 —— 「打印预览」是读，不受「这张不能改」的三条限制影响，
              排在它前面会让人以为拆也是只读的事。 -->
@@ -148,8 +148,7 @@
                         :ref="(el) => setSumRef(el, i)"
                         placeholder="摘要" @focus="focusSumText(i, $event)"
                         @click="selectText($event)" @input="autosizeSum($event.target)"
-                        @keydown="onSumKeydown(i, $event)"
-                        @keydown.enter.prevent="moveNext(i, 'sum')" />
+                        @keydown="onSumKeydown(i, $event)" />
             </div>
             <div class="vg-cell td td-subj"
                  :class="{ 'is-blocked': blocked(i), 'is-bad': badSubject(row) }"
@@ -1331,6 +1330,13 @@ function moveRow(i, delta, side) {
  *  ← 到头没地方去：左边那一列是序号，不可编辑 —— 停住，别把人甩到别处去。
  */
 function onSumKeydown(i, e) {
+  // 中文输入法组合期间放行，避免确认拼音候选词时按回车或方向键误跳到科目格。
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    moveNext(i, 'sum')
+    return
+  }
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
   const el = e.target
   const s = el.selectionStart ?? 0

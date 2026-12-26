@@ -150,6 +150,7 @@ import { Document, UploadFilled, View } from '@element-plus/icons-vue'
 import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
 import { balanceDiff, importSummaryText, mismatchHint } from '@/utils/bookInit'
+import { failureText } from '@/utils/errorText'
 import { moneyText } from '@/utils/format'
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } })
@@ -275,7 +276,7 @@ async function doParse() {
   } catch (e) {
     if (!alive || seq !== parseSeq || store.bookId !== bookId
       || store.currentYear !== currentYear) return false
-    ElMessage.error(e?.response?.data?.detail || '解析失败')
+    ElMessage.error(typeof failureText === 'function' ? failureText(e, '解析失败') : (e?.response?.data?.detail || '解析失败'))
     return false
   } finally {
     if (seq === parseSeq) parsing.value = false
@@ -305,7 +306,7 @@ async function reparse(b) {
   } catch (e) {
     if (!alive || seq !== parseSeq || store.bookId !== bookId
       || store.currentYear !== currentYear) return false
-    ElMessage.error(e?.response?.data?.detail || '解析失败')
+    ElMessage.error(typeof failureText === 'function' ? failureText(e, '解析失败') : (e?.response?.data?.detail || '解析失败'))
     return false
   } finally {
     if (seq === parseSeq) reparsing.value = false

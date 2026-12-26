@@ -1,8 +1,8 @@
 <template>
-  <div class="page">
+  <div class="page" @keyup.enter.capture="stopComposingEnter">
     <div class="toolbar no-print">
-      <el-input v-model="keyword" placeholder="按编码或名称筛选" title="填完按回车查询"
-                clearable style="width: 240px"
+      <el-input v-model="keyword" placeholder="按编码或名称筛选（按回车查询）" title="填完按回车查询"
+                clearable style="width: 260px"
                 @keyup.enter="applySearch" @clear="applySearch" />
       <span class="muted">{{ year }} 年度科目表</span>
       <span class="muted">科目编码规则 {{ rule }}</span>
@@ -336,6 +336,11 @@ function onExpandChange(row, expanded) {
   const next = new Map(rowExpandOverrides.value)
   next.set(String(row.id), !!expanded)
   rowExpandOverrides.value = next
+}
+
+function stopComposingEnter(e) {
+  // 在捕获阶段拦截输入法选词回车，避免未上屏时触发筛选，同时保持 applySearch 签名不变。
+  if (e?.isComposing || e?.keyCode === 229) e.stopPropagation()
 }
 
 function applySearch() {

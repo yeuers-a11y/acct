@@ -43,8 +43,8 @@
     <div class="filter-row mb">
       <el-input v-model="keyword" placeholder="按编码或名称筛选" clearable style="width:240px" />
       <div class="head-actions">
-        <el-button @click="downloadTpl">下载空白模板</el-button>
-        <el-button @click="exportXlsx">导出当前</el-button>
+        <el-button :loading="exporting" :disabled="!store.bookId || exporting" @click="downloadTpl">下载空白模板</el-button>
+        <el-button :loading="exporting" :disabled="!store.bookId || exporting" @click="exportXlsx">导出当前</el-button>
         <el-button :disabled="initBlocking || saving" @click="importVisible = true">
           从 Excel 导入
         </el-button>
@@ -53,6 +53,8 @@
                    @click="save">保存期初余额</el-button>
       </div>
     </div>
+
+    <el-empty v-if="data.subjects.length && !hasVisibleRows" description="没有匹配的科目" />
 
     <div v-for="cat in CATEGORIES" :key="cat.key" class="card mb" v-show="rowsOf(cat.key).length">
       <div class="cat-title">{{ cat.label }}</div>
@@ -100,7 +102,7 @@
                 class="money"
                 align="right"
                 @update:model-value="(v) => typeAmount(s, v)"
-                @blur="dirty = true"
+                @blur="delete drafts[s.id]"
               />
               <!-- 上级不能录（期初只能记在末级上），但也不能空着：
                    空格子看着像没录，而「银行存款这一行到底装了多少」恰恰是这张表最该答的。
@@ -331,8 +333,12 @@ function typeAmount(s, typed) {
     }
     return
   }
+  const prev = amounts[s.id] ?? ''
   amounts[s.id] = value
   drafts[s.id] = amountInputText(typed, value)
+  // 值真正变动时立即标脏：避免用户改完金额还没失焦时保存按钮灰置点不动，
+  // 也避免仅点击输入框查看未改动却在失焦时误弹未保存离开提示。
+  if (value !== prev) dirty.value = true
   for (const n of notices) {
     ElMessage.warning(`${s.code} ${s.name}：${n.text}`, { grouping: true, duration: 2600 })
   }
@@ -706,13 +712,22 @@ function applyImport(res) {
   if (filled === 0) ElMessage.warning('一条都没填进来，表格没有被改动')
 }
 
-function exportXlsx() {
-  downloadFile(`/books/${store.bookId}/openings.xlsx`,
-    store.currentYear ? { year: store.currentYear } : {}, '期初余额.xlsx')
+const hasVisibleRows = computed(() => CATEGORIES.some((cat) => rowsOf(cat.key).length > 0))
+const exporting = ref(false)
+
+async function exportXlsx() {
+  if (exporting.value || !store.bookId) return
+  exporting.value = true
+  try {
+    await downloadFile(`/books/${store.bookId}/openings.xlsx`,
+      store.currentYear ? { year: store.currentYear } : {}, '期初余额.xlsx')
+  } finally {
+    exporting.value = false
+  }
 }
 function downloadTpl() {
   // 模板就是「导出当前」——科目已经在库里，导出来填金额即可
-  exportXlsx()
+  return exportXlsx()
 }
 
 /**

@@ -203,6 +203,18 @@
         </el-button>
       </div>
       <div v-if="folderProgress" class="progress-text">{{ folderProgress }}</div>
+      <el-alert
+        v-if="folderFailures.length"
+        type="warning"
+        show-icon
+        class="mb"
+        :title="`${folderFailures.length} 份 PDF 未导入`"
+        @close="folderFailures = []"
+      >
+        <ul class="folder-fail-list">
+          <li v-for="(item, idx) in folderFailures" :key="idx">{{ item.name }}：{{ item.error }}</li>
+        </ul>
+      </el-alert>
 
       <div class="archive-body">
         <template v-if="declarations.length">
@@ -273,10 +285,10 @@
         <div class="scope-row">
           <span class="scope-label">生效范围</span>
           <el-select
-            v-model="settingsYear"
+            :model-value="settingsYear"
             class="scope-select"
             :disabled="savingSettings || settingsLoading"
-            @change="loadSettings"
+            @update:model-value="onSettingsYearPick"
           >
             <el-option
               v-for="opt in settingsYearOptions(settingsPayload)"
@@ -295,7 +307,8 @@
         :title="settingsError" class="settings-error"
       />
 
-      <div v-loading="settingsLoading" class="settings-body">
+      <!-- 外层表单在只读账号下统一置灰内部科目选择器，同时保留内层 savingSettings 绑定。 -->
+      <el-form v-loading="settingsLoading" :disabled="!store.canWrite" class="settings-body">
         <template v-for="group in settingsGroups" :key="group.key">
           <div class="group-title">
             <span class="group-name">{{ group.title }}</span>
@@ -333,19 +346,20 @@
             </p>
           </section>
         </template>
-      </div>
+      </el-form>
 
       <template #footer>
         <div class="settings-foot">
           <span class="foot-note" :class="{ on: settingsChangedCount > 0 }">
-            {{ settingsChangedCount ? `已改 ${settingsChangedCount} 项` : '尚未改动' }}
+            {{ !store.canWrite ? '只读权限，仅可查看' : (settingsChangedCount ? `已改 ${settingsChangedCount} 项` : '尚未改动') }}
           </span>
           <div class="foot-btns">
-            <el-button :disabled="settingsLoading || savingSettings" @click="resetSettings">
+            <el-button v-if="store.canWrite" :disabled="settingsLoading || savingSettings" @click="resetSettings">
               清空这一档
             </el-button>
             <el-button :disabled="savingSettings" @click="settingsOpen = false">取消</el-button>
             <el-button
+              v-if="store.canWrite"
               type="primary"
               :loading="savingSettings"
               :disabled="settingsLoading || !settingsChanged || savingSettings"
@@ -407,6 +421,7 @@ const exporting = ref(false)
 const folderInput = ref(null)
 const folderUploading = ref(false)
 const folderProgress = ref('')
+const folderFailures = ref([])
 const removingId = ref(null)
 const archiveBusy = computed(() => (
   uploading.value || folderUploading.value || removingId.value !== null
@@ -608,6 +623,40 @@ async function saveSettings() {
   }
 }
 
+async function confirmDiscardSettings(actionLabel) {
+  if (!store.canWrite || !settingsChanged.value) return true
+  try {
+    await ElMessageBox.confirm(
+      `科目设置还有 ${settingsChangedCount.value} 项未保存，${actionLabel}后会丢失。确定继续吗？`,
+      '科目设置未保存',
+      { type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '留下来保存' }
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function onSettingsYearPick(nextYear) {
+  if (nextYear === settingsYear.value) return
+  if (!await confirmDiscardSettings('切换生效年度')) return
+  settingsYear.value = nextYear
+  await loadSettings()
+}
+
+let allowSettingsClose = false
+watch(settingsOpen, async (open, prev) => {
+  if (open || !prev || allowSettingsClose || savingSettings.value) return
+  if (!store.canWrite || !settingsChanged.value) return
+  // 任何途径（取消按钮/遮罩/ESC）关闭抽屉且有未保存改动时先保住抽屉并确认。
+  settingsOpen.value = true
+  if (await confirmDiscardSettings('关闭抽屉')) {
+    allowSettingsClose = true
+    settingsOpen.value = false
+    allowSettingsClose = false
+  }
+})
+
 /** 全部恢复默认：清空这一档的设置（清空 = 删掉覆盖 = 回内置默认）。 */
 function resetSettings() {
   for (const item of settingsDraft.value) item.codes = []
@@ -654,9 +703,10 @@ async function onFolderPicked(event) {
   if (uploading.value || folderUploading.value || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId || !pickPdfs(files).length) {
-    console.warn('这个文件夹里没有 PDF')
+    if (bookId && typeof ElMessage !== 'undefined') ElMessage.warning('所选文件夹里没有 PDF 文件')
     return
   }
+  if (typeof folderFailures !== 'undefined') folderFailures.value = []
   folderUploading.value = true
   try {
     const { failed } = await uploadFolder(files, {
@@ -669,10 +719,8 @@ async function onFolderPicked(event) {
       },
     })
     if (!alive) return
-    // 同 doUpload：不弹提示。入库几份、哪几份没进来，档案列表自己看得见。
-    if (failed.length) {
-      console.warn(`${failed.length} 份没导入：` +
-        failed.map((f) => `${f.name}（${f.error}）`).join('；'))
+    if (failed.length && typeof folderFailures !== 'undefined') {
+      folderFailures.value = failed
     }
     if (store.bookId === bookId) await refresh()
   } finally {
@@ -1135,6 +1183,7 @@ onMounted(refresh)
 }
 .folder-input { display: none; }
 .progress-text { padding: 8px 0; font-size: 12px; color: var(--muted); }
+.folder-fail-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; }
 .archive-body { padding-top: 4px; }
 .archive-year-group + .archive-year-group { margin-top: 4px; }
 .archive-year {

@@ -46,8 +46,14 @@
       <!-- 体检失败：不是「没问题」，是「不知道」。这一档下不能按当前顺序压号。 -->
       <el-alert
         v-if="checkFailed" type="warning" :closable="false" show-icon class="mb"
-        title="「整理就绪」体检没跑成功，不知道这个月的凭证号和日期对不对得上。请先重试体检；在此之前不能「按当前顺序重新编号」。"
-      />
+      >
+        <template #title>
+          <div class="alert-row">
+            <span>「整理就绪」体检没跑成功，不知道这个月的凭证号和日期对不对得上。请先重试体检；在此之前不能「按当前顺序重新编号」。</span>
+            <el-button size="small" type="warning" plain @click="loadCheck">重试体检</el-button>
+          </div>
+        </template>
+      </el-alert>
       <el-alert
         v-if="hasOrderIssue" type="error" :closable="false" show-icon class="mb"
         :title="`${check.period} 有凭证号和日期对不上（${orderIssueText}），不能「按当前顺序重新编号」，请改用「按日期升序重排并编号」。整理好之前，这个月也不能记账、不能结账。`"
@@ -357,6 +363,8 @@ async function apply() {
     }
     // 已成功落库的请求不能因页面上下文已经切走，再把结果带进新页面。
     if (!samePlanContext(context)) return
+    // 整理落库后同步刷新顶部时序体检状态，避免旧的时序错乱红条继续挂在页面上。
+    void loadCheck()
     try {
       await loadPlan(context)
     } catch {
@@ -375,6 +383,8 @@ async function apply() {
    单独留出一条空白带。表单已经是一行了，外边距换不来任何东西 */
 :deep(.toolbar .el-form-item) { margin-bottom: 0; }
 .mb { margin-bottom: 12px; }
+.alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+:deep(.el-alert__content) { flex: 1; }
 
 /* 对照表是要一行一行核的：表头和内容都居中，视线从中间过一遍就能读完一整行 */
 :deep(.centered th .cell),

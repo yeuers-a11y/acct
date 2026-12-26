@@ -20,6 +20,15 @@
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :closable="false" show-icon style="margin-bottom: 12px">
+      <template #title>
+        <div class="alert-row">
+          <span>账套列表加载失败：{{ loadError }}。请检查网络后重试。</span>
+          <el-button size="small" type="danger" plain @click="reloadBooks">重试</el-button>
+        </div>
+      </template>
+    </el-alert>
+
     <PageSkeleton v-if="loading && !tiles.length" />
     <!-- **按组分段。** 分组是每个人各自一份的布局；每一段里那串「01、02、03」
          是**组内序号** —— 每组各自从 01 起（拖动磁贴只管组内先后，
@@ -41,7 +50,7 @@
         <section
           class="book-grid"
           v-loading="loading"
-          :aria-label="`sec.name 里的账套`"
+          :aria-label="`${sec.name} 里的账套`"
           @dragover.prevent
           @drop.prevent="onDrop"
         >
@@ -269,11 +278,12 @@ import {
   INTERNAL_GROUP_ID, INTERNAL_GROUP_NAME,
 } from '@/utils/bookGroups'
 import { startYearOptions } from '@/utils/startYear'
-import { errorText } from '@/utils/errorText'
+import { errorText, failureText } from '@/utils/errorText'
 
 const store = useSessionStore()
 const router = useRouter()
 const loading = ref(false)
+const loadError = ref('')
 const saving = ref(false)
 const visible = ref(false)
 /** 正在初始化向导里操作的账套 */
@@ -640,6 +650,8 @@ function openCreate() {
   // 留空则「创建账套」按钮直接不可点，提示该填的名字反而一个都不漏。
   form.name = ''
   form.aliases = ''
+  // 每次重开弹窗都回到当前年度，避免残留上次取消前改过的历史年份。
+  form.start_year = new Date().getFullYear()
   form.start_month = 1
   visible.value = true
 }
@@ -881,13 +893,37 @@ function clearCreatedGuideWhenClosed(open) {
 
 watch(initVisible, clearCreatedGuideWhenClosed)
 
+function reloadBooks() {
+  loading.value = true
+  loadError.value = ''
+  void store.bootstrap({ force: true })
+    .then(() => {
+      if (!viewAlive) return
+      loadError.value = ''
+      syncBookView()
+    })
+    .catch((e) => {
+      if (!viewAlive) return
+      loadError.value = failureText(e, '加载失败')
+    })
+    .finally(() => { if (viewAlive) loading.value = false })
+}
+
 onMounted(() => {
   loading.value = !store.books.length
+  loadError.value = ''
   syncBookView()
   void store.bootstrap()
-    .then(() => syncBookView())
-    .catch(() => {})
-    .finally(() => { loading.value = false })
+    .then(() => {
+      if (!viewAlive) return
+      loadError.value = ''
+      syncBookView()
+    })
+    .catch((e) => {
+      if (!viewAlive) return
+      loadError.value = failureText(e, '加载失败')
+    })
+    .finally(() => { if (viewAlive) loading.value = false })
 })
 onBeforeUnmount(() => {
   viewAlive = false
@@ -898,6 +934,8 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .rule-block { width: 100%; }
+.alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+:deep(.el-alert__content) { flex: 1; }
 .rule-row { display: flex; align-items: center; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
 .rule-label { width: 70px; text-align: right; color: var(--cwq-text); }
 .rule-dash { color: var(--cwq-muted); }

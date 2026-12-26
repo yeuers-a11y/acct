@@ -30,7 +30,8 @@
 
     <h3 class="section">执行记录</h3>
     <p class="muted lead">最近 {{ runs.length }} 条，按开始时间倒序。</p>
-    <el-table v-loading="runsLoading" :data="runs" row-key="run_id" empty-text="还没有执行记录">
+    <!-- 已有记录时定时轮询静默更新，不再反复拉起全表 loading 遮罩打断阅读。 -->
+    <el-table v-loading="runsLoading && !runs.length" :data="runs" row-key="run_id" empty-text="还没有执行记录">
       <el-table-column label="任务" min-width="235">
         <template #default="{ row }"><strong>{{ taskNameOf(row.task_key) }}</strong><div class="task-key" :title="row.task_key">{{ row.task_key }}</div></template>
       </el-table-column>

@@ -46,7 +46,7 @@
           </template>
         </el-dropdown>
         <el-button class="toolbar-button" @click="previewHtml"><el-icon><Reading /></el-icon>预览打印</el-button>
-        <el-button class="toolbar-button" @click="exportXlsx"><el-icon><Download /></el-icon>导出 Excel</el-button>
+        <el-button class="toolbar-button" :loading="exporting" :disabled="!store.bookId || !templateId || !store.periodId || exporting" @click="exportXlsx"><el-icon><Download /></el-icon>导出 Excel</el-button>
       </div>
     </div>
 
@@ -1175,11 +1175,17 @@ async function handleDesignModeClick() {
   await toggleDesignMode()
 }
 
+function resetDesignSelection() {
+  cancelPick()
+  editing.value = null
+  activeRowNo.value = null
+  activeColNo.value = null
+}
+
 async function handleTemplateChange(id) {
   if (id === templateId.value) return
   if (!await confirmDiscardUnsaved('切换报表')) return
-  cancelPick()
-  editing.value = null
+  resetDesignSelection()
   templateId.value = id
   onTemplateChange(id)
 }
@@ -2092,6 +2098,7 @@ async function deleteCurrentTemplate() {
     }
     // 光换 URL 不够：/reports/:id 是同一个路由，router-view 不会重新挂载，
     // templateId 会停在已删掉的那张上，页面一直显示一张后端已经删了的报表。
+    resetDesignSelection()
     templateId.value = visible[0].id
     router.replace(`/reports/${templateId.value}`)
     dirtyKeysReset()
@@ -2183,20 +2190,37 @@ const printParams = computed(() => ({
 function previewHtml() {
   printVisible.value = true
 }
-function exportXlsx() {
-  downloadFile(`/books/${store.bookId}/print/report.xlsx`,
-    { template_id: templateId.value, period_id: store.periodId,
-      include_unposted: true }, '报表.xlsx')
+const exporting = ref(false)
+
+async function exportXlsx() {
+  if (exporting.value || !store.bookId || !templateId.value || !store.periodId) return
+  exporting.value = true
+  try {
+    await downloadFile(`/books/${store.bookId}/print/report.xlsx`,
+      { template_id: templateId.value, period_id: store.periodId,
+        include_unposted: true }, '报表.xlsx')
+  } finally {
+    exporting.value = false
+  }
 }
 
 onMounted(async () => {
   // keepId：按 URL 直接打开一张已被隐藏的内置报表时，下拉里仍要留着它，
   // 否则 load() 按 id 查模板会查不到，页面标题和「是否内置」全成空。
-  allTemplates.value = visibleTemplates(await api.templates(store.bookId), templateId.value)
+  try {
+    const nextTemplates = visibleTemplates(await api.templates(store.bookId), templateId.value)
+    if (!viewAlive) return
+    allTemplates.value = nextTemplates
+  } catch (e) {
+    if (!viewAlive) return
+    loadError.value = e?.response?.data?.detail || e?.message || '报表模板加载失败'
+    return
+  }
   if (store.bookId) {
     // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
     subjectOptions.value = await subjectApi.subjectFlat(
       store.bookId, { include_parents: true, year: store.currentYear }).catch(() => [])
+    if (!viewAlive) return
   }
   if (!templateId.value && allTemplates.value.length) templateId.value = allTemplates.value[0].id
   await load()
@@ -2223,6 +2247,8 @@ watch(() => store.periodId, () => load())
 watch(() => route.params.templateId, (id) => {
   const n = Number(id || 0)
   if (n === templateId.value) return
+  // 同路由切换报表时清空右侧设计面板的选中格/行列，避免残留上一张表的编辑态。
+  resetDesignSelection()
   templateId.value = n
   dirtyKeysReset()
   load()

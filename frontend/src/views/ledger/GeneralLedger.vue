@@ -27,7 +27,7 @@
         <el-checkbox v-model="includeUnposted" label="包含未记账凭证" @change="onFilterChange" />
         <div class="ledger-toolbar__actions">
           <el-button @click="previewHtml">打印预览</el-button>
-          <el-button type="primary" @click="exportXlsx">导出 Excel</el-button>
+          <el-button type="primary" :loading="exporting" :disabled="!store.bookId || !toId || exporting" @click="exportXlsx">导出 Excel</el-button>
         </div>
       </div>
     </div>
@@ -63,7 +63,7 @@
         <el-table-column label="余额" width="130" align="right">
           <template #default="{ row }"><b>{{ row.balanceText }}</b></template>
         </el-table-column>
-        <template #empty><span class="muted">请先选择一级科目</span></template>
+        <template #empty><span class="muted">{{ subjectId ? '所选期间内没有数据' : '请先选择一级科目' }}</span></template>
       </el-table>
 
       <div class="ledger-pager no-print">
@@ -356,14 +356,22 @@ const printParams = computed(() => ledgerPrintParams({
   skipEmpty: printSkipEmpty.value,
 }))
 
-function exportXlsx() {
-  // 导出与打印共用同一份参数：屏幕上是「起始月 ~ 结束月」这一段，
-  // 导出也得是这一段 —— 审计第 7.3 节把「总账导出：区间与页面显示一致」
-  // 列为验收项。
-  // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
-  const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
-  downloadFile(`/books/${store.bookId}/print/general-ledger.xlsx`,
-    { ...printParams.value }, `${book}总账.xlsx`)
+const exporting = ref(false)
+
+async function exportXlsx() {
+  if (exporting.value || !store.bookId || !toId.value) return
+  exporting.value = true
+  try {
+    // 导出与打印共用同一份参数：屏幕上是「起始月 ~ 结束月」这一段，
+    // 导出也得是这一段 —— 审计第 7.3 节把「总账导出：区间与页面显示一致」
+    // 列为验收项。
+    // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
+    const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
+    await downloadFile(`/books/${store.bookId}/print/general-ledger.xlsx`,
+      { ...printParams.value }, `${book}总账.xlsx`)
+  } finally {
+    exporting.value = false
+  }
 }
 
 onMounted(() => {

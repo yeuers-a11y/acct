@@ -83,7 +83,10 @@
 
       <div class="cwq-calc-body">
         <div class="cwq-calc-screen">
-          <div class="cwq-calc-expr num" :title="calc.expression">{{ calc.expression || '\u00A0' }}</div>
+          <div class="cwq-calc-expr-row">
+            <span v-if="copiedHint === 'num'" class="cwq-copy-badge">已复制</span>
+            <div class="cwq-calc-expr num" :title="calc.expression">{{ calc.expression || '\u00A0' }}</div>
+          </div>
           <div
             class="cwq-calc-val num"
             :class="{
@@ -124,7 +127,7 @@
               role="button"
               tabindex="0"
               @click="useHistoryItem(item.result)"
-              @keydown.enter="useHistoryItem(item.result)"
+              @keydown.enter.stop.prevent="useHistoryItem(item.result)"
             >
               <span class="cwq-h-expr num">{{ item.expr }}</span>
               <span class="cwq-h-res num">= {{ formatCalcDisplay(item.result) }}</span>
@@ -350,7 +353,9 @@ function clearCalcHistory() {
 }
 
 function onCalcKeydown(e) {
-  if (e.metaKey || e.ctrlKey || e.altKey) return
+  if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return
+  // 焦点停在头部按钮、大写复制条或历史列表内时，回车应激活当前控件而非被劫持成 "="。
+  if (e.key === 'Enter' && e.target?.closest?.('.cwq-calc-actions, .cwq-rmb-strip, .cwq-calc-history')) return
   const k = e.key
   let token = ''
   if (/^[0-9]$/.test(k)) token = k
@@ -590,7 +595,25 @@ onUnmounted(() => {
   border: 1px solid var(--cwq-hairline, #e8ebf0);
   text-align: right;
 }
+.cwq-calc-expr-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: 15px;
+}
+.cwq-copy-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(37, 99, 235, 0.12);
+  color: var(--cwq-primary, #2563eb);
+  font-size: 10.5px;
+  line-height: 15px;
+}
 .cwq-calc-expr {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: var(--cwq-muted, #909399);
   min-height: 15px;

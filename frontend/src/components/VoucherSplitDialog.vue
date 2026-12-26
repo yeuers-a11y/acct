@@ -96,6 +96,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import * as api from '@/api/voucher'
+import { errorText } from '@/utils/errorText'
 import { splitCandidates } from '@/utils/voucherSplit'
 
 const props = defineProps({
@@ -175,7 +176,7 @@ async function load() {
     atLine.value = firstOk ? firstOk.at_line : 0
   } catch (e) {
     if (!alive || seq !== loadSeq) return
-    error.value = e?.response?.data?.detail || '拿不到拆分的预览，稍后再试'
+    error.value = typeof errorText === 'function' ? errorText(e, '拿不到拆分的预览，稍后再试') : (e?.response?.data?.detail || '拿不到拆分的预览，稍后再试')
   }
 }
 

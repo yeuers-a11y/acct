@@ -92,6 +92,7 @@ import { CircleCheckFilled, Lock } from '@element-plus/icons-vue'
 import SubjectImportDialog from '@/components/SubjectImportDialog.vue'
 import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
+import { failureText } from '@/utils/errorText'
 import {
   FOOTER_DONE, FOOTER_LABEL, FOOTER_OPENINGS, STEP2_LOCK_HINT,
   canEnterStep2, canImportSubjects, canKeepChart,
@@ -236,7 +237,7 @@ async function keepChart() {
     return true
   } catch (e) {
     if (alive && targetId.value === bookId && year.value === currentYear) {
-      ElMessage.error(e?.response?.data?.detail || '操作失败')
+      ElMessage.error(typeof failureText === 'function' ? failureText(e, '操作失败') : (e?.response?.data?.detail || '操作失败'))
     }
     return false
   } finally {
@@ -304,7 +305,7 @@ async function skipOpenings() {
     return true
   } catch (e) {
     if (alive && targetId.value === bookId && year.value === currentYear) {
-      ElMessage.error(e?.response?.data?.detail || '操作失败')
+      ElMessage.error(typeof failureText === 'function' ? failureText(e, '操作失败') : (e?.response?.data?.detail || '操作失败'))
     }
     return false
   } finally {

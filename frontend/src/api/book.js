@@ -171,7 +171,7 @@ export const getOpenings = (id, year) =>
 export const parseOpenings = (id, fd, basis = 'opening', year) => {
   const h = { 'Content-Type': 'multipart/form-data' }
   return http.post(`/books/${id}/openings/parse`, fd, {
-    params: { basis, ...(year ? { year } : {}) }, headers: h
+    params: { basis, ...(year ? { year } : {}) }, headers: h, silent: true
   }).then(r => r.data)
 }
 
@@ -190,7 +190,7 @@ export const getInit = (id, year) =>
 /** 第 1 步的第二条路：账上确实有科目时，直接沿用系统标准科目表（不覆盖导入）。 */
 export const keepChartSubjects = (id, year) =>
   http.post(`/books/${id}/init/subjects/keep`, null,
-    { params: year ? { year } : {} }).then(r => r.data)
+    { params: year ? { year } : {}, silent: true }).then(r => r.data)
 
 /**
  * 第 2 步的第二条路：声明「本期本来就没有期初余额」。
@@ -202,4 +202,4 @@ export const keepChartSubjects = (id, year) =>
  */
 export const skipOpenings = (id, year) =>
   http.post(`/books/${id}/init/openings/skip`, null,
-    { params: year ? { year } : {} }).then(r => r.data)
+    { params: year ? { year } : {}, silent: true }).then(r => r.data)

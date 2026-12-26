@@ -1,6 +1,6 @@
 import { http, isCanceled } from './client'
 import { fontsReady } from '@/utils/printFont'
-import { errorText } from '@/utils/errorText'
+import { errorText, failureText } from '@/utils/errorText'
 import { ElMessage } from 'element-plus'
 
 // ---- HTML 预览（所见即所得，与打印同一份渲染）----
@@ -213,11 +213,12 @@ export async function printWindow(w, options) {
 export async function downloadFile(path, params = {}, fallbackName = '导出.xlsx') {
   let res
   try {
-    res = await http.get(path, { params, responseType: 'blob' })
+    // 响应体为 blob，错误体由此处解包后统一提示，避免与全局拦截器双弹窗。
+    res = await http.get(path, { params, responseType: 'blob', silent: true })
   } catch (e) {
     // 出错时 axios 抛异常，响应体也是 blob，得自己解
     const detail = await blobDetail(e?.response)
-    ElMessage.error(detail || '导出失败')
+    ElMessage.error(detail || failureText(e, '导出失败'))
     return false
   }
   if ((res.headers['content-type'] || '').includes('application/json')) {
@@ -238,7 +239,8 @@ export async function downloadFile(path, params = {}, fallbackName = '导出.xls
  */
 async function blobDetail(res) {
   try {
-    return JSON.parse(await res.data.text())?.detail
+    const data = JSON.parse(await res.data.text())
+    return (typeof errorText === 'function' ? errorText({ response: { data } }, '') : data?.detail) || null
   } catch {
     return null
   }

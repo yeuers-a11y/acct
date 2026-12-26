@@ -6,10 +6,10 @@
     <header class="pt-bar">
       <div class="bar-l">
         <span class="pt-title">打印模板</span>
-        <el-select v-model="scope" class="sel" :disabled="templateWriting" @change="onScopeChange">
+        <el-select :model-value="scope" class="sel" :disabled="templateWriting" @update:model-value="onScopePick">
           <el-option v-for="(label, key) in SCOPES" :key="key" :label="label" :value="key" />
         </el-select>
-        <el-select v-model="templateId" class="sel sel-tpl" :disabled="templateWriting" @change="loadTemplate">
+        <el-select :model-value="templateId" class="sel sel-tpl" :disabled="templateWriting" @update:model-value="onTemplatePick">
           <el-option v-if="showBuiltin" label="（内置默认）" :value="0" />
           <el-option v-for="t in listOfScope" :key="t.id" :label="tplLabel(t)" :value="t.id" />
         </el-select>
@@ -546,6 +546,34 @@ async function loadTemplates() {
   if (isTemplateListStale(loaded) || store.bookId !== bookId) return false
   list.value = loaded
   return true
+}
+
+async function confirmDiscardDraft(actionLabel) {
+  if (!dirty.value) return true
+  try {
+    await ElMessageBox.confirm(
+      `当前模板有未保存的改动，${actionLabel}后会丢失。确定继续吗？`,
+      '有未保存的改动',
+      { type: 'warning', confirmButtonText: '继续切换', cancelButtonText: '留下来保存' }
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function onScopePick(nextScope) {
+  if (nextScope === scope.value) return
+  if (!await confirmDiscardDraft('切换打印范围')) return
+  scope.value = nextScope
+  await onScopeChange()
+}
+
+async function onTemplatePick(nextId) {
+  if (nextId === templateId.value) return
+  if (!await confirmDiscardDraft('切换模板')) return
+  templateId.value = nextId
+  await loadTemplate(nextId)
 }
 
 async function onScopeChange() {

@@ -53,7 +53,7 @@
         <el-button v-if="phase === 'idle'" type="primary" :loading="busy" :disabled="busy" @click="send">
           发送验证邮件
         </el-button>
-        <el-button v-else type="primary" :loading="polling"
+        <el-button v-else type="primary" :loading="manualPolling"
                    :disabled="polling || resending" @click="pollNow">
           我已验证
         </el-button>
@@ -92,6 +92,7 @@ const STEPS = [
 const visible = ref(false)
 const busy = ref(false)
 const polling = ref(false)
+const manualPolling = ref(false)
 const resending = ref(false)
 /** 本地记的错误（发信失败之类）—— 与 store 里那份分开：这份是**这一屏**的。 */
 const localError = ref('')
@@ -129,23 +130,44 @@ watch(() => store.mfaReauth, (v) => {
   }
 }, { deep: true })
 
+// 仅在二次验证弹窗激活时运行倒计时与自动轮询，避免平时挂在壳层里永久每秒空跑。
+watch(() => Boolean(store.mfaReauth), (active) => {
+  if (!alive) return
+  if (active) {
+    now.value = Date.now()
+    startTimer()
+  } else {
+    stopTimer()
+  }
+}, { immediate: true })
+
 let timer = null
+let pollTick = 0
 function startTimer() {
   if (timer) return
+  pollTick = 0
   timer = setInterval(() => {
     if (!alive) return
     now.value = Date.now()
     // 自动轮询：**验证通过之后要自动重试原动作**，管理员不该盯着屏幕
-    // 手动点「我已验证」。4 秒一次：服务端最短间隔是 2 秒，10 分钟的
-    // 链接也就 150 次，远在 300 次的预算之内。
-    if (phase.value === 'sent') void poll(false)
+    // 手动点「我已验证」。每 4 秒轮询一次：服务端最短间隔是 2 秒，
+    // 10 分钟的链接最多 150 次，既不撞限频也不反复抢占重发按钮。
+    if (phase.value === 'sent') {
+      pollTick += 1
+      if (pollTick >= 4) {
+        pollTick = 0
+        void poll(false)
+      }
+    } else {
+      pollTick = 0
+    }
   }, 1000)
   timer?.unref?.()
 }
 function stopTimer() {
   if (timer) { clearInterval(timer); timer = null }
+  pollTick = 0
 }
-startTimer()
 onUnmounted(() => {
   alive = false
   stopTimer()
@@ -201,7 +223,15 @@ async function poll(manual) {
   }
 }
 
-function pollNow() { void poll(true) }
+async function pollNow() {
+  if (!alive || polling.value || resending.value) return
+  manualPolling.value = true
+  try {
+    await poll(true)
+  } finally {
+    if (alive) manualPolling.value = false
+  }
+}
 
 /** 重新发送（链接丢了 / 没收到）。 */
 async function resend() {

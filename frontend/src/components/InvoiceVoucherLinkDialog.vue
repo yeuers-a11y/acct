@@ -27,7 +27,7 @@
         v-model="query.keyword"
         placeholder="凭证号 / 摘要，回车查询"
         clearable
-        @keyup.enter="search"
+        @keyup.enter="onSearchEnter"
       />
       <el-input-number
         v-model="query.amount"
@@ -36,7 +36,7 @@
         :precision="2"
         :value-on-clear="null"
         placeholder="分录金额"
-        @keyup.enter="search"
+        @keyup.enter="onSearchEnter"
       />
       <el-date-picker
         v-model="query.dates"
@@ -86,7 +86,7 @@
         <template #default="{ row }">{{ firstSummary(row) }}</template>
       </el-table-column>
       <el-table-column label="借方合计" width="110" align="right">
-        <template #default="{ row }">{{ row.total_debit }}</template>
+        <template #default="{ row }"><span class="money">{{ reportNumber(row.total_debit) }}</span></template>
       </el-table-column>
       <el-table-column label="状态" width="74" align="center">
         <template #default="{ row }">
@@ -132,6 +132,8 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as invoiceApi from '@/api/invoice'
 import * as voucherApi from '@/api/voucher'
+import { failureText } from '@/utils/errorText'
+import { reportNumber } from '@/utils/format'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -173,7 +175,8 @@ const party = computed(() => {
 })
 const invoiceTotal = computed(() => {
   const inv = props.invoice || {}
-  return inv.total_incl_tax || inv.resolution?.total || inv.meta?.total_incl_tax || ''
+  const raw = inv.total_incl_tax || inv.resolution?.total || inv.meta?.total_incl_tax || ''
+  return raw ? reportNumber(raw) : ''
 })
 const selected = computed(() => rows.value.find((row) => row.id === selectedId.value) || null)
 
@@ -220,10 +223,15 @@ async function load() {
     if (!rows.value.some((row) => row.id === selectedId.value)) selectedId.value = null
   } catch (err) {
     if (seq !== loadSeq || props.bookId !== bookId) return
-    loadError.value = err?.response?.data?.detail || err?.message || '请求失败'
+    loadError.value = failureText(err, '加载失败')
   } finally {
     if (seq === loadSeq) loading.value = false
   }
+}
+
+function onSearchEnter(e) {
+  if (e?.isComposing || e?.keyCode === 229) return
+  search()
 }
 
 function search() {
@@ -265,6 +273,10 @@ watch(
   () => props.modelValue,
   (open) => {
     if (!open) return
+    // 重新打开弹窗时先清掉上一张发票的凭证列表与报错，避免加载慢或失败时残留旧行误选。
+    rows.value = []
+    total.value = 0
+    loadError.value = ''
     selectedId.value = null
     query.keyword = ''
     query.amount = null
@@ -272,6 +284,8 @@ watch(
     query.page = 1
     load()
   },
+  // 该弹窗以 defineAsyncComponent 异步加载，首次打开挂载时 modelValue 可能已为 true。
+  { immediate: true },
 )
 </script>
 

@@ -95,7 +95,7 @@
         </el-table-column>
         <el-table-column prop="counterparty" label="对方单位" width="140" show-overflow-tooltip />
         <el-table-column label="价税合计" width="96" align="right">
-          <template #default="{ row }">{{ row.total_incl_tax }}</template>
+          <template #default="{ row }"><span class="money">{{ reportNumber(row.total_incl_tax) }}</span></template>
         </el-table-column>
         <el-table-column label="凭证号" width="72">
           <template #default="{ row }">{{ row.voucher_no || '未入账' }}</template>
@@ -120,12 +120,12 @@
               撤销要走删凭证（删了发票自动回到可生成）。
             -->
             <el-button
-              v-if="!row.voucher_id && row.status !== 'IGNORED'"
+              v-if="store.canWrite && !row.voucher_id && row.status !== 'IGNORED'"
               link type="primary"
               @click="openLink(row)"
             >关联凭证</el-button>
             <el-button
-              v-else-if="row.voucher_id && row.voucher_source !== 'INVOICE'"
+              v-else-if="store.canWrite && row.voucher_id && row.voucher_source !== 'INVOICE'"
               link type="danger"
               :loading="unlinkingId === row.id"
               @click="unlinkVoucher(row)"
@@ -195,6 +195,7 @@ import * as invoiceApi from '@/api/invoice'
 import { invoiceStatusTag, invoiceStatusText } from './invoice_upload'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
+import { reportNumber } from '@/utils/format'
 
 const InvoiceVoucherLinkDialog = defineAsyncComponent(
   () => import('@/components/InvoiceVoucherLinkDialog.vue'))
@@ -218,20 +219,26 @@ const query = reactive({
  * 有没有填检索条件 —— 决定明细默认展开还是默认收起（用户 2026-11-25）。
  *
  * 金额是数字，填 0 也是条件，所以用 `!= null` 判，不能用真值判断。
+ * 只认「已回车落地的那次查询参数」，不跟随正在输入中的 query 实时跳变，
+ * 避免刚敲一个字还没回车就把当前 20 行全摊开/全收起造成页面剧烈跳动。
  */
-const hasCriteria = computed(() => Boolean(
-  query.invoice_no || query.counterparty || query.item || query.voucher_no
-  || query.amount != null))
+function hasSearchCriteria(source) {
+  return Boolean(
+    source.invoice_no || source.counterparty || source.item || source.voucher_no
+    || source.amount != null)
+}
+
+const appliedHasCriteria = ref(false)
 
 /**
  * 展开哪些行（绑到 el-table 的 ``:expand-row-keys``）：
- * **有条件就全展开**（检索出来就是来核对内容的），**没条件就全收起**
+ * **已落地的查询带条件就全展开**（检索出来就是来核对内容的），**没条件就全收起**
  * （一屏 20 张票全摊开，页面被明细撑长，反而看不清有哪些票）。
  *
  * 数据换新（重新检索、翻页）时这个数组会重算 → 重新摊开；
  * 用户手动收起某一行不受影响（el-table 只在数组本身变了时才重设展开状态）。
  */
-const expandedRowIds = computed(() => (hasCriteria.value ? rows.value.map(r => r.id) : []))
+const expandedRowIds = computed(() => (appliedHasCriteria.value ? rows.value.map(r => r.id) : []))
 
 const typeText = (v) => ({ INPUT: '进项', OUTPUT: '销项' }[v] || '未判断')
 const statusText = invoiceStatusText
@@ -346,12 +353,16 @@ async function load() {
   }
   // 过期的那一趟：结果到了，但条件早被改掉了 —— 不能写进页面。
   if (isStale(d) || store.bookId !== bookId) return
+  appliedHasCriteria.value = hasSearchCriteria(request)
   rows.value = d.items || []
   total.value = d.total || 0
 }
 
 /** 改了条件就回第一页：停在原来那页会看着像「票少了」。 */
 function search() {
+  // 保持无形参签名，同时屏蔽中文输入法选词阶段的回车事件。
+  const e = arguments[0]
+  if (e?.isComposing || e?.keyCode === 229) return
   query.page = 1
   load()
 }

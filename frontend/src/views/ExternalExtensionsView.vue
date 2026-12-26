@@ -11,7 +11,7 @@
       </div>
     </div>
 
-    <div class="card key-card">
+    <div class="card key-card" v-loading="loadingTokens">
       <!-- 读失败**不能**渲染成「还没有 MCP 密钥」：那会让管理员以为密钥丢了，
            再生成一把，而旧的那把仍在生效。保留上次数据，并在卡片顶上明说失败。 -->
       <el-alert v-if="loadError" type="error" :closable="false" show-icon class="mb"
@@ -37,13 +37,15 @@
         </el-table-column>
       </el-table>
 
-      <el-empty v-else-if="!loadError" description="还没有 MCP 密钥" :image-size="64" />
+      <template v-else-if="!loadError">
+        <el-empty v-if="!loadingTokens" description="还没有 MCP 密钥" :image-size="64" />
+      </template>
     </div>
 
     <el-dialog v-model="createVisible" title="生成 MCP 密钥" width="460px"
                :close-on-click-modal="!creating" :close-on-press-escape="!creating"
                :show-close="!creating">
-      <el-form :model="mcpForm" label-width="88px">
+      <el-form :model="mcpForm" label-width="88px" @submit.prevent="createToken">
         <el-form-item label="用途">
           <el-input
             v-model="mcpForm.name"
@@ -58,6 +60,7 @@
             show-password
             autocomplete="current-password"
             :disabled="creating"
+            @keyup.enter="createToken"
           />
         </el-form-item>
       </el-form>
@@ -165,6 +168,10 @@ async function createToken() {
   const name = (mcpForm.name || '').trim()
   if (!name) {
     ElMessage.error('请填写密钥用途')
+    return
+  }
+  if (!mcpForm.current_password) {
+    ElMessage.error('请输入当前密码')
     return
   }
   creating.value = true

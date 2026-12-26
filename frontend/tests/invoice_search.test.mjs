@@ -113,19 +113,22 @@ t('展开状态用 :expand-row-keys 控制（default-expand-all 只有「全展/
   assert.doesNotMatch(tag[0], /default-expand-all/)
 })
 
-t('有条件就全展开，没条件就全收起', () => {
+t('已落地的查询有条件就全展开，没条件就全收起（输入未回车时不抖动）', () => {
   const m = SEARCH.match(/const expandedRowIds = computed\(\(\) => \((.*)\)\)/)
   assert.ok(m, '找不到 expandedRowIds')
-  assert.match(m[1], /hasCriteria\.value \? rows\.value\.map\(r => r\.id\) : \[\]/)
+  assert.match(m[1], /appliedHasCriteria\.value \? rows\.value\.map\(r => r\.id\) : \[\]/)
+  const loadFn = SEARCH.match(/async function load\(\) \{[\s\S]*?\n\}/)
+  assert.ok(loadFn, '找不到 load()')
+  assert.match(loadFn[0], /appliedHasCriteria\.value = hasSearchCriteria\(request\)/)
 })
 
 t('条件判据是五个条件里的任意一个（金额填 0 也算条件）', () => {
-  const m = SEARCH.match(/const hasCriteria = computed\(\(\) => Boolean\(([\s\S]*?)\)\)/)
-  assert.ok(m, '找不到 hasCriteria')
+  const m = SEARCH.match(/function hasSearchCriteria\(source\) \{[\s\S]*?\n\}/)
+  assert.ok(m, '找不到 hasSearchCriteria')
   for (const key of ['invoice_no', 'counterparty', 'item', 'voucher_no', 'amount']) {
-    assert.ok(m[1].includes(`query.${key}`), `条件判据里没有 ${key}`)
+    assert.ok(m[0].includes(`source.${key}`), `条件判据里没有 ${key}`)
   }
-  assert.match(m[1], /query\.amount != null/)
+  assert.match(m[0], /source\.amount != null/)
 })
 
 console.log('== 展开行上方没有空白 ==')

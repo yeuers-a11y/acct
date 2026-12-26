@@ -90,6 +90,7 @@
           <el-button type="primary" :loading="saving" :disabled="!isAdmin || actionBusy"
                      @click="save">保存</el-button>
           <el-button :loading="testing" :disabled="!isAdmin || actionBusy"
+                     title="按已保存的邮件配置发送测试邮件；若刚修改了参数请先点击保存"
                      @click="sendTest">发送测试邮件</el-button>
           <el-button v-if="form.password_set" :disabled="!isAdmin || actionBusy"
                      @click="clearPassword">清除口令</el-button>
@@ -259,14 +260,12 @@ async function sendTest() {
   } catch (e) {
     if (!alive) return
     // 失败原因由后端给出（连接、认证、收件人被拒…），原样透出比
-    // 「发送失败」四个字有用得多。
-    //
-    // 这条文案是配 SMTP 的人**唯一的**诊断渠道，后端可能给出一句带处置
-    // 方向的长句，所以比默认 3 秒多留一会儿，但仍然自动消失。
-    //
-    // （全局响应拦截器也会弹一次同样的文案。那是全站既有的行为
-    // —— 许多页面都靠它兜底，所以这里不去动它。）
-    ElMessage.error(errorText(e, '测试发送失败'), { duration: 10000 })
+    // 「发送失败」四个字有用得多；Element Plus 须用单对象参数传入 duration。
+    ElMessage.error({
+      message: errorText(e, '测试发送失败'),
+      duration: 10000,
+      showClose: true,
+    })
   } finally {
     testing.value = false
     actionBusy.value = false

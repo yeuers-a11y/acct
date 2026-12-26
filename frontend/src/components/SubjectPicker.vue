@@ -651,6 +651,8 @@ function onBlur() {
   //  别让格子上写的和实际挂的科目说两套话
   keyword.value = ''
   text.value = resting.value
+  // 失焦后从短编码切回完整科目名，需要重算 textarea 高度，否则多行长科目名会被裁切。
+  nextTick(autosize)
 }
 
 function pick(s, viaKey = false) {
@@ -690,6 +692,9 @@ function onAdd() {
 
 /** ↑↓ 走列表，←→ 换格子，Enter 选中，Esc 收起面板 —— 全程不用碰鼠标 */
 function onKeydown(e) {
+  // 中文输入法选词期间（含 Safari/部分 IME 的 keyCode 229）不拦截回车/方向键/Esc，
+  // 否则按回车上屏拼音或按方向键挑候选词会误选当前行并跳格。
+  if (e.isComposing || e.keyCode === 229) return
   // 左右键是**格子之间**的移动，不是面板里的树 —— 面板摆的是哪一格，
   // 左右键一动，被换走的是人手里正录的那一格，不是下面那块列表。
   // 展开/收起交给点 ▸ 或 →、↑↓ 走到那一行再回车。

@@ -84,6 +84,7 @@
                           : '锁定本期，之后凭证不可再改。' }}
         </p>
         <el-button class="tile-btn" type="success"
+                   :loading="closing"
                    :disabled="!store.canWrite || operating || store.currentPeriod?.locked || emptyPeriod"
                    @click="doClose">
           {{ store.currentPeriod?.locked ? '已结账'
@@ -105,7 +106,7 @@
           <template v-else><span class="plain">本期及之后没有已结账期间</span></template>
         </div>
         <p class="tile-desc">从本期起连续解锁到最后一个已结账期间。</p>
-        <el-button class="tile-btn" type="danger" plain :disabled="!store.canWrite || operating || !uncloseCount"
+        <el-button class="tile-btn" type="danger" plain :loading="unclosing" :disabled="!store.canWrite || operating || !uncloseCount"
                    @click="previewUnclose">
           查看影响范围
         </el-button>
@@ -155,6 +156,7 @@
       <div class="months">
         <button v-for="p in yearPeriods" :key="p.id" type="button"
                 class="month" :class="monthClass(p)"
+                :disabled="operating || savingProfit || savingRetained"
                 @click="store.setPeriod(p.id)">
           <span class="m-code">{{ p.code }}</span>
           <span class="m-stat">{{ p.vouchers ? `${p.vouchers} 张` : '无凭证' }}</span>
@@ -215,6 +217,8 @@ const carryInfo = ref({ has: false, vouchers: [], posted: false,
   system_vouchers: [], imported_vouchers: [] })
 const carrying = ref(false)
 const yearEnding = ref(false)
+const closing = ref(false)
+const unclosing = ref(false)
 // 四类期间写操作共用一块确认弹窗，也必须共用同一把入口锁：
 // 确认期间再点另一块、或在请求在途时点别的操作，会让两张不同的写入
 // 互相穿插；同一入口连点两次还会覆盖 ask 的 resolver。
@@ -720,6 +724,7 @@ async function doClose() {
   if (operating.value) return
   const sameContext = () => store.bookId === bookId && store.periodId === p.id
   operating.value = true
+  if (typeof closing !== 'undefined') closing.value = true
   try {
     // 封账之前先体检一次：断号、时序不对的月份一旦锁进历史，纸质凭证按号装订
     // 就跟系统对不上了。与其等接口报错，不如在点确认之前就把差在哪儿说清楚。
@@ -772,7 +777,10 @@ async function doClose() {
       }
     }
   } finally {
-    if (alive) operating.value = false
+    if (alive) {
+      operating.value = false
+      if (typeof closing !== 'undefined') closing.value = false
+    }
   }
 }
 
@@ -827,6 +835,7 @@ async function previewUnclose() {
   if (operating.value) return
   const sameContext = () => store.bookId === bookId && store.periodId === p.id
   operating.value = true
+  if (typeof unclosing !== 'undefined') unclosing.value = true
   try {
     // 这一趟**没有标 silent**：失败时全局拦截器已经报过了，
     // 页面不再重复报一遍（重复报就是「同时两个弹窗」）。
@@ -875,7 +884,10 @@ async function previewUnclose() {
       }
     }
   } finally {
-    if (alive) operating.value = false
+    if (alive) {
+      operating.value = false
+      if (typeof unclosing !== 'undefined') unclosing.value = false
+    }
   }
 }
 

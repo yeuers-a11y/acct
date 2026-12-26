@@ -6,10 +6,10 @@
         <p>解析电子发票后，按科目规则生成未记账凭证。确认前可逐张核对，原始 PDF 会保留在批次中。</p>
       </div>
       <div class="invoice-head-actions">
-        <el-button :disabled="!store.canWrite" @click="loadAll">
+        <el-button @click="loadAll">
           <el-icon><Refresh /></el-icon>刷新
         </el-button>
-        <el-button v-if="batch" :disabled="!store.canWrite" @click="newBatch">新建批次</el-button>
+        <el-button v-if="batch" @click="newBatch">{{ store.canWrite ? '新建批次' : '返回列表' }}</el-button>
       </div>
     </div>
 
@@ -53,7 +53,7 @@
                 20px 余量，输入框正好 183px（用户 2026-11-25 实测要的宽度）。
               -->
               <el-form :model="config" label-width="88px" class="invoice-config-form">
-                <el-row :gutter="'0 28'">
+                <el-row :gutter="28">
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="单位税号">
                       <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite || !configReady" placeholder="请填写" />
@@ -193,7 +193,7 @@
                       ? '本会计期间没有发票批次；别的期间的可在右上角切到对应会计期间查看'
                       : '还没有上传记录'" />
           <el-table v-else :data="history" size="small" border @row-click="loadBatch">
-            <el-table-column prop="filename" label="文件" min-width="220" />
+            <el-table-column prop="filename" label="文件" min-width="220" show-overflow-tooltip />
             <el-table-column label="时间" width="180"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
             <el-table-column label="状态" width="110">
               <template #default="{ row }"><el-tag size="small" :type="batchType(row.status)">{{ batchText(row.status) }}</el-tag></template>
@@ -241,7 +241,7 @@
             <el-table-column label="发票类型" width="100">
               <template #default="{ row }">{{ invoiceTypeText(row.invoice_type) }}</template>
             </el-table-column>
-            <el-table-column prop="keyword" label="关键词" min-width="180" />
+            <el-table-column prop="keyword" label="关键词" min-width="180" show-overflow-tooltip />
             <el-table-column label="科目" min-width="210">
               <template #default="{ row }">{{ row.subject_code }} {{ row.subject_name }}</template>
             </el-table-column>
@@ -717,7 +717,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="价税合计" width="120" align="right"><template #default="{ row }">{{ row.resolution?.total || row.meta?.total_incl_tax || '' }}</template></el-table-column>
+          <el-table-column label="价税合计" width="120" align="right"><template #default="{ row }"><span class="money">{{ reportNumber(row.resolution?.total || row.meta?.total_incl_tax || '') }}</span></template></el-table-column>
         </el-table>
       </el-card>
     </template>
@@ -839,6 +839,7 @@ import {
 import InvoiceSearch from './InvoiceSearch.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { formatDateTime } from '@/utils/datetime'
+import { reportNumber } from '@/utils/format'
 import { useSessionStore } from '@/stores/session'
 
 const store = useSessionStore()
@@ -1686,7 +1687,10 @@ async function toggleIgnored(row) {
       else delete overrides[row.id].ignored
     }
     const detail = err?.response?.data?.detail || (next ? '忽略失败' : '取消忽略失败')
-    ElMessage.error(same ? detail : `原批次：${detail}`)
+    // 仍在原批次且已有后端 detail 时，全局拦截器已提示过，不重复弹红字。
+    if (!same || !err?.response?.data?.detail) {
+      ElMessage.error(same ? detail : `原批次：${detail}`)
+    }
   } finally {
     if (ignoringId.value === row.id) ignoringId.value = null
   }

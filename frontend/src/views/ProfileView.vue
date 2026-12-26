@@ -6,7 +6,7 @@
           <h3>基本资料</h3>
         </div>
         <div class="row-content">
-          <el-form :model="profile" label-position="top" class="pf-form">
+          <el-form :model="profile" label-position="top" class="pf-form" @submit.prevent>
             <div class="field-grid basic-grid">
               <el-form-item label="账号">
                 <!-- 账号是登录标识，也是审计认人的依据，只读。 -->
@@ -19,7 +19,7 @@
                   maxlength="64"
                   placeholder="例如：黄纪幸"
                   :disabled="savingName"
-                  @keyup.enter="saveName"
+                  @keyup.enter="onNameEnter"
                 />
               </el-form-item>
             </div>
@@ -69,6 +69,7 @@
                   autocomplete="new-password"
                   placeholder="再输一遍"
                   :disabled="savingPwd"
+                  @keyup.enter="savePassword"
                 />
               </el-form-item>
             </div>
@@ -110,6 +111,11 @@ watch(() => store.user?.real_name,
   (v) => { if (v != null) profile.real_name = v },
   { immediate: true })
 
+function onNameEnter(e) {
+  if (e?.isComposing || e?.keyCode === 229) return
+  void saveName()
+}
+
 async function saveName() {
   if (!alive || savingName.value) return
   const userId = store.user?.id
@@ -138,6 +144,14 @@ async function savePassword() {
     ElMessage.error('两次输入的新密码不一致')
     return
   }
+  if (!pwd.current_password) {
+    ElMessage.error('请输入当前密码')
+    return
+  }
+  if (!pwd.new_password || pwd.new_password.length < 6) {
+    ElMessage.error('新密码至少 6 位')
+    return
+  }
   const userId = store.user?.id
   if (!userId) return
   const currentPassword = pwd.current_password
@@ -149,6 +163,9 @@ async function savePassword() {
       new_password: newPassword
     })
     if (store.user?.id !== userId) return
+    pwd.current_password = ''
+    pwd.new_password = ''
+    pwd.confirm = ''
     if (alive) {
       await ElMessageBox.alert(
         '密码已修改。这个账号所有在用令牌都已作废（包括这一次的），请用新密码重新登录。',
@@ -160,14 +177,12 @@ async function savePassword() {
     store.logout({ remote: false })
     router.push('/login')
   } catch (e) {
+    // 失败时保留已填内容，避免手误输错一位当前密码或网络闪断后把三个密码框全重敲一遍。
     if (alive && store.user?.id === userId) {
       ElMessage.error(e?.response?.data?.detail || '修改失败')
     }
   } finally {
     savingPwd.value = false
-    pwd.current_password = ''
-    pwd.new_password = ''
-    pwd.confirm = ''
   }
 }
 </script>

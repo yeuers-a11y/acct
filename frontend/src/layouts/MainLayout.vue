@@ -38,6 +38,7 @@
                   :class="{ active: it.name === activeKey }"
                   @click="router.push({ name: it.name })"
                   @keydown.enter="router.push({ name: it.name })"
+                  @keydown.space.prevent="router.push({ name: it.name })"
                   @mouseenter="prefetch(it.name)"
                   @focus="prefetch(it.name)">
                 <el-icon><component :is="it.icon" /></el-icon><span class="sb-label">{{ it.title }}</span>
@@ -69,7 +70,7 @@
     <div class="main">
     <!-- ── 顶部：折叠按钮 + 模块菜单 + 全局账套/期间 + 账号 ─────────── -->
     <header class="topbar no-print">
-      <button class="icon-btn" :title="tabs.sidebarCollapsed ? '展开菜单' : '收起菜单'" @click="tabs.toggleSidebar()">
+      <button type="button" class="icon-btn" :title="tabs.sidebarCollapsed ? '展开菜单' : '收起菜单'" :aria-label="tabs.sidebarCollapsed ? '展开菜单' : '收起菜单'" @click="tabs.toggleSidebar()">
         <el-icon><Fold v-if="!tabs.sidebarCollapsed" /><Expand v-else /></el-icon>
       </button>
       <!-- 刷新与回首页跟折叠按钮并排放在**顶栏左侧**（用户 2026-11-21：
@@ -77,11 +78,11 @@
            和收起按钮一起」）。它们原来住在标签栏左端，干了同样一件事：
            与「当前页」有关、又和具体页面无关。 -->
       <div class="topbar-actions">
-        <button class="icon-btn" :disabled="refreshing"
-                :title="refreshing ? '正在刷新' : '刷新当前页'" @click="refreshView">
+        <button type="button" class="icon-btn" :disabled="refreshing"
+                :title="refreshing ? '正在刷新' : '刷新当前页'" :aria-label="refreshing ? '正在刷新' : '刷新当前页'" @click="refreshView">
           <el-icon><Refresh /></el-icon>
         </button>
-        <button class="icon-btn" title="回到首页" @click="onHomeClick">
+        <button type="button" class="icon-btn" title="回到首页" aria-label="回到首页" @click="onHomeClick">
           <el-icon><HomeFilled /></el-icon>
         </button>
       </div>
@@ -93,6 +94,7 @@
           <span v-if="m.sep" class="module-sep" aria-hidden="true"></span>
           <button
             v-else
+            type="button"
             class="module"
             :class="{ active: m.key === activeModule }"
             @click="onModuleClick(m)"
@@ -163,7 +165,7 @@
       </el-dropdown>
     </header>
 
-    <main class="content">
+    <main ref="contentEl" class="content">
       <!-- 别的标签页 / 别的浏览器改了这本账：**不重挂页面**（编辑中的稿子不能丢）。
            以前这里挂一条提示条，用户 2026-11-17 说「不要提示」——删了。
            行为一件没少：只读页由「切回前台」那套事件自己原地重取；编辑页保留
@@ -247,6 +249,7 @@ const userInitial = computed(() => {
 })
 
 const routeDataLoading = ref(false)
+const contentEl = ref(null)
 const showRouteSkeleton = computed(() => routeDataLoading.value || store.contextStatus === 'loading')
 const syncError = ref('')
 const syncErrorKey = ref('')
@@ -375,7 +378,12 @@ const topModules = computed(() => {
 // 页面自己按当前账套/期间重新取数。这是「刷新」在本应用里的实现方式，
 // 不是整页 reload（理由见 refreshView 的注释）。
 const viewKey = computed(() => {
-  const scope = route.name === 'openings' ? store.currentYear : store.periodId
+  // 打印模板设计器允许切顶栏期间只刷预览、不销毁整页草稿，因此不把 periodId 拼进 key。
+  const scope = route.name === 'openings'
+    ? store.currentYear
+    : route.name === 'print-templates'
+      ? 'all'
+      : store.periodId
   return `${route.name}-${store.bookId}-${scope}-${refreshKey.value}`
 })
 
@@ -428,6 +436,12 @@ function refreshReadOnlyRoute() {
 }
 
 watch(viewKey, beginRouteLoad, { immediate: true, flush: 'sync' })
+
+// 壳层滚动发生在 .content 容器上，切路由/账套/期间时复位到顶部，
+// 避免新页面继承上一页的 scrollTop 把标题栏和错误条滚出视野。
+watch(() => [viewKey.value, route.path], () => {
+  if (contentEl.value) contentEl.value.scrollTop = 0
+})
 
 async function refreshView() {
   if (refreshing.value) return

@@ -341,8 +341,9 @@ http.get = function cachedGet(url, config = {}) {
   const fetchData = () => uncachedGet(url, {
     ...networkConfig,
     cache: false,
-    silent: true,
-    __cwqBackground: true,
+    // 透传调用方的 silent 意图，不再硬编码静默：stale-while-revalidate 后台刷新
+    // 已下线，每次缓存失效/过期都是前台直等，硬编码 silent 会让真正的 GET 报错失声。
+    silent: Boolean(config.silent),
   }).then((response) => response.data)
   if (snapshot) {
     // **作废（invalidated）和过期（stale）都要回网络，而且要等新值回来。**

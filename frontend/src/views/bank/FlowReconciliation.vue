@@ -8,7 +8,7 @@
         <el-button :disabled="exportDialog.exporting" @click="openExportDialog">
           <el-icon><Download /></el-icon>导出资金线
         </el-button>
-        <el-button :disabled="!store.canWrite" @click="loadAll">
+        <el-button :loading="loading || loadingRows || loadingSuspicious" @click="refreshCurrent">
           <el-icon><Refresh /></el-icon>刷新
         </el-button>
       </div>
@@ -221,24 +221,24 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="收支合计" width="180">
+            <el-table-column label="收支合计" width="180" align="right">
               <template #default="{ row }">
-                <div>收 {{ money(row.income_total) }}</div>
-                <div>付 {{ money(row.expense_total) }}</div>
+                <div class="money">收 {{ money(row.income_total) }}</div>
+                <div class="money">付 {{ money(row.expense_total) }}</div>
               </template>
             </el-table-column>
-            <el-table-column label="期末余额" width="120">
-              <template #default="{ row }">{{ money(row.closing_balance) }}</template>
+            <el-table-column label="期末余额" width="120" align="right">
+              <template #default="{ row }"><span class="money">{{ money(row.closing_balance) }}</span></template>
             </el-table-column>
-            <el-table-column label="账面余额" width="120">
+            <el-table-column label="账面余额" width="120" align="right">
               <template #default="{ row }">
-                <span v-if="row.reconcile?.available">{{ money(row.reconcile.book_balance) }}</span>
+                <span v-if="row.reconcile?.available" class="money">{{ money(row.reconcile.book_balance) }}</span>
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="差额" width="150">
+            <el-table-column label="差额" width="150" align="right">
               <template #default="{ row }">
-                <span v-if="row.reconcile?.available" :class="diffClass(row.reconcile)">
+                <span v-if="row.reconcile?.available" class="money" :class="diffClass(row.reconcile)">
                   {{ money(row.reconcile.difference) }}
                 </span>
                 <span v-else class="muted small">{{ row.reconcile?.reason || '—' }}</span>
@@ -318,25 +318,30 @@
                 <el-table-column
                   v-for="(col, index) in gridColumns"
                   :key="index"
-                  :label="`第 ${index + 1} 列`"
-                  min-width="120"
+                  min-width="136"
                 >
+                  <template #header>
+                    <!-- 列映射属于整列，放在表头只渲染 1 个下拉框，避免 20 行重复渲染上百个联动下拉。 -->
+                    <div class="grid-col-head">
+                      <span>第 {{ index + 1 }} 列</span>
+                      <el-select
+                        v-model="manualMapping[index]"
+                        size="small"
+                        placeholder="（不认）"
+                        clearable
+                        class="mapping-select"
+                      >
+                        <el-option
+                          v-for="f in FIELD_OPTIONS"
+                          :key="f.value"
+                          :label="f.label"
+                          :value="f.value"
+                        />
+                      </el-select>
+                    </div>
+                  </template>
                   <template #default="{ row }">
-                    <div class="grid-cell">{{ row[index] }}</div>
-                    <el-select
-                      v-model="manualMapping[index]"
-                      size="small"
-                      placeholder="（不认）"
-                      clearable
-                      class="mapping-select"
-                    >
-                      <el-option
-                        v-for="f in FIELD_OPTIONS"
-                        :key="f.value"
-                        :label="f.label"
-                        :value="f.value"
-                      />
-                    </el-select>
+                    <div class="grid-cell" :title="row[index]">{{ row[index] }}</div>
                   </template>
                 </el-table-column>
               </el-table>
@@ -380,6 +385,7 @@
                 <el-table-column label="操作" width="80">
                   <template #default="{ row }">
                     <el-button link type="danger"
+                               :loading="deletingProfileId === row.id"
                                :disabled="!store.canWrite || statementBusy"
                                @click="doDeleteProfile(row)">
                       删除
@@ -582,6 +588,7 @@
                   编辑
                 </el-button>
                 <el-button link type="danger"
+                           :loading="deletingRuleId === row.id"
                            :disabled="!store.canWrite || savingRule || deletingRuleId !== null"
                            @click="doDeleteRule(row)">
                   删除
@@ -968,7 +975,10 @@
     </el-tabs>
 
     <!-- ======================================================== 资金线导出 -->
-    <el-dialog v-model="exportDialog.open" title="导出资金线" width="560px">
+    <el-dialog v-model="exportDialog.open" title="导出资金线" width="560px"
+               :close-on-click-modal="!exportDialog.exporting"
+               :close-on-press-escape="!exportDialog.exporting"
+               :show-close="!exportDialog.exporting">
       <el-form label-width="88px">
         <el-form-item label="银行账户">
           <el-select
@@ -1004,7 +1014,7 @@
         日期留空表示该账户全部已上传对账单。
       </div>
       <template #footer>
-        <el-button @click="exportDialog.open = false">取消</el-button>
+        <el-button :disabled="exportDialog.exporting" @click="exportDialog.open = false">取消</el-button>
         <el-button
           type="primary"
           :disabled="!exportDialog.account_subject_id || exportDialog.exporting"
@@ -1777,6 +1787,17 @@ const gridColumns = computed(() => {
 const manualMappingCount = computed(() => Object.keys(manualMapping).filter(
   (k) => manualMapping[k],
 ).length)
+
+async function refreshCurrent() {
+  await loadAll()
+  if (!alive) return
+  // 停在流水明细或存疑凭证页签时点顶栏刷新，同步重拉当前页签数据，避免体感按钮失效。
+  if (tab.value === 'rows' && activeStatementId.value) {
+    await loadRows()
+  } else if (tab.value === 'suspicious') {
+    await loadSuspicious()
+  }
+}
 
 async function loadAll() {
   const bookId = store.bookId
@@ -3185,6 +3206,7 @@ onMounted(async () => {
 .diag-mapping { margin: 10px 0; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .mapping-tag { margin-right: 4px; }
 .diag-collapse { margin-top: 8px; }
+.grid-col-head { display: flex; flex-direction: column; gap: 4px; }
 .grid-cell {
   font-size: 12px;
   color: var(--el-text-color-regular);
